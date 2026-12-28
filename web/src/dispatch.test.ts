@@ -30,21 +30,30 @@ import {
 import {
   CORRIDOR_END_MP,
   CORRIDOR_START_MP,
-  MAP_PAD_X,
+  DOCK_RIGHT,
+  MAP_CLEAR_LEFT,
   META_FONT,
   NAME_FONT,
-  etaPillX,
+  buildScene,
   layoutTags,
+  mapFrame,
   milepostTicks,
+  mpLabel,
+  overlaps,
   plateWidth,
   projectMilepost,
   relocationFrom,
-  spanLabelX,
+  riverY,
+  roadY,
+  sceneRects,
+  unitTitle,
   vendorLabel,
   vendorMeta,
-} from './components/CorridorMap';
-import { parseChange } from './components/DispatchBoard';
+  type SceneInput,
+} from './mapScene';
+import { describeChange, etaChange, parseChange, sentence } from './components/DispatchBoard';
 import { splitInterrupted } from './components/CallTranscript';
+import { nextCueStep } from './components/DispatchDock';
 import { lockSecondsLeft, summarizeArgs } from './format';
 
 describe('DTMF (ITU-T Q.23)', () => {
@@ -239,25 +248,74 @@ describe('ConversationRelay frames', () => {
   });
 });
 
-describe('CorridorMap projection', () => {
-  const width = 840;
+// The server's demo vendors, as find_nearest_vendors returns them at MP 142.
+const DEMO_VENDORS = [
+  { id: 'VND-MILLER', name: 'Miller Heavy Wrecker', shortName: 'Miller Wrecker', milepost: 130, distanceMiles: 12, liveEtaMin: 59 },
+  { id: 'VND-PRAIRIE', name: 'Prairie Rapid Tire & Reefer', shortName: 'Prairie Rapid', milepost: 144, distanceMiles: 2, liveEtaMin: 19 },
+  { id: 'VND-APEX', name: 'Apex Cold-Chain Mobile Tech', shortName: 'Apex Cold-Chain', milepost: 152, distanceMiles: 10, liveEtaMin: 36 },
+];
 
-  it('maps corridor ends to the padded edges and MP 145 to the center', () => {
-    expect(projectMilepost(CORRIDOR_START_MP, width)).toBe(MAP_PAD_X);
-    expect(projectMilepost(CORRIDOR_END_MP, width)).toBe(width - MAP_PAD_X);
-    expect(projectMilepost(145, width)).toBe(width / 2);
+function sceneInput(width: number, height: number, overrides: Partial<SceneInput> = {}): SceneInput {
+  return {
+    width,
+    height,
+    unit: { mp: 146, direction: 'EB', title: 'Unit 418', chip: 'MP 146 EB', sub: 'Reefer + tire · Reefer −4°F' },
+    ghostMp: 142,
+    vendors: DEMO_VENDORS.map((v) => ({
+      id: v.id,
+      name: vendorLabel(v),
+      meta: vendorMeta(v),
+      mp: v.milepost,
+      assigned: v.id === 'VND-PRAIRIE',
+    })),
+    etaText: '19 min',
+    ...overrides,
+  };
+}
+
+describe('corridor projection', () => {
+  const f = mapFrame(1280, 800);
+
+  it('clears the floating dock and the viewport edge', () => {
+    expect(DOCK_RIGHT).toBe(406);
+    expect(MAP_CLEAR_LEFT).toBeGreaterThan(DOCK_RIGHT);
+    expect(f.x0).toBeGreaterThanOrEqual(MAP_CLEAR_LEFT);
+    expect(f.x1).toBeLessThanOrEqual(1280 - 16);
   });
 
-  it('moves the unit 4 miles from MP 142 to MP 146 by 4/50 of the strip', () => {
-    const delta = projectMilepost(146, width) - projectMilepost(142, width);
-    expect(delta).toBeCloseTo(((width - 2 * MAP_PAD_X) * 4) / 50, 6);
-    expect(projectMilepost(130, width)).toBeLessThan(projectMilepost(144, width));
-    expect(projectMilepost(144, width)).toBeLessThan(projectMilepost(152, width));
+  it('maps corridor ends to the frame edges and MP 145 to the middle', () => {
+    expect(projectMilepost(CORRIDOR_START_MP, f).x).toBe(f.x0);
+    expect(projectMilepost(CORRIDOR_END_MP, f).x).toBe(f.x1);
+    expect(projectMilepost(145, f).x).toBeCloseTo((f.x0 + f.x1) / 2, 6);
   });
 
-  it('clamps out-of-corridor mileposts', () => {
-    expect(projectMilepost(90, width)).toBe(MAP_PAD_X);
-    expect(projectMilepost(240, width)).toBe(width - MAP_PAD_X);
+  it('puts every projected milepost on the interstate curve', () => {
+    for (let mp = CORRIDOR_START_MP; mp <= CORRIDOR_END_MP; mp += 0.5) {
+      const p = projectMilepost(mp, f);
+      expect(p.y).toBeCloseTo(roadY(p.x, f), 6);
+    }
+  });
+
+  it('moves the unit 4 miles from MP 142 to MP 146 by 4/50 of the corridor', () => {
+    const delta = projectMilepost(146, f).x - projectMilepost(142, f).x;
+    expect(delta).toBeCloseTo(((f.x1 - f.x0) * 4) / 50, 6);
+    expect(f.pxPerMile).toBeCloseTo((f.x1 - f.x0) / 50, 6);
+  });
+
+  it('is monotonic eastbound and clamps out-of-corridor mileposts', () => {
+    for (let mp = CORRIDOR_START_MP; mp < CORRIDOR_END_MP; mp += 1) {
+      expect(projectMilepost(mp, f).x).toBeLessThan(projectMilepost(mp + 1, f).x);
+    }
+    expect(projectMilepost(90, f).x).toBe(f.x0);
+    expect(projectMilepost(240, f).x).toBe(f.x1);
+  });
+
+  it('keeps the interstate gently curved and the river clear of it', () => {
+    for (let x = 0; x <= 1280; x += 2) {
+      const slope = Math.abs(roadY(x + 1, f) - roadY(x, f));
+      expect(slope).toBeLessThan(0.25);
+      expect(roadY(x, f) - riverY(x, f)).toBeGreaterThan(20);
+    }
   });
 
   it('ticks every mile with majors every five', () => {
@@ -265,52 +323,39 @@ describe('CorridorMap projection', () => {
     expect(ticks).toHaveLength(51);
     expect(ticks.filter((t) => t.major).map((t) => t.mp)).toEqual([120, 125, 130, 135, 140, 145, 150, 155, 160, 165, 170]);
   });
+});
 
-  it('lays out vendor tags without overlap', () => {
+describe('map labels', () => {
+  it('formats unit and milepost labels in sentence case', () => {
+    expect(unitTitle('UNIT-418')).toBe('Unit 418');
+    expect(unitTitle(null)).toBe('Unknown unit');
+    expect(mpLabel(146, 'eb')).toBe('MP 146 EB');
+    expect(mpLabel(146.5, 'WB')).toBe('MP 146.5 WB');
+  });
+
+  it('labels vendors with full short names, distance and live ETA that fit their plates', () => {
+    expect(DEMO_VENDORS.map(vendorLabel)).toEqual(['Miller Wrecker', 'Prairie Rapid', 'Apex Cold-Chain']);
+    expect(vendorMeta(DEMO_VENDORS[1])).toBe('MP 144 · 2 mi · 19 min');
+    for (const v of DEMO_VENDORS) {
+      const w = plateWidth(vendorLabel(v), vendorMeta(v));
+      expect(w).toBeGreaterThanOrEqual(vendorLabel(v).length * NAME_FONT.charW + 24);
+      expect(w).toBeGreaterThanOrEqual(vendorMeta(v).length * META_FONT.charW + 24);
+      expect(vendorLabel(v)).not.toContain('…');
+    }
+  });
+
+  it('lays out tags without overlap', () => {
     const slots = layoutTags(
       [
-        { id: 'apex', x: projectMilepost(152, 600) },
-        { id: 'prairie', x: projectMilepost(144, 600) },
-        { id: 'miller', x: projectMilepost(130, 600) },
+        { id: 'apex', x: 700 },
+        { id: 'prairie', x: 640 },
+        { id: 'miller', x: 500 },
       ],
       112,
       6,
     );
     expect(slots.map((s) => s.id)).toEqual(['miller', 'prairie', 'apex']);
     for (let i = 1; i < slots.length; i += 1) expect(slots[i].x - slots[i - 1].x).toBeGreaterThanOrEqual(117.999);
-  });
-});
-
-describe('CorridorMap callouts', () => {
-  // The server's demo vendors, as find_nearest_vendors returns them at MP 142.
-  const vendors = [
-    { id: 'VND-MILLER', name: 'Miller Heavy Wrecker', shortName: 'Miller Wrecker', milepost: 130, liveEtaMin: 59 },
-    { id: 'VND-PRAIRIE', name: 'Prairie Rapid Tire & Reefer', shortName: 'Prairie Rapid', milepost: 144, liveEtaMin: 19 },
-    { id: 'VND-APEX', name: 'Apex Cold-Chain Mobile Tech', shortName: 'Apex Cold-Chain', milepost: 152, liveEtaMin: 36 },
-  ];
-
-  it('labels vendors with full short names that fit their plates', () => {
-    expect(vendors.map(vendorLabel)).toEqual(['Miller Wrecker', 'Prairie Rapid', 'Apex Cold-Chain']);
-    for (const v of vendors) {
-      const w = plateWidth(vendorLabel(v), vendorMeta(v));
-      expect(w).toBeGreaterThanOrEqual(vendorLabel(v).length * NAME_FONT.charW + 16);
-      expect(w).toBeGreaterThanOrEqual(vendorMeta(v).length * META_FONT.charW + 16);
-      expect(vendorLabel(v)).not.toContain('…');
-    }
-  });
-
-  it.each([1280 - 390 - 32, 700, 560])('places every plate without overlap inside a %ipx strip', (width) => {
-    const plates = vendors.map((v) => ({
-      id: v.id,
-      x: projectMilepost(v.milepost, width),
-      width: plateWidth(vendorLabel(v), vendorMeta(v)),
-    }));
-    const slots = layoutTags(plates, 0, 8, width - 4, 4);
-    expect(slots[0].x).toBeGreaterThanOrEqual(4);
-    expect(slots[slots.length - 1].x + slots[slots.length - 1].width).toBeLessThanOrEqual(width - 4 + 1e-6);
-    for (let i = 1; i < slots.length; i += 1) {
-      expect(slots[i].x).toBeGreaterThanOrEqual(slots[i - 1].x + slots[i - 1].width + 8 - 1e-6);
-    }
   });
 
   it('pulls crowded plates back inside the right edge', () => {
@@ -330,18 +375,72 @@ describe('CorridorMap callouts', () => {
     expect(relocationFrom(revisions, 149)).toBeNull();
     expect(relocationFrom([{ rev: 1, changes: [] }], 142)).toBeNull();
   });
+});
 
-  it('centers span labels that fit and sets the rest outside the ghost end', () => {
-    expect(spanLabelX(100, 300, 80)).toEqual({ x: 200, anchor: 'middle' });
-    expect(spanLabelX(383, 445, 96)).toEqual({ x: 377, anchor: 'end' });
-    expect(spanLabelX(445, 383, 96)).toEqual({ x: 451, anchor: 'start' });
+describe('map scene placement', () => {
+  const sizes: [number, number][] = [
+    [1280, 800],
+    [1440, 900],
+    [1920, 1080],
+    [1180, 760],
+  ];
+  const states: [string, Partial<SceneInput>][] = [
+    ['idle', { unit: null, ghostMp: null, etaText: null, vendors: sceneInput(0, 0).vendors.map((v) => ({ ...v, assigned: false })) }],
+    ['rev 1 at MP 142', { unit: { mp: 142, direction: 'EB', title: 'Unit 418', chip: 'MP 142 EB', sub: 'Tire · Reefer −4°F' }, ghostMp: null }],
+    ['rev 2 relocated to MP 146', {}],
+    ['handoff', { unit: { mp: 146, direction: 'EB', title: 'Unit 418', chip: 'MP 146 EB', sub: 'Supervisor handoff in progress' } }],
+    ['booked far vendor', { vendors: sceneInput(0, 0).vendors.map((v) => ({ ...v, assigned: v.id === 'VND-APEX' })), etaText: '36 min' }],
+    ['westbound unit', { unit: { mp: 156, direction: 'WB', title: 'Unit 205', chip: 'MP 156 WB', sub: 'Tire' }, ghostMp: 160 }],
+  ];
+
+  for (const [w, h] of sizes) {
+    for (const [name, overrides] of states) {
+      it(`keeps every marker clear of the dock and of each other at ${w}×${h} (${name})`, () => {
+        const scene = buildScene(sceneInput(w, h, overrides));
+        const rects = sceneRects(scene);
+        for (const { id, rect } of rects) {
+          expect(rect.x, id).toBeGreaterThanOrEqual(MAP_CLEAR_LEFT - 1e-6);
+          expect(rect.x + rect.w, id).toBeLessThanOrEqual(w - 16 + 1e-6);
+          expect(rect.y, id).toBeGreaterThanOrEqual(scene.frame.top - 1e-6);
+          expect(rect.y + rect.h, id).toBeLessThanOrEqual(scene.frame.bottom + 1e-6);
+        }
+        for (let i = 0; i < rects.length; i += 1) {
+          for (let j = i + 1; j < rects.length; j += 1) {
+            expect(overlaps(rects[i].rect, rects[j].rect), `${rects[i].id} × ${rects[j].id}`).toBe(false);
+          }
+        }
+      });
+    }
+  }
+
+  it('draws the relocation trail, route and ETA pill for the Rev 2 story', () => {
+    const scene = buildScene(sceneInput(1280, 800));
+    expect(scene.unit).not.toBeNull();
+    expect(scene.ghost?.text).toBe('MP 142 → MP 146');
+    expect(scene.ghost!.pin.x).toBeLessThan(scene.unit!.pin.x);
+    expect(scene.route).not.toBeNull();
+    const booked = scene.vendors.find((v) => v.assigned)!;
+    expect(scene.route![0]).toEqual(booked.pin);
+    expect(scene.route![scene.route!.length - 1].x).toBeCloseTo(scene.unit!.pin.x, 6);
+    expect(scene.eta).not.toBeNull();
+    // The unit sits on the eastbound (south) carriageway.
+    expect(scene.unit!.pin.y).toBeGreaterThan(projectMilepost(146, scene.frame).y);
   });
 
-  it('keeps the ETA pill on the route but clear of the unit marker', () => {
-    expect(etaPillX(200, 600, 80, 40, 820)).toBe(400);
-    expect(etaPillX(414, 445, 80, 40, 820)).toBe(445 - 10 - 40);
-    expect(etaPillX(500, 445, 80, 40, 820)).toBe(445 + 10 + 40);
-    expect(etaPillX(41, 45, 80, 40, 820)).toBe(80);
+  it('places vendor plates in order with real gaps', () => {
+    const scene = buildScene(sceneInput(1280, 800));
+    const plates = [...scene.vendors].sort((a, b) => a.plate.x - b.plate.x);
+    expect(plates.map((p) => p.id)).toEqual(['VND-MILLER', 'VND-PRAIRIE', 'VND-APEX']);
+    for (let i = 1; i < plates.length; i += 1) {
+      expect(plates[i].plate.x).toBeGreaterThanOrEqual(plates[i - 1].plate.x + plates[i - 1].plate.w + 10 - 1e-6);
+    }
+  });
+
+  it('omits the route and ghost when nothing is booked or moved', () => {
+    const scene = buildScene(sceneInput(1280, 800, { unit: null, ghostMp: 142 }));
+    expect(scene.ghost).toBeNull();
+    expect(scene.route).toBeNull();
+    expect(scene.eta).toBeNull();
   });
 });
 
@@ -421,6 +520,28 @@ describe('board and transcript helpers', () => {
     expect(parseChange('Reefer trip added to issue')).toEqual({ field: null, from: null, to: 'Reefer trip added to issue' });
   });
 
+  it('turns server changes into sentence-case diff chips', () => {
+    expect(describeChange('milepost: 142 -> 146')).toEqual({ label: null, from: 'MP 142', to: 'MP 146' });
+    expect(describeChange('issueType: tire -> reefer_and_tire')).toEqual({ label: 'Fault', from: 'Tire', to: 'Reefer + tire' });
+    expect(describeChange('vendor: Miller -> Prairie Rapid')).toEqual({ label: 'Vendor', from: 'Miller', to: 'Prairie Rapid' });
+    expect(sentence('CRITICAL')).toBe('Critical');
+    expect(sentence('reefer_compressor_smoke')).toBe('Reefer compressor smoke');
+  });
+
+  it('reads the ETA change from audited dispatch results', () => {
+    const call = (etaMin: number) => ({ name: 'create_or_update_dispatch', result: { etaMin } });
+    expect(etaChange([call(26), { name: 'find_nearest_vendors', result: {} }, call(19)])).toEqual({ from: 26, to: 19 });
+    expect(etaChange([call(19), call(19)])).toBeNull();
+    expect(etaChange([call(19)])).toBeNull();
+  });
+
+  it('advances the three demo cues from server state', () => {
+    expect(nextCueStep({ verified: false, rev: 0, handoff: false })).toBe(0);
+    expect(nextCueStep({ verified: true, rev: 1, handoff: false })).toBe(1);
+    expect(nextCueStep({ verified: true, rev: 2, handoff: false })).toBe(2);
+    expect(nextCueStep({ verified: true, rev: 3, handoff: true })).toBe(3);
+  });
+
   it('separates rolled-back tails from spoken text', () => {
     expect(splitInterrupted({ text: 'Copy that, Apex is', interrupted_tail: 'Apex is' })).toEqual({ spoken: 'Copy that,', tail: 'Apex is' });
     expect(splitInterrupted({ text: 'Copy that,', interrupted_tail: 'Apex is' })).toEqual({ spoken: 'Copy that,', tail: 'Apex is' });
@@ -432,6 +553,12 @@ describe('board and transcript helpers', () => {
   });
 });
 
+describe('browser voice default', () => {
+  it('keeps OS speech synthesis muted until the operator turns it on', () => {
+    expect(new SpeechEngine().muted).toBe(true);
+  });
+});
+
 describe('source hygiene', () => {
   const sources = import.meta.glob(['./**/*.{ts,tsx,css}', '!./dispatch.test.ts'], {
     query: '?raw',
@@ -439,10 +566,13 @@ describe('source hygiene', () => {
     eager: true,
   }) as Record<string, string>;
   const files = Object.entries(sources);
+  const css = sources['./styles.css'];
 
   it('scans the whole frontend', () => {
     const names = files.map(([n]) => n);
-    expect(names).toEqual(expect.arrayContaining(['./styles.css', './App.tsx', './voice.ts', './components/CorridorMap.tsx']));
+    expect(names).toEqual(
+      expect.arrayContaining(['./styles.css', './App.tsx', './voice.ts', './mapScene.ts', './components/CorridorMap.tsx', './components/DispatchDock.tsx']),
+    );
   });
 
   it('has no colored left-border severity stripes', () => {
@@ -451,16 +581,57 @@ describe('source hygiene', () => {
     }
   });
 
-  it('has no generic blurred drop shadows', () => {
-    const css = sources['./styles.css'];
-    for (const match of css.matchAll(/box-shadow:\s*([^;]+);/g)) {
-      expect(match[1], match[0]).toMatch(/^(none|inset\s)/);
+  it('has no neon, purple or glow colors', () => {
+    const hue = (hex: string) => {
+      const n = hex.length === 4 ? hex.slice(1).split('').map((c) => c + c).join('') : hex.slice(1, 7);
+      const [r, g, b] = [0, 2, 4].map((i) => parseInt(n.slice(i, i + 2), 16) / 255);
+      const max = Math.max(r, g, b);
+      const min = Math.min(r, g, b);
+      const d = max - min;
+      if (d === 0) return { h: 0, s: 0 };
+      const h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+      return { h: (h * 60 + 360) % 360, s: d / (1 - Math.abs(max + min - 1)) };
+    };
+    for (const [name, src] of files) {
+      expect(src, name).not.toMatch(/neon|purple|violet|magenta|fuchsia|#39ff14|#0ff\b|#00ffff/i);
+      for (const [hex] of src.matchAll(/#[0-9a-f]{6}\b|#[0-9a-f]{3}\b/gi)) {
+        const { h, s } = hue(hex);
+        expect(s > 0.25 && h >= 255 && h <= 330, `${name} ${hex}`).toBe(false);
+      }
     }
-    expect(css).not.toMatch(/filter:\s*drop-shadow/);
+    // A glow is a blurred, unoffset shadow. Spread-only rings (0 0 0 Npx) are allowed.
+    for (const m of css.matchAll(/box-shadow:\s*([^;]+);/g)) {
+      expect(m[1], m[0]).not.toMatch(/(^|,)\s*(inset\s+)?0(px)?\s+0(px)?\s+[1-9]/);
+    }
+    expect(css).not.toMatch(/text-shadow|filter:\s*drop-shadow/);
   });
 
-  it('never truncates corridor labels with an ellipsis', () => {
-    expect(sources['./components/CorridorMap.tsx']).not.toMatch(/…|\.slice\(0,/);
+  it('uses real layered shadows on the dock, floating controls and map markers', () => {
+    expect(css).toContain('--shadow-dock: 0 12px 36px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);');
+    expect(css).toContain('--shadow-marker: 0 6px 20px rgba(15, 23, 42, 0.16);');
+    expect(css).toMatch(/\.topbar\s*{[^}]*backdrop-filter:\s*blur\(12px\)/);
+    expect(css).toMatch(/\.dock\s*{[^}]*width:\s*390px[^}]*border-radius:\s*18px/);
+  });
+
+  it('uses sentence case: no uppercase transforms and no shouted labels in markup', () => {
+    expect(css).not.toMatch(/text-transform:\s*uppercase/);
+    for (const [name, src] of files) {
+      if (!name.endsWith('.tsx')) continue;
+      // JSX text nodes of three or more all-caps words read as tracked section headers.
+      expect(src, name).not.toMatch(/>\s*[A-Z]{3,}(?:\s+[A-Z]{3,}){1,}\s*</);
+    }
+  });
+
+  it('never truncates map labels', () => {
+    for (const name of ['./mapScene.ts', './components/CorridorMap.tsx']) {
+      expect(sources[name], name).not.toMatch(/…|\.slice\(0,/);
+    }
+    expect(css).not.toMatch(/text-overflow:\s*ellipsis/);
+  });
+
+  it('keeps OS speech muted by default in the controller', () => {
+    expect(sources['./useDispatch.ts']).toMatch(/\[muted, setMutedState\] = useState\(true\)/);
+    expect(sources['./voice.ts']).toMatch(/muted = true;/);
   });
 
   it('has no console.log and no raw HTML injection', () => {
@@ -470,12 +641,13 @@ describe('source hygiene', () => {
     }
   });
 
-  it('keeps signal colors to the defined palette', () => {
-    const css = sources['./styles.css'];
-    expect(css).toContain('--orange: #e8541e');
-    expect(css).toContain('--emerald: #15803d');
-    expect(css).toContain('--amber: #b45309');
-    expect(css).toContain('--ground: #f4f3ef');
-    expect(css).not.toMatch(/#0{3,6}\b|neon|#39ff14|#00ffff/i);
+  it('keeps the daylight palette', () => {
+    expect(css).toContain('--land: #f2f1ec');
+    expect(css).toContain('--sage: #e5eae0');
+    expect(css).toContain('--river: #bfd9e8');
+    expect(css).toContain('--grid: #e4e2db');
+    expect(css).toContain('--orange: #ea580c');
+    expect(css).toContain('--obsidian: #131720');
+    expect(css).not.toMatch(/#0{3,6}\b/i);
   });
 });

@@ -1,6 +1,6 @@
 import { MessageSquareText, PhoneForwarded } from 'lucide-react';
-import type { DispatchTicket, HandoffPacket, SmsRecord, StateSnapshot, TicketRevision } from '../types';
-import { fmtClock, humanize, isOkStatus } from '../format';
+import type { DispatchTicket, HandoffPacket, SmsRecord, StateSnapshot, TicketRevision, ToolCall } from '../types';
+import { fmtClock, isOkStatus } from '../format';
 
 /** Splits "field: old -> new" style change strings into diff parts. */
 export function parseChange(change: string): { field: string | null; from: string | null; to: string } {
@@ -12,180 +12,200 @@ export function parseChange(change: string): { field: string | null; from: strin
   return { field, from: null, to: rest };
 }
 
+/** "reefer_and_tire" -> "Reefer + tire"; "CRITICAL" -> "Critical". */
+export function sentence(value: string | null | undefined): string {
+  if (!value) return '—';
+  const text = value.split('_and_').map((p) => p.replace(/[_-]+/g, ' ').toLowerCase()).join(' + ');
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+export interface ChangeChip {
+  label: string | null;
+  from: string | null;
+  to: string;
+}
+
+/** Turns a server change string into a compact diff chip. */
+export function describeChange(change: string): ChangeChip {
+  const d = parseChange(change);
+  switch (d.field) {
+    case 'milepost':
+      return { label: null, from: d.from && `MP ${d.from}`, to: `MP ${d.to}` };
+    case 'vendor':
+    case 'vendorId':
+      return { label: 'Vendor', from: d.from, to: d.to };
+    case 'issueType':
+      return { label: 'Fault', from: d.from && sentence(d.from), to: sentence(d.to) };
+    case 'priority':
+      return { label: 'Priority', from: d.from && sentence(d.from), to: sentence(d.to) };
+    case 'direction':
+      return { label: 'Direction', from: d.from, to: d.to };
+    default:
+      return { label: d.field ? sentence(d.field) : null, from: d.from, to: d.to };
+  }
+}
+
+/** ETA before and after the latest booking, read from the audited dispatch tool results. */
+export function etaChange(calls: Pick<ToolCall, 'name' | 'result'>[]): { from: number; to: number } | null {
+  const etas = calls
+    .filter((c) => c.name === 'create_or_update_dispatch' && typeof c.result?.etaMin === 'number')
+    .map((c) => c.result.etaMin as number);
+  if (etas.length < 2) return null;
+  const to = etas[etas.length - 1];
+  const from = etas[etas.length - 2];
+  return from === to ? null : { from, to };
+}
+
 const DISPATCHED = /dispatch|confirm|en.?route|assigned|booked/i;
 
-function TicketCard({ ticket }: { ticket: DispatchTicket }) {
+function WorkOrder({ ticket }: { ticket: DispatchTicket }) {
   const dispatched = DISPATCHED.test(ticket.status);
   const critical = ticket.priority.toUpperCase() === 'CRITICAL';
   return (
-    <section className="ticket">
-      <div className="ticket-head">
-        <span className="mono ticket-id">{ticket.ticketId}</span>
-        <span className="mono ticket-rev">REV {ticket.rev}</span>
-        <span className={`tag mono ${dispatched ? 'tag-ok' : 'tag-live'}`}>{ticket.status.toUpperCase()}</span>
+    <section className="card wo">
+      <div className="wo-head">
+        <span className="wo-title">Work order</span>
+        <span className="mono wo-id">
+          {ticket.ticketId} · Rev {ticket.rev}
+        </span>
+        <span className={`status${dispatched ? ' ok' : ' live'}`}>{sentence(ticket.status)}</span>
       </div>
-      <dl className="ticket-grid">
-        <div>
-          <dt>Unit</dt>
-          <dd className="mono">{ticket.unitId}</dd>
+      <div className="wo-vendor">
+        <div className="wo-vendor-copy">
+          <span className="label">Booked vendor</span>
+          <span className="wo-vendor-name">{ticket.vendorName}</span>
         </div>
+        <div className="wo-eta">
+          <span className="wo-eta-num">{ticket.etaMin}</span>
+          <span className="wo-eta-unit">min ETA</span>
+        </div>
+      </div>
+      <dl className="facts">
         <div>
           <dt>Location</dt>
           <dd className="mono">
-            I-80 MP {ticket.milepost} {ticket.direction}
+            I-80 · MP {ticket.milepost} {ticket.direction}
           </dd>
         </div>
         <div>
-          <dt>Issue</dt>
-          <dd>{humanize(ticket.issueType)}</dd>
-        </div>
-        <div>
-          <dt>Vendor</dt>
-          <dd title={ticket.vendorName}>{ticket.vendorName}</dd>
-        </div>
-        <div>
-          <dt>ETA</dt>
-          <dd className="mono">{ticket.etaMin} min</dd>
+          <dt>Fault</dt>
+          <dd>{sentence(ticket.issueType)}</dd>
         </div>
         <div>
           <dt>Priority</dt>
-          <dd className={`mono${critical ? ' cold' : ''}`}>{ticket.priority.toUpperCase()}</dd>
+          <dd className={critical ? 'critical' : undefined}>{sentence(ticket.priority)}</dd>
         </div>
       </dl>
     </section>
   );
 }
 
-function RevisionList({ revisions }: { revisions: TicketRevision[] }) {
-  const ordered = [...revisions].sort((a, b) => b.rev - a.rev);
+function Changes({ revision, eta }: { revision: TicketRevision; eta: { from: number; to: number } | null }) {
+  const chips = revision.changes.map(describeChange);
+  if (eta) chips.push({ label: 'ETA', from: `${eta.from}`, to: `${eta.to} min` });
+  if (!chips.length) return null;
   return (
-    <section className="revisions">
-      <header className="panel-head">
-        <span className="micro">REVISION DIFF</span>
-        <span className="mono dim">{revisions.length ? `${revisions.length} REV` : '—'}</span>
-      </header>
-      {ordered.length === 0 ? (
-        <p className="empty">Mid-call amendments are itemized here.</p>
-      ) : (
-        <ol className="rev-list">
-          {ordered.map((r, idx) => (
-            <li key={String(r.id)} className={idx === 0 ? 'rev latest' : 'rev'}>
-              <div className="rev-head mono">
-                <span className="rev-num">REV {r.rev}</span>
-                <span className="dim">{fmtClock(r.createdAt)}</span>
-              </div>
-              <ul className="rev-changes">
-                {r.changes.map((c, i) => {
-                  const d = parseChange(c);
-                  return (
-                    <li key={i}>
-                      {d.field && <span className="rev-field">{humanize(d.field)}</span>}
-                      {d.from !== null && <span className="mono rev-from">{d.from}</span>}
-                      {d.from !== null && <span className="rev-arrow">→</span>}
-                      <span className={d.from !== null ? 'mono rev-to' : 'rev-text'}>{d.to}</span>
-                    </li>
-                  );
-                })}
-              </ul>
-            </li>
-          ))}
-        </ol>
-      )}
+    <section className="changes">
+      <h3>
+        What changed in Rev {revision.rev}
+        <span className="mono muted">{fmtClock(revision.createdAt)}</span>
+      </h3>
+      <div className="chips">
+        {chips.map((c, i) => (
+          <span key={i} className="chip">
+            {c.label && <span className="chip-label">{c.label}</span>}
+            {c.from !== null && <span className="chip-from">{c.from}</span>}
+            {c.from !== null && <span className="chip-arrow">→</span>}
+            <span className="chip-to">{c.to}</span>
+          </span>
+        ))}
+      </div>
     </section>
   );
 }
 
-function SmsCard({ sms, total }: { sms: SmsRecord | null; total: number }) {
+function SmsPreview({ sms, total }: { sms: SmsRecord; total: number }) {
+  const ok = isOkStatus(sms.status) || /queued|accepted|simulated/i.test(sms.status);
   return (
     <section className="sms">
-      <header className="panel-head">
-        <span className="micro">
-          <MessageSquareText size={12} /> SMS CARD
-        </span>
-        <span className="mono dim">{total ? `${total} SENT` : '—'}</span>
-      </header>
-      {sms ? (
-        <div className="sms-card">
-          <div className="sms-meta mono">
-            <span>YARDLINE DISPATCH</span>
-            <span className={isOkStatus(sms.status) || /queued|accepted/i.test(sms.status) ? 'ok-text' : 'dim'}>
-              {sms.status.toUpperCase()}
-            </span>
-          </div>
-          <p className="sms-body">{sms.body}</p>
-          <div className="sms-foot mono">
-            {sms.ticketId} · REV {sms.rev} · {fmtClock(sms.createdAt)}
-          </div>
+      <h3>
+        <MessageSquareText size={14} /> Text to driver
+        <span className="muted">{total > 1 ? `${total} sent` : 'Sent'}</span>
+      </h3>
+      <div className="phone">
+        <div className="bubble">{sms.body}</div>
+        <div className="bubble-meta">
+          <span className={ok ? 'ok' : undefined}>{sentence(sms.status)}</span>
+          <span className="mono">
+            {sms.ticketId} · Rev {sms.rev} · {fmtClock(sms.createdAt)}
+          </span>
         </div>
-      ) : (
-        <p className="empty">The driver’s confirmation text appears once a vendor is booked.</p>
-      )}
+      </div>
     </section>
   );
 }
 
-function HandoffCard({ packet }: { packet: HandoffPacket }) {
-  const rows: [string, string | null][] = [
-    ['Ticket', packet.ticketId ? `${packet.ticketId}${packet.rev !== null ? ` · REV ${packet.rev}` : ''}` : null],
-    ['Unit', packet.unitId],
-    ['Driver', packet.driverName],
-    ['Location', packet.milepost !== null ? `${packet.corridor ?? 'I-80'} MP ${packet.milepost} ${packet.direction ?? ''}` : null],
-    ['Issue', packet.issueType ? humanize(packet.issueType) : null],
-    ['Vendor', packet.vendorName ? `${packet.vendorName}${packet.etaMin !== null ? ` · ${packet.etaMin} min` : ''}` : null],
-    ['Tools run', String(packet.toolCount)],
+function Handoff({ packet }: { packet: HandoffPacket }) {
+  // Ticket, location and vendor stay on the work order card right below.
+  const rows: [string, string | null, boolean][] = [
+    ['Reason', sentence(packet.reason), false],
+    ['Tools run', String(packet.toolCount), false],
   ];
   return (
     <section className="handoff" role="alert">
-      <header className="handoff-head">
-        <PhoneForwarded size={14} />
-        <span>WARM HANDOFF PACKET</span>
-        <span className="mono handoff-frame">type: end · handoffData</span>
-      </header>
-      <div className="handoff-sev mono">
-        {packet.severity.toUpperCase()} · {humanize(packet.reason)}
+      <div className="handoff-head">
+        <span className="handoff-icon">
+          <PhoneForwarded size={15} />
+        </span>
+        <div className="handoff-copy">
+          <span className="handoff-title">Supervisor handoff</span>
+          <span className="handoff-sub">Warm transfer in progress</span>
+        </div>
+        <span className="sev">{sentence(packet.severity)}</span>
       </div>
-      <dl className="handoff-grid">
+      {packet.summary && <p className="handoff-summary">{packet.summary}</p>}
+      <dl className="facts compact">
         {rows
           .filter(([, v]) => v)
-          .map(([k, v]) => (
+          .map(([k, v, mono]) => (
             <div key={k}>
               <dt>{k}</dt>
-              <dd className={k === 'Ticket' || k === 'Unit' || k === 'Location' ? 'mono' : undefined} title={v ?? undefined}>
-                {v}
-              </dd>
+              <dd className={mono ? 'mono' : undefined}>{v}</dd>
             </div>
           ))}
       </dl>
-      {packet.summary && <p className="handoff-summary">{packet.summary}</p>}
+      <span className="mono handoff-frame">Sent as type: end · handoffData</span>
     </section>
   );
 }
 
-export function DispatchBoard({ snapshot, handoff }: { snapshot: StateSnapshot | null; handoff: HandoffPacket | null }) {
+export function DispatchBoard({
+  snapshot,
+  handoff,
+  toolCalls,
+}: {
+  snapshot: StateSnapshot | null;
+  handoff: HandoffPacket | null;
+  toolCalls: ToolCall[];
+}) {
   const ticket = snapshot?.activeTicket ?? null;
   const sms = snapshot?.smsLog ?? [];
   const latestSms = sms.length ? sms[sms.length - 1] : null;
+  const revisions = [...(snapshot?.revisions ?? [])].sort((a, b) => b.rev - a.rev);
+  const latest = revisions.find((r) => r.rev > 1 && r.changes.length) ?? null;
   return (
-    <div className="panel board">
-      <header className="panel-head">
-        <span className="micro">ACTIVE WORK ORDER</span>
-        <span className="mono dim">{snapshot ? `CALL ${snapshot.state.callCount}` : 'OFFLINE'}</span>
-      </header>
-      <div className="board-body">
-        {handoff && <HandoffCard packet={handoff} />}
-        {ticket ? (
-          <TicketCard ticket={ticket} />
-        ) : (
-          <section className="ticket ticket-empty">
-            <span className="mono ticket-id dim">DSP-————</span>
-            <p className="empty">No work order yet. The dispatcher opens one after the driver is verified and reports a fault.</p>
-          </section>
-        )}
-        <div className="board-split">
-          <RevisionList revisions={snapshot?.revisions ?? []} />
-          <SmsCard sms={latestSms} total={sms.length} />
-        </div>
-      </div>
+    <div className="board">
+      {handoff && <Handoff packet={handoff} />}
+      {ticket ? (
+        <WorkOrder ticket={ticket} />
+      ) : (
+        <section className="empty-card">
+          <span className="empty-title">No work order yet</span>
+          <p>Yardline opens one as soon as the driver is verified and reports a fault. Run the cues below to play the demo call.</p>
+        </section>
+      )}
+      {ticket && latest && <Changes revision={latest} eta={latest.rev === ticket.rev ? etaChange(toolCalls) : null} />}
+      {latestSms && <SmsPreview sms={latestSms} total={sms.length} />}
     </div>
   );
 }

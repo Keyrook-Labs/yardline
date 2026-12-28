@@ -32,7 +32,7 @@ function ConsoleKeyForm({ consoleKey, setConsoleKey }: Pick<Props, 'consoleKey' 
   };
   return (
     <section className="drawer-section">
-      <div className="micro">OPERATOR CONSOLE KEY</div>
+      <h3 className="drawer-h">Operator console key</h3>
       <form className="dial key-form" onSubmit={save}>
         <input
           className="mono"
@@ -44,10 +44,10 @@ function ConsoleKeyForm({ consoleKey, setConsoleKey }: Pick<Props, 'consoleKey' 
           type="password"
           autoComplete="off"
         />
-        <button type="submit" className="btn btn-ink" disabled={!value || invalid}>
+        <button type="submit" className="dbtn dbtn-ink" disabled={!value || invalid}>
           <KeyRound size={14} /> Save
         </button>
-        <button type="button" className="btn" onClick={() => setConsoleKey('')} disabled={!consoleKey}>
+        <button type="button" className="dbtn" onClick={() => setConsoleKey('')} disabled={!consoleKey}>
           Clear
         </button>
       </form>
@@ -55,8 +55,8 @@ function ConsoleKeyForm({ consoleKey, setConsoleKey }: Pick<Props, 'consoleKey' 
         {invalid
           ? 'Use letters, digits and - . _ ~ only; the key travels as a WebSocket subprotocol.'
           : consoleKey
-            ? 'KEY SET · X-Console-Api-Key on REST · auth.<key> on /ws/console · this tab only'
-            : 'NO KEY · needed only when the server sets CONSOLE_API_KEY'}
+            ? 'Key set. Sent as X-Console-Api-Key on REST and auth.<key> on /ws/console, this tab only.'
+            : 'No key. Needed only when the server sets CONSOLE_API_KEY.'}
       </div>
     </section>
   );
@@ -72,7 +72,7 @@ function Frame({ ev }: { ev: ProtocolEvent }) {
           {inbound ? <ArrowDownLeft size={12} /> : <ArrowUpRight size={12} />}
         </span>
         <span className="mono frame-type">{ev.frame_type}</span>
-        <span className="mono dim frame-who">{inbound ? 'TWILIO → APP' : 'APP → TWILIO'}</span>
+        <span className="mono dim frame-who">{inbound ? 'Twilio → app' : 'App → Twilio'}</span>
         <span className="mono dim frame-time">{fmtClock(ev.created_at)}</span>
       </button>
       {open && <pre className="mono frame-json">{prettyJson({ type: ev.frame_type, ...ev.payload })}</pre>}
@@ -123,8 +123,8 @@ export function ProtocolDrawer(props: Props) {
       <aside className={`drawer${open ? ' open' : ''}`} inert={!open} aria-label="ConversationRelay protocol and telemetry">
         <header className="drawer-head">
           <div>
-            <div className="micro">TWILIO CONVERSATIONRELAY</div>
-            <h2>Protocol &amp; Telemetry</h2>
+            <div className="drawer-kicker">Twilio ConversationRelay</div>
+            <h2>Protocol and telemetry</h2>
           </div>
           <button type="button" className="icon-btn" ref={closeRef} onClick={onClose} aria-label="Close drawer (Esc)">
             <X size={16} />
@@ -133,19 +133,19 @@ export function ProtocolDrawer(props: Props) {
 
         <section className="drawer-metrics">
           <div className="metric">
-            <span className="micro">LAST TTFT</span>
+            <span className="metric-label">Last TTFT</span>
             <span className="mono metric-value">{fmtMs(latency?.lastTtftMs)}</span>
           </div>
           <div className="metric">
-            <span className="micro">AVG TTFT</span>
+            <span className="metric-label">Average TTFT</span>
             <span className="mono metric-value">{fmtMs(latency?.averageTtftMs)}</span>
           </div>
           <div className="metric">
-            <span className="micro">SAMPLES</span>
+            <span className="metric-label">Samples</span>
             <span className="mono metric-value">{latency?.samples ?? 0}</span>
           </div>
           <div className="metric">
-            <span className="micro">ACTIVE CALLS</span>
+            <span className="metric-label">Active calls</span>
             <span className="mono metric-value">{health?.activeCalls ?? '—'}</span>
           </div>
         </section>
@@ -162,13 +162,13 @@ export function ProtocolDrawer(props: Props) {
               </div>
             </div>
           </div>
-          <dl className="kv mono">
+          <dl className="kv">
             <div>
-              <dt>SESSION</dt>
+              <dt>Session</dt>
               <dd>{props.sessionId}</dd>
             </div>
             <div>
-              <dt>NUMBER</dt>
+              <dt>Number</dt>
               <dd>{health?.phoneNumber || '—'}</dd>
             </div>
             <div>
@@ -176,21 +176,21 @@ export function ProtocolDrawer(props: Props) {
               <dd>{health?.llmProvider ?? '—'}</dd>
             </div>
             <div>
-              <dt>VOICE SDK</dt>
-              <dd>{health?.voiceSdkConfigured ? 'CONFIGURED' : 'OFF'}</dd>
+              <dt>Voice SDK</dt>
+              <dd>{health?.voiceSdkConfigured ? 'Configured' : 'Off'}</dd>
             </div>
             <div>
               <dt>SMS</dt>
-              <dd>{health?.smsEnabled ? 'ENABLED' : 'PREVIEW ONLY'}</dd>
+              <dd>{health?.smsEnabled ? 'Enabled' : 'Preview only'}</dd>
             </div>
             <div>
-              <dt>SOCKETS</dt>
+              <dt>Sockets</dt>
               <dd>
                 console {props.consoleStatus} · relay {props.relayStatus}
               </dd>
             </div>
             <div>
-              <dt>BUILD</dt>
+              <dt>Build</dt>
               <dd>{health?.version ?? '—'}</dd>
             </div>
           </dl>
@@ -200,7 +200,7 @@ export function ProtocolDrawer(props: Props) {
 
         {health?.outboundEnabled && (
           <section className="drawer-section">
-            <div className="micro">OUTBOUND CALL</div>
+            <h3 className="drawer-h">Outbound call</h3>
             <form className="dial" onSubmit={dial}>
               <input
                 className="mono"
@@ -220,8 +220,8 @@ export function ProtocolDrawer(props: Props) {
                 type="password"
                 autoComplete="off"
               />
-              <button type="submit" className="btn btn-ink" disabled={!validTo || dialing}>
-                <PhoneOutgoing size={14} /> {dialing ? 'Dialing…' : 'Place Call'}
+              <button type="submit" className="dbtn dbtn-ink" disabled={!validTo || dialing}>
+                <PhoneOutgoing size={14} /> {dialing ? 'Dialing…' : 'Place call'}
               </button>
             </form>
             {dialResult && <div className={`mono dial-result${dialResult.ok ? ' ok-text' : ''}`}>{dialResult.message}</div>}
@@ -230,7 +230,7 @@ export function ProtocolDrawer(props: Props) {
 
         <section className="drawer-frames">
           <div className="frames-head">
-            <span className="micro">FRAMES</span>
+            <h3 className="drawer-h">Frames</h3>
             <div className="seg-ctl" role="tablist">
               {(['all', 'inbound', 'outbound'] as Filter[]).map((f) => (
                 <button
@@ -241,7 +241,7 @@ export function ProtocolDrawer(props: Props) {
                   className={filter === f ? 'on' : ''}
                   onClick={() => setFilter(f)}
                 >
-                  {f === 'all' ? `ALL ${events.length}` : f === 'inbound' ? `IN ${counts.inbound}` : `OUT ${counts.outbound}`}
+                  {f === 'all' ? `All ${events.length}` : f === 'inbound' ? `In ${counts.inbound}` : `Out ${counts.outbound}`}
                 </button>
               ))}
             </div>

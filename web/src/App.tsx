@@ -1,26 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import { PanelRightOpen, RotateCcw } from 'lucide-react';
+import { PanelRight, PhoneCall, RotateCcw } from 'lucide-react';
 import { useDispatch } from './useDispatch';
-import { VoiceDeck } from './components/VoiceDeck';
 import { CorridorMap } from './components/CorridorMap';
-import { DispatchBoard } from './components/DispatchBoard';
-import { CallTranscript } from './components/CallTranscript';
+import { DispatchDock } from './components/DispatchDock';
 import { ProtocolDrawer } from './components/ProtocolDrawer';
-import type { LinkStatus } from './types';
 
 function isTypingTarget(t: EventTarget | null): boolean {
   if (!(t instanceof HTMLElement)) return false;
   return t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName);
-}
-
-function Indicator({ label, on, title }: { label: string; on: boolean | LinkStatus; title?: string }) {
-  const state = on === true || on === 'open' ? 'on' : on === 'connecting' ? 'wait' : 'off';
-  return (
-    <span className={`ind ind-${state}`} title={title}>
-      <span className="ind-dot" />
-      {label}
-    </span>
-  );
 }
 
 export default function App() {
@@ -47,68 +34,42 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [onKey]);
 
-  const unitMp = snapshot?.activeTicket?.milepost ?? snapshot?.state.milepost;
-  const emergency = Boolean(snapshot?.activeTicket || snapshot?.state.issueType);
+  const twilioReady = health?.voiceSdkConfigured === true;
+  const connecting = ctl.twilioStatus === 'connecting';
 
   return (
     <div className="app">
-      <header className="masthead">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            <span />
-            <span />
-          </span>
-          <span className="brand-name">YARDLINE</span>
-          <span className="brand-sub">Fleet &amp; Roadside Voice Dispatch</span>
-        </div>
-        <div className="mast-status">
-          {emergency && <span className="tag tag-live mono">LIVE INCIDENT{unitMp !== undefined ? ` · MP ${unitMp}` : ''}</span>}
-          <Indicator label="CONSOLE" on={ctl.consoleStatus} title="/ws/console live link" />
-          <Indicator label="RELAY" on={ctl.relayStatus} title="/ws/relay ConversationRelay line" />
-          <Indicator label="TWILIO" on={health?.twilioConfigured ?? false} />
-          <Indicator label="SMS" on={health?.smsEnabled ?? false} />
-          <span className="mono mast-llm">{health ? health.llmProvider.toUpperCase() : 'SERVER —'}</span>
-        </div>
-        <div className="mast-actions">
-          <span className="mono mast-session" title="Stable console session">
-            {ctl.sessionId}
-          </span>
-          <button type="button" className="btn btn-quiet" onClick={() => void ctl.actions.reset()}>
-            <RotateCcw size={14} /> Reset
-          </button>
-          <button type="button" className="btn btn-quiet" onClick={() => setDrawerOpen(true)} title="Protocol drawer (P)">
-            <PanelRightOpen size={14} /> Protocol
-          </button>
-        </div>
-      </header>
+      <CorridorMap snapshot={snapshot} handoff={ctl.handoff} />
+      <DispatchDock ctl={ctl} />
 
-      <main className="workspace">
-        <VoiceDeck ctl={ctl} />
-        <div className="stage">
-          <section className="panel map-panel">
-            <header className="panel-head">
-              <span className="micro">I-80 CORRIDOR · NEBRASKA · MP 120–170</span>
-              <span className="legend">
-                <span className="lg lg-unit" /> Stranded unit
-                <span className="lg lg-vendor" /> Service vendor
-                <span className="lg lg-route" /> Dispatch route
-              </span>
-            </header>
-            <CorridorMap snapshot={snapshot} handoff={ctl.handoff} />
-          </section>
-          <div className="lower">
-            <DispatchBoard snapshot={snapshot} handoff={ctl.handoff} />
-            <CallTranscript
-              transcripts={snapshot?.transcripts ?? []}
-              streaming={ctl.streaming}
-              interruptions={snapshot?.state.interruptionCount ?? 0}
-            />
-          </div>
-        </div>
-      </main>
+      <nav className="topbar" aria-label="Map controls">
+        <span className="topbar-place">
+          <svg className="topbar-shield" width="18" height="19" viewBox="0 0 24 25" aria-hidden="true">
+            <path d="M2 2C6 3.5 9 3.5 12 1.5C15 3.5 18 3.5 22 2L23.5 8C24.5 16 19 22 12 25C5 22-0.5 16 0.5 8Z" fill="#fff" />
+            <path d="M3.4 3.6C7 4.8 9.6 4.6 12 3.2C14.4 4.6 17 4.8 20.6 3.6L21.6 8.2H2.4Z" fill="#c8102e" />
+            <path d="M2.3 9.4H21.7C22.1 16 17.8 20.6 12 23.4C6.2 20.6 1.9 16 2.3 9.4Z" fill="#003f87" />
+          </svg>I-80 Nebraska · <span className="mono">MP 120–170</span>
+        </span>
+        <span className="topbar-sep" />
+        <span className="mono topbar-session" title="Console session">
+          {ctl.sessionId}
+        </span>
+        <span className="topbar-sep" />
+        <button type="button" className="tbtn" onClick={() => setDrawerOpen(true)} title="Protocol drawer (P)">
+          <PanelRight size={14} /> Protocol
+        </button>
+        {twilioReady && !ctl.lineLive && (
+          <button type="button" className="tbtn" onClick={ctl.actions.callTwilio} disabled={connecting} title="Call through Twilio Voice JS SDK">
+            <PhoneCall size={14} /> Via Twilio
+          </button>
+        )}
+        <button type="button" className="tbtn" onClick={() => void ctl.actions.reset()}>
+          <RotateCcw size={14} /> Reset
+        </button>
+      </nav>
 
       {ctl.notice && (
-        <div className="notice mono" role="status">
+        <div className="toast" role="status">
           {ctl.notice}
         </div>
       )}

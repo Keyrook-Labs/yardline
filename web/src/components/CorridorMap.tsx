@@ -1,179 +1,301 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
-import type { DispatchTicket, FleetUnit, HandoffPacket, StateSnapshot, TicketRevision, Vendor } from '../types';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { Wrench } from 'lucide-react';
+import type { DispatchTicket, HandoffPacket, StateSnapshot, Vendor } from '../types';
+import {
+  CORRIDOR_END_MP,
+  CORRIDOR_START_MP,
+  INTERCHANGES,
+  buildScene,
+  milepostTicks,
+  milepostX,
+  mpLabel,
+  offsetCurve,
+  projectMilepost,
+  railY,
+  relocationFrom,
+  riverY,
+  roadY,
+  sampleCurve,
+  toPath,
+  unitTitle,
+  vendorLabel,
+  vendorMeta,
+  type MapFrame,
+  type Pt,
+  type Rect,
+} from '../mapScene';
 
-export const CORRIDOR_START_MP = 120;
-export const CORRIDOR_END_MP = 170;
-export const MAP_HEIGHT = 190;
-export const MAP_PAD_X = 40;
-
-export interface Interchange {
-  mp: number;
-  name: string;
-}
-
-export const INTERCHANGES: readonly Interchange[] = [
-  { mp: 126, name: 'Ogallala' },
-  { mp: 158, name: 'North Platte' },
-  { mp: 167, name: 'Gothenburg' },
-];
-
-/** Projects a milepost to an x coordinate on a strip of `width` px; clamps to the corridor. */
-export function projectMilepost(mp: number, width: number, padX = MAP_PAD_X): number {
-  const span = CORRIDOR_END_MP - CORRIDOR_START_MP;
-  const clamped = Math.min(CORRIDOR_END_MP, Math.max(CORRIDOR_START_MP, mp));
-  const usable = Math.max(0, width - padX * 2);
-  return padX + ((clamped - CORRIDOR_START_MP) / span) * usable;
-}
-
-/** Major ticks every 5 miles, minor every mile. */
-export function milepostTicks(): { mp: number; major: boolean }[] {
-  const out: { mp: number; major: boolean }[] = [];
-  for (let mp = CORRIDOR_START_MP; mp <= CORRIDOR_END_MP; mp += 1) out.push({ mp, major: mp % 5 === 0 });
-  return out;
-}
-
-/* ------------------------------------------------------------------ */
-/* Text metrics and callout layout                                     */
-/* ------------------------------------------------------------------ */
-
-/** Conservative advance widths: 11px Plex Sans 600 and 9.5px Plex Mono (0.6em). */
-export const NAME_FONT = { css: '600 11px "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif', charW: 6.7 };
-export const META_FONT = { css: '400 9.5px "IBM Plex Mono", ui-monospace, Menlo, monospace', charW: 5.8 };
-
-let measureCtx: CanvasRenderingContext2D | null | undefined;
-
-/** Text width in px. Uses canvas metrics when available, never less than the estimate. */
-export function textWidth(text: string, font: { css: string; charW: number }): number {
-  const estimate = text.length * font.charW;
-  if (measureCtx === undefined) {
-    try {
-      measureCtx = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null;
-    } catch {
-      measureCtx = null;
-    }
-  }
-  if (!measureCtx) return estimate;
-  measureCtx.font = font.css;
-  return Math.max(estimate, measureCtx.measureText(text).width);
-}
-
-export const PLATE_PAD_X = 8;
-
-/** Plate width that fits every line in full, so labels never need an ellipsis. */
-export function plateWidth(name: string, meta: string): number {
-  const content = Math.max(textWidth(name, NAME_FONT), textWidth(meta, META_FONT));
-  return Math.ceil(content + PLATE_PAD_X * 2 + 6);
-}
-
-export function vendorLabel(v: Pick<Vendor, 'name' | 'shortName'>): string {
-  return v.shortName || v.name;
-}
-
-export function vendorMeta(v: Pick<Vendor, 'milepost' | 'liveEtaMin'>): string {
-  return `MP ${v.milepost} · ETA ${v.liveEtaMin} MIN`;
-}
-
-export interface TagSlot {
-  id: string;
-  x: number;
-  width: number;
-}
-
-/**
- * Places callouts as close to their anchors as possible without overlap. A forward pass
- * resolves collisions, a backward pass pulls tags inside `maxX`, and a final forward pass
- * restores `minX` and the gaps.
- */
-export function layoutTags(
-  items: { id: string; x: number; width?: number }[],
-  tagWidth: number,
-  gap = 6,
-  maxX = Infinity,
-  minX = -Infinity,
-): TagSlot[] {
-  const sorted = [...items].sort((a, b) => a.x - b.x);
-  const widths = sorted.map((item) => item.width ?? tagWidth);
-  const lefts = sorted.map((item, i) => item.x - widths[i] / 2);
-  for (let i = 0; i < lefts.length; i += 1) {
-    lefts[i] = Math.max(lefts[i], i === 0 ? minX : lefts[i - 1] + widths[i - 1] + gap);
-  }
-  for (let i = lefts.length - 1; i >= 0; i -= 1) {
-    lefts[i] = Math.min(lefts[i], i === lefts.length - 1 ? maxX - widths[i] : lefts[i + 1] - gap - widths[i]);
-  }
-  for (let i = 0; i < lefts.length; i += 1) {
-    lefts[i] = Math.max(lefts[i], i === 0 ? minX : lefts[i - 1] + widths[i - 1] + gap);
-  }
-  return sorted.map((item, i) => ({ id: item.id, x: lefts[i], width: widths[i] }));
-}
-
-const RELOCATION = /^milepost:\s*(\d+(?:\.\d+)?)\s*(?:->|→)\s*(\d+(?:\.\d+)?)$/;
-
-/** The milepost the unit moved from in the most recent relocation that ends at `currentMp`. */
-export function relocationFrom(revisions: Pick<TicketRevision, 'rev' | 'changes'>[], currentMp: number): number | null {
-  const latestFirst = [...revisions].sort((a, b) => b.rev - a.rev);
-  for (const revision of latestFirst) {
-    for (const change of revision.changes) {
-      const m = RELOCATION.exec(change.trim());
-      if (m) return Number(m[2]) === currentMp && Number(m[1]) !== currentMp ? Number(m[1]) : null;
-    }
-  }
-  return null;
-}
-
-/** Centers a label on the span [a, b] when it fits, otherwise sets it outside the `a` end. */
-export function spanLabelX(a: number, b: number, labelW: number, margin = 6): { x: number; anchor: 'middle' | 'start' | 'end' } {
-  if (Math.abs(b - a) >= labelW + margin * 2) return { x: (a + b) / 2, anchor: 'middle' };
-  return a <= b ? { x: a - margin, anchor: 'end' } : { x: a + margin, anchor: 'start' };
-}
-
-/** Centers the ETA pill on the route but keeps it clear of the unit marker. */
-export function etaPillX(vendorX: number, unitX: number, pillW: number, left: number, right: number, clear = 10): number {
-  const mid = (vendorX + unitX) / 2;
-  const cx = vendorX <= unitX ? Math.min(mid, unitX - clear - pillW / 2) : Math.max(mid, unitX + clear + pillW / 2);
-  return Math.min(right - pillW / 2, Math.max(left + pillW / 2, cx));
-}
-
-function useWidth<T extends HTMLElement>(): [RefObject<T | null>, number] {
+function useSize<T extends HTMLElement>(): [RefObject<T | null>, { w: number; h: number }] {
   const ref = useRef<T>(null);
-  const [width, setWidth] = useState(860);
+  const [size, setSize] = useState(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    h: typeof window !== 'undefined' ? window.innerHeight : 800,
+  }));
   useEffect(() => {
     const el = ref.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect.width;
-      if (w) setWidth(Math.round(w));
+      const r = entries[0]?.contentRect;
+      if (r && r.width && r.height) setSize({ w: Math.round(r.width), h: Math.round(r.height) });
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-  return [ref, width];
-}
-
-const ROAD_TOP = 96;
-const ROAD_BOTTOM = 124;
-const LANE_EB = 117;
-const LANE_WB = 103;
-const TAG_Y = 146;
-const TAG_H = 38;
-const UNIT_TAG_Y = 46;
-const UNIT_TAG_H = 34;
-const DIM_Y = 88;
-const PILL_H = 14;
-const NOTCH = 8;
-
-interface Props {
-  snapshot: StateSnapshot | null;
-  handoff: HandoffPacket | null;
+  return [ref, size];
 }
 
 function isAssigned(v: Vendor, ticket: DispatchTicket | null): boolean {
   return ticket ? ticket.vendorId === v.id : v.selected === true;
 }
 
+function box(r: Rect): CSSProperties {
+  return { left: r.x, top: r.y, width: r.w, height: r.h };
+}
+
+function at(p: Pt): CSSProperties {
+  return { left: p.x, top: p.y };
+}
+
+const REEFER = (t: number) => `Reefer ${t > 0 ? '+' : t < 0 ? '−' : ''}${Math.abs(t)}°F`;
+
+function issueShort(issue: string | null | undefined): string | null {
+  if (!issue) return null;
+  const parts = issue.split('_and_').map((p) => p.replace(/_/g, ' '));
+  const text = parts.join(' + ');
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/* ------------------------------------------------------------------ */
+/* Cartography                                                         */
+/* ------------------------------------------------------------------ */
+
+function bandBelow(fn: (x: number) => number, w: number, h: number): string {
+  const pts = sampleCurve(fn, -20, w + 20, 10);
+  return `${toPath(pts)}L${w + 20} ${h + 20}L-20 ${h + 20}Z`;
+}
+
+function bandAbove(fn: (x: number) => number, w: number): string {
+  const pts = sampleCurve(fn, -20, w + 20, 10);
+  return `${toPath(pts)}L${w + 20} -20L-20 -20Z`;
+}
+
+/** Deterministic block pattern for a built-up area. */
+function townBlocks(cx: number, cy: number, rx: number, ry: number, seed: number): Rect[] {
+  const out: Rect[] = [];
+  const cell = 9;
+  for (let gx = -rx; gx <= rx; gx += cell) {
+    for (let gy = -ry; gy <= ry; gy += cell) {
+      const d = (gx * gx) / (rx * rx) + (gy * gy) / (ry * ry);
+      const n = Math.abs(Math.sin(gx * 12.9898 + gy * 78.233 + seed) * 43758.5453) % 1;
+      if (d > 1 || (d > 0.55 && n < 0.45) || n < 0.08) continue;
+      out.push({ x: cx + gx, y: cy + gy, w: cell - 2, h: cell - 2 });
+    }
+  }
+  return out;
+}
+
+function lakePath(cx: number, cy: number): string {
+  // Lake McConaughy: long, narrow and fattest at the Kingsley Dam end.
+  return [
+    `M${cx - 92} ${cy - 6}`,
+    `C${cx - 70} ${cy - 22} ${cx - 34} ${cy - 20} ${cx - 6} ${cy - 24}`,
+    `C${cx + 24} ${cy - 28} ${cx + 52} ${cy - 30} ${cx + 74} ${cy - 18}`,
+    `C${cx + 90} ${cy - 9} ${cx + 88} ${cy + 10} ${cx + 70} ${cy + 14}`,
+    `C${cx + 44} ${cy + 20} ${cx + 18} ${cy + 6} ${cx - 10} ${cy + 6}`,
+    `C${cx - 40} ${cy + 6} ${cx - 72} ${cy + 12} ${cx - 92} ${cy - 6}Z`,
+  ].join('');
+}
+
+function InterstateShield({ x, y }: { x: number; y: number }) {
+  return (
+    <g className="shield-i" transform={`translate(${x - 12}, ${y - 13})`}>
+      <path d="M2 2C6 3.5 9 3.5 12 1.5C15 3.5 18 3.5 22 2L23.5 8C24.5 16 19 22 12 25C5 22-0.5 16 0.5 8Z" className="shield-i-white" />
+      <path d="M3.4 3.6C7 4.8 9.6 4.6 12 3.2C14.4 4.6 17 4.8 20.6 3.6L21.6 8.2H2.4Z" className="shield-i-red" />
+      <path d="M2.3 9.4H21.7C22.1 16 17.8 20.6 12 23.4C6.2 20.6 1.9 16 2.3 9.4Z" className="shield-i-blue" />
+      <text x="12" y="19.2" textAnchor="middle" className="shield-i-text">
+        80
+      </text>
+    </g>
+  );
+}
+
+function Cartography({ f }: { f: MapFrame }) {
+  const { width: w, height: h } = f;
+  const road = (x: number) => roadY(x, f);
+  const river = (x: number) => riverY(x, f);
+  const rail = (x: number) => railY(x, f);
+
+  return useMemo(() => {
+    const roadPts = sampleCurve(road, -30, w + 30, 4);
+    const riverPts = sampleCurve(river, -30, w + 30, 4);
+    const braid = sampleCurve((x) => river(x) + 7 + 4 * Math.sin(x / 23), -30, w + 30, 4);
+    const railPts = sampleCurve(rail, -30, w + 30, 6);
+    const us30 = offsetCurve(railPts, 9);
+    const grid = f.pxPerMile * 2;
+    const gridXs: number[] = [];
+    for (let x = f.x0 - Math.ceil(f.x0 / grid) * grid; x <= w; x += grid) gridXs.push(x);
+    const gridYs: number[] = [];
+    for (let y = f.cy - Math.ceil(f.cy / grid) * grid; y <= h; y += grid) gridYs.push(y);
+    const countyXs: number[] = [];
+    for (let mp = CORRIDOR_START_MP - 18; mp <= CORRIDOR_END_MP + 12; mp += 6) {
+      if (!INTERCHANGES.some((ix) => Math.abs(ix.mp - mp) < 2)) countyXs.push(f.x0 + (mp - CORRIDOR_START_MP) * f.pxPerMile);
+    }
+    const north = [0, 1, 2, 3, 4].map((k) => (x: number) => road(x) - 168 - k * 30 + (10 + k * 2) * Math.sin(x / (150 + k * 20) + k * 1.7));
+    const south = [0, 1, 2, 3, 4, 5].map((k) => (x: number) => road(x) + 112 + k * 32 + (9 + k * 2) * Math.sin(x / (170 + k * 15) + k * 1.1));
+    const ogX = milepostX(126, f);
+    const lake = { x: ogX + 18, y: rail(ogX) - 74 };
+    const countyLineX = milepostX(137.5, f);
+    const towns = INTERCHANGES.map((ix, i) => {
+      const x = milepostX(ix.mp, f);
+      const big = ix.town === 'North Platte';
+      const cy = rail(x) - (big ? 14 : 8);
+      return { ...ix, x, cy, rx: big ? 52 : 26, ry: big ? 30 : 16, blocks: townBlocks(x, cy, big ? 52 : 26, big ? 30 : 16, i * 7.3) };
+    });
+    const npX = milepostX(158, f);
+    const yardFrom = npX - f.pxPerMile * 7.5;
+    const yardTo = npX - f.pxPerMile * 1.5;
+    const yardBase = sampleCurve(rail, yardFrom, yardTo, 6);
+    const riverLabelFrom = milepostX(147, f);
+    const riverLabel = sampleCurve(river, riverLabelFrom, riverLabelFrom + 130, 6);
+
+    return (
+      <g className="carto">
+        <rect x={0} y={0} width={w} height={h} className="land" />
+        {north.map((fn, k) => (
+          <path key={`nb${k}`} d={bandAbove(fn, w)} className="relief" />
+        ))}
+        {south.map((fn, k) => (
+          <path key={`sb${k}`} d={bandBelow(fn, w, h)} className="relief" />
+        ))}
+        {[...north, ...south].map((fn, k) => (
+          <path key={`c${k}`} d={toPath(sampleCurve(fn, -20, w + 20, 10))} className={k % 2 ? 'contour minor' : 'contour'} />
+        ))}
+        <path d={toPath(riverPts)} className="valley-outer" />
+        <path d={toPath(riverPts)} className="valley" />
+
+        <g className="sections">
+          {gridXs.map((x) => (
+            <line key={`gx${x}`} x1={x} x2={x} y1={0} y2={h} />
+          ))}
+          {gridYs.map((y) => (
+            <line key={`gy${y}`} x1={0} x2={w} y1={y} y2={y} />
+          ))}
+        </g>
+        <g className="county-roads">
+          {countyXs.map((x) => (
+            <path key={`cr${x}`} d={`M${x} 0V${h}`} />
+          ))}
+          {[f.cy + 150, f.cy - 210].map((y) => (
+            <path key={`ce${y}`} d={`M0 ${y}H${w}`} />
+          ))}
+        </g>
+        <path d={`M${countyLineX} 0V${h}`} className="county-line" />
+        <text x={countyLineX - 12} y={f.bottom - 28} textAnchor="end" className="county-label">
+          Keith County
+        </text>
+        <text x={countyLineX + 12} y={f.bottom - 28} className="county-label">
+          Lincoln County
+        </text>
+
+        <path d={lakePath(lake.x, lake.y)} className="lake" />
+        <text x={ogX + 12} y={lake.y - 34} className="water-label">
+          Lake McConaughy
+        </text>
+
+        <path d={toPath(braid)} className="river braid" />
+        <path d={toPath(riverPts)} className="river" />
+        <path id="yl-river-label" d={toPath(riverLabel)} fill="none" stroke="none" />
+        <text className="water-label" dy={-8}>
+          <textPath href="#yl-river-label">Platte River</textPath>
+        </text>
+
+        {towns.map((t) => (
+          <g key={t.town} className="town">
+            {t.blocks.map((b, i) => (
+              <rect key={i} x={b.x} y={b.y} width={b.w} height={b.h} rx={1} />
+            ))}
+          </g>
+        ))}
+
+        <g className="rail-yard">
+          {[-6, -3, 3, 6].map((d) => (
+            <path key={d} d={toPath(offsetCurve(yardBase, d))} />
+          ))}
+        </g>
+        <path d={toPath(railPts)} className="rail-ties" />
+        <path d={toPath(railPts)} className="rail" />
+        <path d={toPath(us30)} className="us-road casing" />
+        <path d={toPath(us30)} className="us-road" />
+        <text x={(yardFrom + yardTo) / 2} y={rail((yardFrom + yardTo) / 2) + 17} textAnchor="middle" className="poi-label">
+          Bailey Yard
+        </text>
+
+        {towns.map((t) => {
+          const x = t.x;
+          const pts = sampleCurve((y) => x + 5 * Math.sin(y / 90), -10, h + 10, 10).map((p) => ({ x: p.y, y: p.x }));
+          return (
+            <g key={`sr${t.town}`}>
+              <path d={toPath(pts)} className="state-road casing" />
+              <path d={toPath(pts)} className="state-road" />
+            </g>
+          );
+        })}
+
+        <path d={toPath(roadPts)} className="i80 casing" />
+        <path d={toPath(roadPts)} className="i80 fill" />
+        <path d={toPath(roadPts)} className="i80 median" />
+
+        {towns.map((t) => {
+          const p = projectMilepost(t.mp, f);
+          return (
+            <g key={`ix${t.mp}`} className="interchange">
+              <path d={`M${p.x} ${p.y - 11}L${p.x + 13} ${p.y}L${p.x} ${p.y + 11}L${p.x - 13} ${p.y}Z`} className="ramp casing" />
+              <path d={`M${p.x} ${p.y - 11}L${p.x + 13} ${p.y}L${p.x} ${p.y + 11}L${p.x - 13} ${p.y}Z`} className="ramp" />
+              <rect x={p.x - 2.5} y={p.y - 9} width={5} height={18} rx={1} className="overpass" />
+            </g>
+          );
+        })}
+
+        {towns.map((t) => (
+          <text
+            key={`tl${t.town}`}
+            x={t.x}
+            y={t.cy - t.ry - 10}
+            textAnchor="middle"
+            className={t.town === 'North Platte' ? 'town-label big' : 'town-label'}
+          >
+            {t.town}
+          </text>
+        ))}
+
+        <g className="ticks">
+          {milepostTicks().map(({ mp, major }) => {
+            const p = projectMilepost(mp, f);
+            return <line key={mp} x1={p.x} x2={p.x} y1={p.y + 7} y2={p.y + (major ? 12 : 9.5)} className={major ? 'major' : undefined} />;
+          })}
+        </g>
+
+        <InterstateShield x={milepostX(121.8, f)} y={road(milepostX(121.8, f))} />
+        <InterstateShield x={milepostX(163.3, f)} y={road(milepostX(163.3, f))} />
+      </g>
+    );
+    // The frame is fully determined by the viewport size.
+  }, [f.width, f.height]);
+}
+
+/* ------------------------------------------------------------------ */
+/* Map                                                                 */
+/* ------------------------------------------------------------------ */
+
+interface Props {
+  snapshot: StateSnapshot | null;
+  handoff: HandoffPacket | null;
+}
+
 export function CorridorMap({ snapshot, handoff }: Props) {
-  const [ref, width] = useWidth<HTMLDivElement>();
+  const [ref, size] = useSize<HTMLDivElement>();
   const ticket = snapshot?.activeTicket ?? null;
-  const unit: FleetUnit | null = snapshot?.unit ?? null;
+  const unit = snapshot?.unit ?? null;
   const state = snapshot?.state;
   const vendors = snapshot?.vendors ?? [];
 
@@ -181,250 +303,182 @@ export function CorridorMap({ snapshot, handoff }: Props) {
   const showUnit = Boolean(unit || state?.unitId || hasIncident);
   const unitMp = ticket?.milepost ?? state?.milepost ?? unit?.milepost ?? 142;
   const direction = (ticket?.direction ?? state?.direction ?? unit?.direction ?? 'EB').toUpperCase();
-  const laneY = direction === 'WB' ? LANE_WB : LANE_EB;
-  const oppositeLaneY = direction === 'WB' ? LANE_EB : LANE_WB;
-  const unitX = projectMilepost(unitMp, width);
-  const unitLabel = unit?.unitId ?? state?.unitId ?? 'UNKNOWN UNIT';
-  const mpLabel = `MP ${unitMp.toFixed(unitMp % 1 ? 1 : 0)} ${direction}`;
+  const handoffActive = Boolean(handoff || state?.handoffTriggered);
   const reefer = unit?.reeferTempF ?? null;
-
-  const left = projectMilepost(CORRIDOR_START_MP, width);
-  const right = projectMilepost(CORRIDOR_END_MP, width);
+  const issue = issueShort(ticket?.issueType ?? state?.issueType);
+  const sub = handoffActive
+    ? 'Supervisor handoff in progress'
+    : [issue, reefer !== null ? REEFER(reefer) : null].filter(Boolean).join(' · ') || 'Location reported';
 
   const assigned = vendors.find((v) => isAssigned(v, ticket)) ?? null;
-  const assignedX = assigned ? projectMilepost(assigned.milepost, width) : null;
-  const plates = vendors.map((v) => ({
-    id: v.id,
-    x: projectMilepost(v.milepost, width),
-    width: plateWidth(vendorLabel(v), vendorMeta(v)),
-  }));
-  const slots = layoutTags(plates, 0, 8, width - 4, 4);
-  const slotFor = (id: string) => slots.find((s) => s.id === id) ?? { id, x: 0, width: 0 };
-
-  const routeShown = Boolean(assigned && assignedX !== null && showUnit && Math.abs(assignedX - unitX) > 1);
-  const etaMin = ticket?.etaMin ?? assigned?.liveEtaMin ?? null;
-  const etaText = etaMin !== null ? `ETA ${etaMin} MIN` : '';
-  const pillW = Math.ceil(textWidth(etaText, META_FONT)) + 22;
-  const pillX = assignedX !== null ? etaPillX(assignedX, unitX, pillW, left, right) : 0;
-
+  const etaMin = ticket?.etaMin ?? (assigned ? assigned.liveEtaMin : null);
   const ghostMp = ticket && showUnit ? relocationFrom(snapshot?.revisions ?? [], unitMp) : null;
-  const ghostX = ghostMp !== null ? projectMilepost(ghostMp, width) : null;
-  const ghostText = ghostMp !== null ? `MP ${ghostMp} → MP ${unitMp}` : '';
-  const ghostLabelW = Math.ceil(textWidth(ghostText, META_FONT)) + 10;
-  const ghostLabel = ghostX !== null ? spanLabelX(ghostX, unitX, ghostLabelW) : null;
-  const ghostPlateX = ghostLabel
-    ? ghostLabel.anchor === 'middle'
-      ? ghostLabel.x - ghostLabelW / 2
-      : ghostLabel.anchor === 'end'
-        ? ghostLabel.x - ghostLabelW
-        : ghostLabel.x
-    : 0;
 
-  const unitTagW = (reefer !== null ? 142 : 92) + (hasIncident ? NOTCH : 0);
-  const flipTag = unitX > width - unitTagW - 12;
-  const tagOffset = flipTag ? -(unitTagW - 10) : -10;
-  // The swallowtail notch sits on the plate edge away from the pole.
-  const flagPath = flipTag
-    ? `M0 0H${unitTagW}V${UNIT_TAG_H}H0L${NOTCH} ${UNIT_TAG_H / 2}Z`
-    : `M0 0H${unitTagW}L${unitTagW - NOTCH} ${UNIT_TAG_H / 2}L${unitTagW} ${UNIT_TAG_H}H0Z`;
-  const textX = flipTag && hasIncident ? NOTCH + 8 : 8;
+  const scene = useMemo(
+    () =>
+      buildScene({
+        width: size.w,
+        height: size.h,
+        unit: showUnit
+          ? { mp: unitMp, direction, title: unitTitle(unit?.unitId ?? state?.unitId), chip: mpLabel(unitMp, direction), sub }
+          : null,
+        ghostMp,
+        vendors: vendors.map((v) => ({
+          id: v.id,
+          name: vendorLabel(v),
+          meta: vendorMeta(v),
+          mp: v.milepost,
+          assigned: Boolean(ticket) && isAssigned(v, ticket),
+        })),
+        etaText: ticket && etaMin !== null ? `${etaMin} min` : null,
+      }),
+    [size.w, size.h, showUnit, unitMp, direction, unit?.unitId, state?.unitId, sub, ghostMp, vendors, ticket, etaMin],
+  );
 
-  const handoffActive = Boolean(handoff || state?.handoffTriggered);
+  const f = scene.frame;
+  const routeD = scene.route ? toPath(scene.route) : '';
 
   return (
-    <div className="corridor" ref={ref}>
-      <svg
-        className="corridor-svg"
-        width={width}
-        height={MAP_HEIGHT}
-        viewBox={`0 0 ${width} ${MAP_HEIGHT}`}
-        role="img"
-        aria-label={`I-80 corridor, milepost ${CORRIDOR_START_MP} to ${CORRIDOR_END_MP}`}
-      >
-        <defs>
-          <pattern id="yl-grid" width="16" height="16" patternUnits="userSpaceOnUse">
-            <path d="M16 0H0V16" fill="none" stroke="rgba(22,24,28,0.045)" strokeWidth="1" />
-          </pattern>
-          <marker id="yl-arrow" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M0 0L8 4L0 8Z" fill="#e8541e" />
-          </marker>
-          <marker id="yl-dim" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M0 0L8 4L0 8Z" fill="#525866" />
-          </marker>
-        </defs>
-        <rect x="0" y="0" width={width} height={MAP_HEIGHT} fill="url(#yl-grid)" />
+    <div className="map" ref={ref} aria-label={`I-80 Nebraska corridor map, milepost ${CORRIDOR_START_MP} to ${CORRIDOR_END_MP}`}>
+      <svg className="map-svg" width={f.width} height={f.height} viewBox={`0 0 ${f.width} ${f.height}`} role="img" aria-hidden="true">
+        <Cartography f={f} />
 
-        {/* Interchanges */}
-        {INTERCHANGES.map((ix) => {
-          const x = projectMilepost(ix.mp, width);
+        {scene.vendors.map((v) => {
+          const lx = Math.min(v.plate.x + v.plate.w - 12, Math.max(v.plate.x + 12, v.pin.x));
           return (
-            <g key={ix.name} className="ix">
-              <line x1={x} x2={x} y1={36} y2={ROAD_TOP} className="ix-stem" />
-              <text x={x} y={18} textAnchor="middle" className="ix-name">
-                {ix.name.toUpperCase()}
-              </text>
-              <text x={x} y={30} textAnchor="middle" className="ix-exit">
-                EXIT {ix.mp}
-              </text>
-              <rect x={x - 5} y={ROAD_TOP - 5} width={10} height={10} className="ix-node" />
-            </g>
-          );
-        })}
-
-        {/* Carriageways */}
-        <rect x={left} y={ROAD_TOP} width={right - left} height={ROAD_BOTTOM - ROAD_TOP} className="road" />
-        <line x1={left} x2={right} y1={ROAD_TOP} y2={ROAD_TOP} className="road-edge" />
-        <line x1={left} x2={right} y1={ROAD_BOTTOM} y2={ROAD_BOTTOM} className="road-edge" />
-        <line x1={left} x2={right} y1={(ROAD_TOP + ROAD_BOTTOM) / 2} y2={(ROAD_TOP + ROAD_BOTTOM) / 2} className="road-median" />
-        <text x={left} y={ROAD_TOP - 8} className="road-dir">
-          ← WB · CHEYENNE
-        </text>
-        <text x={right} y={ROAD_TOP - 8} textAnchor="end" className="road-dir">
-          LINCOLN · EB →
-        </text>
-        <g className="shield" transform={`translate(${left + 6}, ${ROAD_TOP + 4})`}>
-          <rect width="30" height="20" rx="2" />
-          <text x="15" y="14" textAnchor="middle">
-            I-80
-          </text>
-        </g>
-
-        {/* Milepost ticks */}
-        {milepostTicks().map(({ mp, major }) => {
-          const x = projectMilepost(mp, width);
-          return (
-            <g key={mp}>
-              <line x1={x} x2={x} y1={ROAD_BOTTOM + 2} y2={ROAD_BOTTOM + (major ? 9 : 5)} className={major ? 'tick major' : 'tick'} />
-              {major && (
-                <text x={x} y={ROAD_BOTTOM + 20} textAnchor="middle" className="tick-label">
-                  {mp}
-                </text>
-              )}
-            </g>
-          );
-        })}
-
-        {/* Relocation ghost: where the driver first reported, dimensioned to the amended milepost */}
-        {ghostX !== null && ghostLabel && (
-          <g key={`ghost-${ghostMp}-${unitMp}`} className="ghost" aria-label={ghostText}>
-            <line x1={ghostX} x2={ghostX} y1={DIM_Y - 4} y2={ROAD_TOP} className="ghost-tick" />
-            <line x1={ghostX} x2={unitX} y1={DIM_Y} y2={DIM_Y} className="ghost-dim" markerEnd="url(#yl-dim)" />
-            <circle cx={ghostX} cy={laneY} r={4.5} className="ghost-dot" />
-            <rect x={ghostPlateX} y={DIM_Y - 6} width={ghostLabelW} height={12} className="ghost-plate" />
-            <text x={ghostLabel.x + (ghostLabel.anchor === 'end' ? -5 : ghostLabel.anchor === 'start' ? 5 : 0)} y={DIM_Y + 3.5} textAnchor={ghostLabel.anchor} className="ghost-text">
-              {ghostText}
-            </text>
-          </g>
-        )}
-
-        {/* Dispatch route */}
-        {routeShown && assignedX !== null && assigned && (
-          <g key={`${assigned.id}-${unitMp}`} className="route">
-            <line x1={assignedX} x2={unitX} y1={laneY} y2={laneY} className="route-base" />
-            <line
-              x1={assignedX}
-              x2={unitX + (assignedX < unitX ? -9 : 9)}
-              y1={laneY}
-              y2={laneY}
-              className="route-flow"
-              markerEnd="url(#yl-arrow)"
+            <path
+              key={`lead-${v.id}`}
+              d={`M${v.pin.x} ${v.pin.y + 10}L${v.pin.x} ${v.pin.y + 16}L${lx} ${v.plate.y - 4}L${lx} ${v.plate.y}`}
+              className={v.assigned ? 'leader on' : 'leader'}
             />
-          </g>
-        )}
-
-        {/* Vendors */}
-        {vendors.map((v) => {
-          const x = projectMilepost(v.milepost, width);
-          const slot = slotFor(v.id);
-          const on = isAssigned(v, ticket);
-          return (
-            <g key={v.id} className={on ? 'vendor on' : 'vendor'}>
-              <path d={`M${x} ${ROAD_BOTTOM - 4} l5 5 l-5 5 l-5 -5Z`} className="vendor-node" />
-              <path d={`M${x} ${ROAD_BOTTOM + 10} V${TAG_Y} H${slot.x + slot.width / 2}`} className="vendor-stem" />
-              <g transform={`translate(${slot.x}, ${TAG_Y})`}>
-                <rect width={slot.width} height={TAG_H} className="vendor-tag" />
-                {on && <rect x={slot.width - 10} y={4} width={6} height={6} className="vendor-mark" />}
-                <text x={PLATE_PAD_X} y={15} className="vendor-name">
-                  {vendorLabel(v)}
-                  <title>{v.name}</title>
-                </text>
-                <text x={PLATE_PAD_X} y={30} className="vendor-meta">
-                  {vendorMeta(v)}
-                </text>
-              </g>
-            </g>
           );
         })}
+        {scene.vendors.map((v) => {
+          const road = projectMilepost(v.mp, f);
+          return <path key={`yard-${v.id}`} d={`M${road.x} ${road.y + 6}L${v.pin.x} ${v.pin.y - 8}`} className="yard-road" />;
+        })}
 
-        {/* Live ETA over the route vector */}
-        {routeShown && etaText && (
-          <g key={`eta-${etaMin}`} className="eta-pill" transform={`translate(${pillX - pillW / 2}, ${oppositeLaneY - PILL_H / 2})`}>
-            <rect width={pillW} height={PILL_H} rx={PILL_H / 2} className="eta-pill-body" />
-            <circle cx={8} cy={PILL_H / 2} r={2.5} className="eta-pill-live" />
-            <text x={14} y={10} className="eta-pill-text">
-              {etaText}
+        {scene.exits.map((e) => (
+          <g key={e.mp} className="exit-tab" transform={`translate(${e.rect.x}, ${e.rect.y})`}>
+            <rect width={e.rect.w} height={e.rect.h} rx={3.5} />
+            <text x={e.rect.w / 2} y={12} textAnchor="middle">
+              {e.text}
             </text>
           </g>
-        )}
+        ))}
+        {scene.ticks.map((t) => (
+          <text key={t.mp} x={t.at.x} y={t.at.y} textAnchor="middle" className="tick-label">
+            {t.mp}
+          </text>
+        ))}
 
-        {/* Stranded unit with milepost flag */}
-        {showUnit && (
-          <g className={hasIncident ? 'unit live' : 'unit'} style={{ transform: `translate(${unitX}px, 0px)` }}>
-            {hasIncident && <circle cx={0} cy={laneY} r={7} className="unit-pulse" />}
-            <circle cx={0} cy={laneY} r={4.5} className="unit-dot" />
-            <line x1={0} x2={0} y1={laneY - 6} y2={UNIT_TAG_Y + UNIT_TAG_H} className="unit-stem" />
-            <g transform={`translate(${tagOffset}, ${UNIT_TAG_Y})`}>
-              {hasIncident ? (
-                <path d={flagPath} className="unit-flag" />
-              ) : (
-                <rect width={unitTagW} height={UNIT_TAG_H} className="unit-tag" />
-              )}
-              <text x={textX} y={14} className={hasIncident ? 'unit-flag-mp' : 'unit-id'}>
-                {hasIncident ? mpLabel : unitLabel}
-              </text>
-              <text x={textX} y={27} className={hasIncident ? 'unit-flag-id' : 'unit-mp'}>
-                {hasIncident ? unitLabel : mpLabel}
-              </text>
-              {reefer !== null && (
-                <g transform={`translate(${textX + 84}, 7)`}>
-                  <rect width={44} height={20} className="reefer-badge" />
-                  <text x={22} y={14} textAnchor="middle" className="reefer-text">
-                    {reefer > 0 ? '+' : ''}
-                    {reefer}°F
-                  </text>
-                </g>
-              )}
-            </g>
+        {scene.ghost && (
+          <g key={`ghost-${ghostMp}-${unitMp}`} className="trail">
+            <path d={toPath(scene.ghost.trail)} className="trail-line" />
+            {[scene.ghost.trail[0], scene.ghost.trail[scene.ghost.trail.length - 1]].map((p, i) => (
+              <line key={i} x1={p.x} x2={p.x} y1={p.y - 4} y2={p.y + 4} className="trail-end" />
+            ))}
           </g>
         )}
 
-        {/* North arrow */}
-        <g className="north" transform={`translate(${width - 22}, 44)`}>
-          <path d="M0 -12 L6 6 L0 2 L-6 6Z" />
-          <text x="0" y="20" textAnchor="middle">
-            N
-          </text>
-        </g>
+        {routeD && (
+          <g key={`route-${assigned?.id}-${unitMp}`} className="route">
+            <path d={routeD} className="route-casing" />
+            <path d={routeD} className="route-line" />
+            <path d={routeD} className="route-flow" />
+          </g>
+        )}
+
+        {scene.unit && (
+          <line
+            x1={scene.unit.pin.x}
+            x2={scene.unit.pin.x}
+            y1={scene.unit.callout.y + scene.unit.callout.h}
+            y2={scene.unit.pin.y - 9}
+            className="unit-stem"
+          />
+        )}
       </svg>
 
-      {!showUnit && (
-        <div className="corridor-hint mono">
-          {snapshot ? 'NO ACTIVE INCIDENT · AWAITING CALLER LOCATION' : 'CONSOLE OFFLINE · NO CORRIDOR DATA'}
-        </div>
-      )}
-
-      {handoffActive && (
-        <div className="corridor-escalation" role="alert">
-          <span className="esc-key">WARM HANDOFF</span>
-          <span>Supervisor transfer in progress</span>
-          {handoff && (
-            <span className="mono">
-              {handoff.severity} · {handoff.reason}
-              {handoff.ticketId ? ` · ${handoff.ticketId}` : ''}
+      <div className="markers">
+        {scene.vendors.map((v) => (
+          <div key={`pin-${v.id}`} className={`vendor-pin${v.assigned ? ' on' : ''}`} style={at(v.pin)}>
+            <Wrench size={11} strokeWidth={2.4} />
+          </div>
+        ))}
+        {scene.vendors.map((v) => (
+          <div key={`plate-${v.id}`} className={`vendor-plate${v.assigned ? ' on' : ''}`} style={box(v.plate)}>
+            <span className="vendor-name" title={vendors.find((x) => x.id === v.id)?.name}>
+              {v.name}
             </span>
-          )}
-        </div>
-      )}
+            <span className="vendor-meta">{v.meta}</span>
+          </div>
+        ))}
+
+        {scene.ghost && (
+          <>
+            <div className="ghost-pin" style={at(scene.ghost.pin)} />
+            <div className="ghost-chip" style={box(scene.ghost.chip)}>
+              <span className="ghost-dot" />
+              {scene.ghost.text}
+            </div>
+          </>
+        )}
+
+        {scene.eta && (
+          <div key={`eta-${etaMin}`} className="eta-pill" style={box(scene.eta)}>
+            <span className="eta-live" />
+            {etaMin} min
+          </div>
+        )}
+
+        {scene.unit && (
+          <>
+            <div className={`beacon${hasIncident ? ' live' : ''}${handoffActive ? ' alert' : ''}`} style={at(scene.unit.pin)}>
+              {hasIncident && <span className="beacon-ring" />}
+              <span className="beacon-core" />
+            </div>
+            <div
+              className={`unit-callout${handoffActive ? ' alert' : ''}`}
+              style={
+                {
+                  ...box(scene.unit.callout),
+                  '--caret': `${Math.min(scene.unit.callout.w - 16, Math.max(16, scene.unit.pin.x - scene.unit.callout.x))}px`,
+                } as CSSProperties
+              }
+            >
+              <span className="callout-line">
+                <span className="callout-title">{unitTitle(unit?.unitId ?? state?.unitId)}</span>
+                <span className="callout-mp">{mpLabel(unitMp, direction)}</span>
+              </span>
+              <span className="callout-sub">{sub}</span>
+            </div>
+          </>
+        )}
+
+        {!showUnit && (
+          <div className="map-hint" style={{ left: (f.x0 + f.x1) / 2, top: f.cy - 150 }}>
+            <span className="map-hint-dot" />
+            {snapshot ? 'No active incident. Answer the line to take a driver call.' : 'Console offline. Waiting for the dispatch server.'}
+          </div>
+        )}
+      </div>
+
+      <div className="map-legend" aria-hidden="true">
+        <span className="lg">
+          <span className="lg-unit" /> Stranded unit
+        </span>
+        <span className="lg">
+          <span className="lg-vendor" /> Service vendor
+        </span>
+        <span className="lg">
+          <span className="lg-route" /> Dispatch route
+        </span>
+        <span className="lg-scale">
+          <span className="scale-bar" style={{ width: Math.round(f.pxPerMile * 5) }} />
+          <span className="mono">5 mi</span>
+        </span>
+      </div>
     </div>
   );
 }
