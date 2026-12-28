@@ -2,6 +2,8 @@ import type { ReactNode } from 'react';
 import { MessageSquareText, PhoneForwarded } from 'lucide-react';
 import type { DispatchTicket, HandoffPacket, SmsRecord, StateSnapshot, TicketRevision, ToolCall } from '../types';
 import { fmtClock, isOkStatus } from '../format';
+import { coldChainImpact, type ColdChainImpact } from '../lib/impact';
+import { ImpactStrip } from './ImpactStrip';
 
 /** Splits "field: old -> new" style change strings into diff parts. */
 export function parseChange(change: string): { field: string | null; from: string | null; to: string } {
@@ -62,7 +64,7 @@ export function etaChange(calls: Pick<ToolCall, 'name' | 'result'>[]): { from: n
 const DISPATCHED = /dispatch|confirm|en.?route|assigned|booked/i;
 
 /** `diff`, when given, takes the place of the facts it already states. */
-function WorkOrder({ ticket, diff }: { ticket: DispatchTicket; diff?: ReactNode }) {
+function WorkOrder({ ticket, diff, impact }: { ticket: DispatchTicket; diff?: ReactNode; impact: ColdChainImpact | null }) {
   const dispatched = DISPATCHED.test(ticket.status);
   const critical = ticket.priority.toUpperCase() === 'CRITICAL';
   return (
@@ -84,6 +86,7 @@ function WorkOrder({ ticket, diff }: { ticket: DispatchTicket; diff?: ReactNode 
           <span className="wo-eta-unit">min ETA</span>
         </div>
       </div>
+      {impact && <ImpactStrip impact={impact} />}
       {diff ?? (
       <dl className="facts">
         <div>
@@ -123,6 +126,25 @@ function Chips({ revision, eta }: { revision: TicketRevision; eta: { from: numbe
         </span>
       ))}
     </div>
+  );
+}
+
+/** Inside the work order the diff leaves out what the impact strip right above it already states. */
+function FoldedDiff({
+  revision,
+  eta,
+  impact,
+}: {
+  revision: TicketRevision;
+  eta: { from: number; to: number } | null;
+  impact: ColdChainImpact | null;
+}) {
+  if (!impact) return <Chips revision={revision} eta={eta} />;
+  // Over the limit the strip quotes the temperatures; under it, the ETAs.
+  return impact.overLimit ? (
+    <Chips revision={{ ...revision, changes: revision.changes.filter((c) => !c.startsWith('reeferTemp:')) }} eta={eta} />
+  ) : (
+    <Chips revision={revision} eta={null} />
   );
 }
 
@@ -214,10 +236,15 @@ export function DispatchBoard({
   const revisions = [...(snapshot?.revisions ?? [])].sort((a, b) => b.rev - a.rev);
   const latest = revisions.find((r) => r.rev > 1 && r.changes.length) ?? null;
   const eta = latest && latest.rev === ticket?.rev ? etaChange(toolCalls) : null;
+  const impact = coldChainImpact(snapshot);
   // Beside the supervisor brief space is tight, so the latest diff moves into the work order.
   const folded = Boolean(handoff && latest);
   const work = ticket ? (
-    <WorkOrder ticket={ticket} diff={folded && latest ? <Chips revision={latest} eta={eta} /> : undefined} />
+    <WorkOrder
+      ticket={ticket}
+      impact={impact}
+      diff={folded && latest ? <FoldedDiff revision={latest} eta={eta} impact={impact} /> : undefined}
+    />
   ) : (
     <section className="empty-card">
       <span className="empty-title">No work order yet</span>
@@ -225,7 +252,7 @@ export function DispatchBoard({
     </section>
   );
   return (
-    <div className={`board${handoff ? ' pinned' : ''}`}>
+    <div className={`board${handoff ? ' pinned' : ''}${impact ? ' has-impact' : ''}`}>
       {handoff ? (
         // The brief and the work order fill the first screen; the SMS card starts below the fold.
         <div className="board-lead">

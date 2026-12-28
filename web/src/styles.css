@@ -1385,6 +1385,57 @@ p {
   padding-bottom: 12px;
 }
 
+/* The brief, the work order and its impact strip share the first screen at 1280×800. */
+.board.pinned.has-impact .board-lead {
+  gap: 8px;
+}
+
+.board.pinned.has-impact .handoff {
+  padding: 10px 12px;
+}
+
+.board.pinned.has-impact .handoff-title,
+.board.pinned.has-impact .handoff-sub {
+  line-height: 1.2;
+}
+
+.board.pinned.has-impact .handoff-summary {
+  margin-top: 7px;
+  padding: 6px 10px;
+  font: 400 11.5px/1.32 var(--sans);
+}
+
+.board.pinned.has-impact .handoff-foot {
+  margin-top: 6px;
+}
+
+.board.pinned.has-impact .wo {
+  padding: 10px 12px 11px;
+}
+
+.board.pinned.has-impact .wo-vendor {
+  margin-top: 8px;
+  padding: 6px 12px;
+}
+
+.board.pinned.has-impact .impact {
+  margin-top: 6px;
+  padding: 6px 12px 7px;
+}
+
+.board.pinned.has-impact .impact-body {
+  margin-top: 2px;
+}
+
+.board.pinned.has-impact .wo .chips {
+  gap: 4px;
+  margin-top: 7px;
+}
+
+.board.pinned.has-impact .wo .chip {
+  padding: 3px 8px;
+}
+
 .card {
   border-radius: 14px;
   background: var(--surface);
@@ -1497,6 +1548,74 @@ p {
 
 .facts dd.critical {
   color: var(--crimson);
+}
+
+/* Cold-chain and SLA impact, on the dispatch card and the printed work order */
+.impact {
+  margin-top: 8px;
+  padding: 8px 12px 9px;
+  border-radius: 11px;
+  background: #eff8f1;
+}
+
+.impact-at-risk {
+  background: var(--crimson-wash);
+}
+
+.impact-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.impact-title {
+  font: 650 12px var(--sans);
+}
+
+.impact-tag {
+  font: 500 10px var(--sans);
+  color: var(--muted);
+}
+
+.impact-body {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.impact-figure {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-width: 56px;
+}
+
+.impact-num {
+  font: 700 19px/21px var(--sans);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  color: var(--emerald);
+  white-space: nowrap;
+}
+
+.impact-at-risk .impact-num {
+  color: var(--crimson);
+}
+
+.impact-caption {
+  font: 500 10.5px var(--sans);
+  color: var(--muted);
+}
+
+.impact-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  font: 500 11.5px/15px var(--sans);
+  color: var(--ink-2);
 }
 
 .changes h3,
@@ -2321,6 +2440,32 @@ p {
   white-space: nowrap;
 }
 
+.audit .audit-btn {
+  justify-content: center;
+  width: 100%;
+}
+
+.audit-note {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  font: 500 11.5px var(--sans);
+  color: var(--muted);
+}
+
+.audit-note svg {
+  flex: none;
+}
+
+.audit-note.ok {
+  color: var(--emerald);
+}
+
+.audit-note.failed {
+  color: var(--crimson);
+}
+
 .drawer-section {
   padding: 14px 20px 4px;
 }
@@ -2949,6 +3094,59 @@ p {
 
 .paper-sla-status.sla-breached {
   color: var(--crimson);
+}
+
+/* The extra strip comes out of the section gaps, so the field notes keep their lines. */
+.paper.has-impact {
+  gap: 7px;
+}
+
+.paper.has-impact .boxes {
+  margin-top: -7px;
+}
+
+.paper .impact {
+  margin: 0;
+  padding: 5px 10px 6px;
+  border-radius: 5px;
+}
+
+.paper .impact-title {
+  font: 700 10.5px var(--sans);
+}
+
+.paper .impact-tag {
+  font-size: 9px;
+}
+
+.paper .impact-body {
+  margin-top: 2px;
+}
+
+.paper .impact-num {
+  font: 700 16px/19px var(--sans);
+}
+
+.paper .impact-caption {
+  font-size: 9.5px;
+}
+
+.paper .impact-lines {
+  display: block;
+  font: 500 10px/13px var(--sans);
+}
+
+.paper .impact-lines span + span::before {
+  content: ' · ';
+}
+
+/* The outcome, when there is one, gets its own line. */
+.paper .impact-lines span:nth-child(3) {
+  display: block;
+}
+
+.paper .impact-lines span:nth-child(3)::before {
+  content: none;
 }
 
 .paper-log table {

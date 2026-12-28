@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowDownLeft, ArrowUpRight, KeyRound, Lock, PhoneOutgoing, ShieldCheck, Unlock, X } from 'lucide-react';
+import { ArrowDownLeft, ArrowUpRight, Check, Download, KeyRound, Lock, PhoneOutgoing, ShieldCheck, Unlock, X } from 'lucide-react';
 import type { HealthResponse, LatencyStats, LinkStatus, ProtocolEvent, TranscriptEntry } from '../types';
 import { E164_PATTERN, isValidConsoleKey } from '../relayClient';
 import { fmtClock, fmtMs, prettyJson } from '../format';
 import { countRollbacks, languageSwitches } from '../lib/telemetry';
+import { exportAuditLog, type AuditExportResult } from '../lib/auditExport';
 
 type Filter = 'all' | 'inbound' | 'outbound';
 
@@ -54,6 +55,28 @@ function Telemetry({ latency, events, transcripts }: Pick<Props, 'latency' | 'ev
         <span className="mono metric-value">{switches.count}</span>
         <span className="mono metric-note">{switches.route}</span>
       </div>
+    </section>
+  );
+}
+
+/** Keyed by session in the drawer, so a confirmation never outlives the call it names. */
+function AuditExport({ sessionId }: { sessionId: string }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<AuditExportResult | null>(null);
+  const run = async () => {
+    setBusy(true);
+    setResult(await exportAuditLog(sessionId));
+    setBusy(false);
+  };
+  return (
+    <section className="drawer-section audit">
+      <button type="button" className="dbtn dbtn-ink audit-btn" onClick={() => void run()} disabled={busy}>
+        <Download size={14} /> Export Audit Log (.json)
+      </button>
+      <p className={`audit-note${result ? (result.ok ? ' ok' : ' failed') : ''}`} role="status">
+        {result?.ok && <Check size={13} strokeWidth={2.6} />}
+        {result ? result.message : 'Frames, tools, revisions, SMS and whisper brief, redacted on the server.'}
+      </p>
     </section>
   );
 }
@@ -173,6 +196,8 @@ export function ProtocolInspector(props: Props) {
         </header>
 
         <Telemetry latency={latency} events={events} transcripts={props.transcripts} />
+
+        <AuditExport key={props.sessionId} sessionId={props.sessionId} />
 
         <section className="drawer-section">
           <div className={`security${signed ? ' on' : ''}`}>

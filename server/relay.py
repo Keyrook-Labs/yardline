@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import time
+from collections import deque
 from contextlib import aclosing, suppress
 from dataclasses import asdict, dataclass, field
 from uuid import uuid4
@@ -12,6 +13,7 @@ from uuid import uuid4
 from anyio import CancelScope
 from fastapi import WebSocket, WebSocketDisconnect
 
+from .audit import WIRE_LIMIT, build_audit, wire_record
 from .db import elapsed_ms, encode
 from .fleet import (
     COVERAGE, PIN_LOCKOUT_SECONDS, PIN_MAX_ATTEMPTS, REEFER_LIMIT_F, REEFER_SPECIALIST, DispatchState,
@@ -54,6 +56,10 @@ class Call:
     pending: dict = field(default_factory=dict)
     task: asyncio.Task | None = field(default=None, repr=False)
     sms_task: asyncio.Task | None = field(default=None, repr=False)
+    # Redacted wire frames for the audit export, timed from the start of the call.
+    started: float = field(default_factory=time.monotonic, repr=False)
+    frames: deque = field(default_factory=lambda: deque(maxlen=WIRE_LIMIT), repr=False)
+    frame_count: int = 0
 
 
 class ConsoleLiveHub:
@@ -136,6 +142,11 @@ class Relay:
             "hmacVerified": bool(call and call.hmac_verified),
         }
 
+    def audit(self, session_id, *, version):
+        call = self.hub.sessions.get(session_id)
+        logs = self.db.dashboard(call.caller_hash, call.call_sid) if call else EMPTY_LOGS
+        return build_audit(session_id, call, logs, version=version, llm_provider=self.llm.provider)
+
     async def reset(self, session_id):
         call = self.hub.sessions.get(session_id)
         if not call:
@@ -192,6 +203,15 @@ class Relay:
         self.db.event(call.caller_hash, call.call_sid, kind, **data)
         self.hub.publish_call(call)
 
+    def record(self, call, direction, frame):
+        call.frame_count += 1
+        call.frames.append(wire_record(call.frame_count, time.monotonic() - call.started, direction, frame))
+
+    async def send(self, call, frame):
+        # Recorded first: a barge-in can cancel this task after the bytes have already left.
+        self.record(call, "out", frame)
+        await call.ws.send_json(frame)
+
     def tool(self, call, func, args, execute):
         result = execute()
         status = result.get("status", "ok")
@@ -204,7 +224,7 @@ class Relay:
 
     async def send_language(self, call):
         language = call.state.language
-        await call.ws.send_json({"type": "language", "ttsLanguage": language, "transcriptionLanguage": language})
+        await self.send(call, {"type": "language", "ttsLanguage": language, "transcriptionLanguage": language})
         self.event(call, "language", language=language, ttsLanguage=language, transcriptionLanguage=language)
 
     async def set_language(self, call, language):
@@ -233,7 +253,7 @@ class Relay:
         async with aclosing(self.llm.stream(text, call.state.language, deterministic=deterministic)) as stream:
             async def send(token, last):
                 nonlocal first, entry, frames
-                await call.ws.send_json({"type": "text", "token": token, "last": last})
+                await self.send(call, {"type": "text", "token": token, "last": last})
                 frames += 1
                 if first:
                     latency = elapsed_ms(started)
@@ -291,7 +311,7 @@ class Relay:
 
     async def end_handoff(self, call):
         packet = call.handoff
-        await call.ws.send_json({"type": "end", "handoffData": encode(packet)})
+        await self.send(call, {"type": "end", "handoffData": encode(packet)})
         call.active = False
         self.event(call, "end", severity=packet["severity"], ticketId=packet["ticketId"])
 
@@ -565,6 +585,7 @@ class Relay:
             self.hub.sessions[alias] = call
         self.connections[call_sid] = call
         self.sync_pin(call)
+        self.record(call, "in", frame)
         self.event(call, "setup", sessionId=session_id, reconnected=call is previous)
         if not call.transcript:
             self.start(call, self.greet, call)
@@ -601,6 +622,7 @@ class Relay:
                         await ws.close(code=1008)
                         return
                     continue
+                self.record(call, "in", frame)
                 if not call.active:
                     continue
                 if kind == "prompt" and frame.get("last", True) is True:

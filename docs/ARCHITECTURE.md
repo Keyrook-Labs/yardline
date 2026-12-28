@@ -15,6 +15,7 @@ Yardline is one FastAPI process (`server/app.py`) that serves the web console, t
 | `WSS /ws/console/{sessionId}` | Live snapshots for the web console | Origin check; `CONSOLE_API_KEY` if set |
 | `GET /api/state/{sessionId}` | One snapshot | `CONSOLE_API_KEY` if set |
 | `POST /api/session/{sessionId}/reset` | Deletes that caller's data | `CONSOLE_API_KEY` if set |
+| `GET /api/session/{sessionId}/audit` | Redacted `yardline.audit/v1` JSON download (`server/audit.py`) | `CONSOLE_API_KEY` if set; `401` without it |
 | `GET /api/twilio/token` | Voice SDK access token (15 minutes) | Same-origin, per-IP hourly limit; `CONSOLE_API_KEY` if set |
 | `POST /api/call/outbound` | Places a call | Off by default; `OUTBOUND_API_KEY`; rate limit |
 | `GET /api/health` | Readiness flags | Public |
@@ -52,6 +53,7 @@ Fleet data is a fixed demo catalog: two units, three vendors, and the I-80 corri
 - `protect_transcript` removes phone-like numbers, four-digit groups and spoken four-digit sequences in English and Spanish before storage.
 - Text after a license or CDL keyword is dropped, and it is never read as a PIN.
 - Caller numbers are stored as salted SHA-256 hashes. The plain number stays in memory during the call for SMS.
+- The audit export keeps its own record of wire frames in memory, redacted as each frame arrives or leaves. `server/audit.py` redacts the finished document again.
 
 Limits: the database does hold driver names, unit data, redacted transcripts and handoff summaries. Redaction is pattern-based and does not catch every kind of personal data. Twilio and the speech providers process the audio. PINs are static demo values in source code. Five consecutive wrong PINs lock PIN entry for 60 seconds per caller hash, held in memory. A production system needs per-driver secrets and a persistent, shared throttle.
 

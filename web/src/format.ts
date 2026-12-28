@@ -10,6 +10,11 @@ export function fmtClock(value: string | number | null | undefined): string {
   return d.toTimeString().slice(0, 8);
 }
 
+/** A reefer reading: "+42°F", "−4°F". */
+export function formatReading(tempF: number): string {
+  return `${tempF > 0 ? '+' : tempF < 0 ? '−' : ''}${Math.abs(tempF)}°F`;
+}
+
 export function fmtMs(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
   return `${Math.round(ms)} ms`;

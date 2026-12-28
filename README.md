@@ -6,11 +6,16 @@ Hands-free fleet and roadside dispatch over the phone, built on Twilio Conversat
 
 A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a roadside vendor, opens a ticket and texts a dispatch card. The driver can interrupt with a correction in English or Spanish, and an emergency goes to a supervisor who hears a private briefing first.
 
-![End of the guided replay: supervisor whisper brief, revision 2 work order, 4-step workflow ribbon, SLA timer, and the truck relocated from milepost 142 to 146 on I-80](docs/screenshot-console.png)
+![End of the guided replay: supervisor whisper brief, revision 2 work order with its Cold-Chain & SLA Impact strip (40 min saved), 4-step workflow ribbon, SLA timer, and the truck relocated from milepost 142 to 146 on I-80](docs/screenshot-console.png)
 
-![Printable A4 Fleet Breakdown Dispatch Work Order for UNIT-205 (Elena Morales, I-80 MP 184 WB, +38°F -> +42°F reefer alarm, ThermoKing swap, and bilingual English/Spanish call summary)](docs/screenshot-workorder.png)
+![Printable A4 Fleet Breakdown Dispatch Work Order for UNIT-205 (Elena Morales, I-80 MP 184 WB, +38°F -> +42°F reefer alarm, ThermoKing swap, 13 min SLA margin impact summary, and bilingual English/Spanish call summary)](docs/screenshot-workorder.png)
 
 ![Yardline Architecture](docs/architecture.svg)
+
+## New in v2.3
+
+- **Redacted audit log.** **Protocol → Export Audit Log (.json)** downloads `yardline-audit-<ticket>.json` (schema `yardline.audit/v1`): every ConversationRelay frame in and out with its offset in ms, the tool calls with latencies, the ticket revisions with a Rev 1 → Rev 2 diff, the SMS cards and the supervisor whisper brief. The server redacts it: DTMF and spoken PINs and `pin` arguments become `•`, phone numbers keep their last four digits, and Twilio and LLM keys are masked. The same file comes from `GET /api/session/{sessionId}/audit`, which answers `401` without the key when `CONSOLE_API_KEY` is set.
+- **Cold-Chain & SLA Impact.** From Rev 2 on, the dispatch card and the A4 work order carry a short summary computed from the recorded revisions, tagged `Synthetic fleet SLA model`. Unit 418 shows ETA 59 → 19 min (40 min saved) and a 40 min margin on the 60-min SLA. Unit 205 shows the certified ThermoKing Mobile swap for `+42°F` cargo arriving 13 min inside the 45-min SLA. If the technician is late or not reefer certified, it says the load is at risk instead.
 
 ## Quickstart (no keys)
 
@@ -29,7 +34,8 @@ Open <http://localhost:8092>. You don't need a `.env` file: the LLM runs as a mo
 
 1. **Unit 418 (`?demo=1`, PIN `4812`, 60-min SLA):** Marco Ruiz reports a blown steer tire at I-80 MP 142 EB, then barges in speaking Spanish to move to MP 146 and add a reefer fault (Rev 2 vendor swap + map relocation) before compressor smoke triggers the Supervisor Whisper Brief.
 2. **Unit 205 (`?demo=2`, PIN `7390`, 45-min cold-chain SLA):** Elena Morales calls in Spanish from I-80 MP 184 WB near Gothenburg, NE with a `+38°F` reefer compressor alarm on Fresh Dairy & Produce. A mid-sentence barge-in escalates cargo temperature to `+42°F` (above the `40°F` threshold), swapping from `Sandhills Road & Tire` to certified **`Platte Valley ThermoKing Mobile`** (`PO-8422-2`) with live SLA margin tracking.
-3. **Dispatch Work Order & 4-Step Ribbon:** Click **Work order** in the top bar at any time to open the A4-printable physical ticket (with tilted keypad PIN stamp, PO authorization, SLA margin, revision log, and side-by-side English + Spanish call summary) or **Copy brief** for Slack/SMS handoff.
+3. **Dispatch Work Order & 4-Step Ribbon:** Click **Work order** in the top bar at any time to open the A4-printable physical ticket (with tilted keypad PIN stamp, PO authorization, SLA margin, impact summary, revision log, and side-by-side English + Spanish call summary) or **Copy brief** for Slack/SMS handoff.
+4. **Audit log:** Open **Protocol** and click **Export Audit Log (.json)** to download the redacted record of the call.
 
 **Stop demo** ends it. Ring, keypad tones and chime play only after you have clicked or pressed a key, so a `?demo=1` page load is silent until then; the bell button mutes them. The browser's OS voice stays off. A server that enforces Twilio signatures rejects the simulator, so the button is disabled there.
 
@@ -63,7 +69,7 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 
 ## Tests
 
-220 tests: 85 pytest and 135 Vitest.
+283 tests: 129 pytest and 154 Vitest.
 
 ```sh
 .venv/bin/pytest -q
@@ -74,7 +80,10 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 
 - Fleet, vendors and PINs are demo data, and vendors are not contacted.
 - The PIN lockout (5 tries, then 60 seconds) is in memory and per caller number.
-- With `CONSOLE_API_KEY` unset, session state is readable by anyone who knows the session ID. Set it and enter it under **Protocol → Operator console key**.
+- With `CONSOLE_API_KEY` unset, session state and the audit log are readable by anyone who knows the session ID. Set it and enter it under **Protocol → Operator console key**.
+- The audit log covers the session's latest call, plus that caller's ticket revisions and SMS cards. Wire frames are held in memory (up to 5,000 per call), so a restart clears them.
+- Audit redaction is pattern-based. It masks digits and spoken single digits in English and Spanish, but not a PIN said as compound numbers ("forty-eight twelve", "double one"), which the dispatcher does not accept as a PIN either.
+- The impact figures come from demo vendor ETAs. They are not measured savings.
 
 ## Documentation
 

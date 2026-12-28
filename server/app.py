@@ -20,8 +20,9 @@ from requests import RequestException
 from starlette.datastructures import FormData
 from twilio.base.exceptions import TwilioException
 
+from .audit import audit_filename
 from .db import Database
-from .fleet import fleet_shifts, redact
+from .fleet import fleet_shifts, whisper_briefing
 from .relay import GREETINGS, Relay
 from .twilio_security import (
     authorized_twilio, check_key, env_enabled, mint_voice_token, public_url, signature_required, twilio_client,
@@ -68,7 +69,7 @@ def create_app(db_path=None):
         app.state.relay = Relay(Database(db_path))
         yield
 
-    app = FastAPI(title="YARDLINE", version="2.2.0", lifespan=lifespan)
+    app = FastAPI(title="YARDLINE", version="2.3.0", lifespan=lifespan)
     external = urlsplit(os.getenv("PUBLIC_BASE_URL", ""))
     origins = [f"{external.scheme}://{external.netloc}"] if external.netloc else []
     app.add_middleware(
@@ -158,10 +159,7 @@ def create_app(db_path=None):
             if form.get("SessionStatus") == "failed":
                 SubElement(root, "Say").text = "The dispatch connection ended unexpectedly. Please call back."
             return twiml(root)
-        summary = packet.get("summary") or packet.get("reason") or "A supervisor was requested."
-        if not isinstance(summary, str):
-            summary = "A supervisor was requested."
-        briefing = "Yardline handoff briefing. " + redact(summary[:1000])
+        briefing = whisper_briefing(packet.get("summary") or packet.get("reason") or "A supervisor was requested.")
         number = os.getenv("SUPERVISOR_TRANSFER_NUMBER")
         if valid_e164(number):
             reference = app.state.relay.db.save_briefing(briefing)
@@ -212,6 +210,19 @@ def create_app(db_path=None):
     async def reset(request: Request, session_id: str):
         check_session(request, session_id)
         return await app.state.relay.reset(session_id)
+
+    @app.get("/api/session/{session_id}/audit")
+    async def audit(request: Request, session_id: str):
+        # The same key and session rules as above. A download without a valid key answers 401.
+        if not console_access(request):
+            raise HTTPException(401, "Operator console key required",
+                                headers={"WWW-Authenticate": 'Bearer realm="yardline-console"'})
+        check_session(request, session_id)
+        document = app.state.relay.audit(session_id, version=app.version)
+        body = json.dumps(document, ensure_ascii=False, indent=2).encode("utf-8", "replace")
+        return Response(body, media_type="application/json", headers={
+            "Content-Disposition": f'attachment; filename="{audit_filename(document, session_id)}"',
+        })
 
     @app.get("/api/twilio/token")
     async def voice_token(request: Request, identity: str | None = None):

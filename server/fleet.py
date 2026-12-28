@@ -122,6 +122,13 @@ def redact(text):
     return re.sub(r"(?<!\d)(?:\d[ -]+){3}\d(?!\d)", "[redacted]", text)
 
 
+def whisper_briefing(summary):
+    """The exact words /twiml/handoff speaks to the supervisor."""
+    if not isinstance(summary, str):
+        summary = "A supervisor was requested."
+    return "Yardline handoff briefing. " + redact(summary[:1000])
+
+
 def protect_transcript(text):
     """A separate store policy keeps recognized spoken PIN phrases out of logs."""
     text = redact(text)

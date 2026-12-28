@@ -10,6 +10,7 @@ import {
   type WorkOrderModel,
 } from '../lib/workOrder';
 import { mpLabel } from '../mapScene';
+import { ImpactStrip } from './ImpactStrip';
 
 /** Writes to the clipboard, with a fallback for pages served over plain HTTP. */
 export async function copyText(text: string): Promise<boolean> {
@@ -46,7 +47,7 @@ export function WorkOrderPaper({ order }: { order: WorkOrderModel }) {
       ? `${formatReading(order.telematicsF)} (telematics)`
       : 'No reefer';
   return (
-    <article className="paper">
+    <article className={`paper${order.impact ? ' has-impact' : ''}`}>
       <header className="paper-head">
         <div>
           <span className="paper-brand">Yardline fleet dispatch</span>
@@ -133,6 +134,8 @@ export function WorkOrderPaper({ order }: { order: WorkOrderModel }) {
         </div>
         <span className={`paper-sla-status sla-${order.sla.status}`}>{slaStatusText(order.sla)}</span>
       </section>
+
+      {order.impact && <ImpactStrip impact={order.impact} />}
 
       <section className="paper-log" aria-label="Revision log">
         <h3>Revision log</h3>

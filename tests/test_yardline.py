@@ -20,6 +20,7 @@ from starlette.websockets import WebSocketDisconnect
 from twilio.base.exceptions import TwilioRestException
 
 from server.app import create_app
+from server.audit import redact_text, redact_value, wire_record
 from server.db import Database
 from server.fleet import (
     DispatchState, create_or_update_dispatch, find_nearest_vendors, lookup_unit_telemetry,
@@ -110,7 +111,7 @@ def dispatch(ws, text="My tire blew out at milepost 142 eastbound"):
 def test_health_and_default_snapshot(client):
     assert client.get("/api/health").json() == {
         "status": "ok",
-        "version": "2.2.0",
+        "version": "2.3.0",
         "llmProvider": "mock",
         "twilioConfigured": False,
         "voiceSdkConfigured": False,
@@ -1119,3 +1120,245 @@ def test_unit_418_ticket_stays_free_of_temperature_readings(client):
         snap = state(client)
     assert "reeferTempF" not in snap["activeTicket"] and snap["state"]["reeferTempF"] is None
     assert "cargo" not in snap["smsLog"][0]["body"] and snap["activeTicket"]["slaMinutes"] == 60
+
+
+# v2.3: the redacted audit export.
+
+TWILIO_ACCOUNT = "AC" + "0123456789abcdef" * 2
+TWILIO_KEY = "SK" + "fedcba9876543210" * 2
+LLM_KEY = "sk-proj-Ab12Cd34Ef56Gh78Ij90"
+JWT = "eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJTSzEyMyJ9.c2lnbmF0dXJl"
+
+
+def leaves(value):
+    """Every key and scalar in a JSON document."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from leaves(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from leaves(item)
+    else:
+        yield value
+
+
+def leaked(document, *secrets):
+    """Secrets found in any string, or as a whole number. Epoch stamps may contain any four digits."""
+    values = list(leaves(document))
+    return [s for s in secrets if any(s in v if isinstance(v, str) else str(v) == s for v in values)]
+
+
+def audit(client, session="test"):
+    response = client.get(f"/api/session/{session}/audit")
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.mark.parametrize("text", [
+    "My PIN is 4812", "4 8 1 2", "4-8-1-2", "4.8.1.2", "4, 8, 1, 2", "48 12", "7390.", "PIN7390", "it's 1111",
+    "four eight one two", "Four, eight, one, two.", "cuatro ocho uno dos", "siete tres nueve cero",
+    "4 eight 1 two", "four uh eight one two", "four dash eight dash one dash two", "cuatro y ocho y uno y dos",
+    "three zero eight five five five zero one two three",
+])
+def test_audit_masks_typed_and_spoken_pins(text):
+    for speech_text in (True, False):
+        masked = redact_text(text, speech=speech_text)
+        assert "••••" in masked or masked == "[redacted]"
+        assert not re.search(r"\d|\b(four|eight|one|two|cuatro|ocho|uno|dos|siete|tres|nueve|cero)\b", masked, re.I)
+        assert redact_text(masked, speech=speech_text) == masked
+
+
+def test_audit_masks_a_pin_beside_other_numbers_and_at_the_length_limit():
+    assert redact_text("PIN 4812 1") == "PIN •••• 1"
+    assert redact_text("code 1111 2") == "code •••• 2"
+    # Truncation happens after masking, so a number cut at the limit is already hidden.
+    assert "308" not in redact_text("x" * 8185 + " 308-555-0123", speech=True)
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("+13085550123", "•••• 0123"), ("+1-308-555-0142", "•••• 0142"), ("(308) 555-0123", "•••• 0123"),
+    ("+1 (308) 555-0123", "•••• 0123"), ("Call 308.555.0123 now", "Call •••• 0123 now"),
+    ("3085550123", "•••• 0123"), ("555-0123", "•••• 0123"), ("+84 912 345 678", "•••• 5678"),
+    ("+13085554812", "•••• ••••"),
+])
+def test_audit_keeps_only_the_last_four_phone_digits(text, expected):
+    assert redact_text(text) == expected
+    assert redact_text(expected) == expected
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    (TWILIO_ACCOUNT, "AC••••"), (TWILIO_KEY, "SK••••"), (LLM_KEY, "sk-••••"),
+    ("sk-ant-api03-abcdefghij", "sk-••••"), ("AIzaSyA1234567890abcdefghijklmnopqrstu", "AIza••••"),
+    ("Bearer abcdefgh12345678", "Bearer [redacted]"), (JWT, "[redacted token]"),
+])
+def test_audit_masks_twilio_and_llm_credentials(text, expected):
+    assert redact_text(f"token {text} end") == f"token {expected} end"
+    assert redact_text(f"token {expected} end") == f"token {expected} end"
+
+
+def test_audit_masks_configured_secrets_by_value(monkeypatch):
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "9f8e7d6c5b4a39281706f5e4d3c2b1a0")
+    monkeypatch.setenv("CONSOLE_API_KEY", "a")
+    assert redact_text("auth 9f8e7d6c5b4a39281706f5e4d3c2b1a0") == "auth [redacted secret]"
+    # A key too short to be a secret must not shred ordinary words.
+    assert redact_text("banana") == "banana"
+
+
+def test_audit_redaction_keeps_dispatch_facts():
+    for text in (
+        "Dispatch DSP-8421, revision 2.", "PO-8421-2", "I-80 MP 146 EB · ETA 19 min · +42°F over 40°F",
+        "Reefer at -4°F, Unit 418", "2026-12-28 21:55:00", "2026-12-28T21:55:00Z", "VND-THERMOKING",
+    ):
+        assert redact_text(text) == text
+    # A number that only looks like a ticket is not exempt: not in caller speech, not when it is a PIN.
+    assert redact_text("DSP-8421", speech=True) == "DSP-••••"
+    assert redact_text("DSP-4812") == "DSP-••••"
+    assert redact_text("DSP-3085550123") == "DSP-•••• 0123"
+    assert redact_text("My license is NE1234567") == "My [redacted]"
+
+
+def test_audit_redacts_structures_by_key():
+    assert redact_value({
+        "pin": 4812, "digits": "73", "digit": "4", "pinMethod": "keypad", "value": 7390,
+        "verifiedAt": 1796484812, "latencyMs": 4812, "offsetMs": 7390, "bad": float("nan"),
+    }) == {
+        "pin": "••••", "digits": "••••", "digit": "•", "pinMethod": "keypad", "value": "••••",
+        "verifiedAt": 1796484812, "latencyMs": 4812, "offsetMs": 7390, "bad": None,
+    }
+    packet = json.dumps({"summary": "PIN 4812, call 308-555-0123", "ticketId": "DSP-8421", "etaMin": 19})
+    assert json.loads(redact_value({"handoffData": packet})["handoffData"]) == {
+        "summary": "PIN ••••, call •••• 0123", "ticketId": "DSP-8421", "etaMin": 19,
+    }
+
+
+def test_audit_wire_records_withhold_partial_and_oversized_frames():
+    partial = wire_record(1, 0.25, "in", {"type": "prompt", "voicePrompt": "my pin is 48 one", "last": False})
+    assert partial == {
+        "seq": 1, "offsetMs": 250, "direction": "in", "type": "prompt",
+        "data": {"voicePrompt": "my pin is •• •", "last": False},
+    }
+    assert wire_record(2, 1, "in", {"type": "custom", "blob": "x" * 70_000})["data"] == {"truncated": True}
+    # The ID allowance covers well-formed IDs only.
+    odd = wire_record(3, 1, "in", {"type": "setup", "sessionId": "my pin is 4812", "callSid": "SIM-AB4812CD"})
+    assert odd["data"] == {"sessionId": "my pin is ••••", "callSid": "SIM-AB4812CD"}
+    nested = "[" * 5000 + "]" * 5000
+    assert wire_record(4, 1, "in", {"type": "custom", "handoffData": nested})["data"]["handoffData"]
+
+
+def test_audit_export_of_the_unit_418_replay(client, monkeypatch):
+    play_demo(client, "YL-DEMO-AAAAAAAA", "SIM-DEMOAAAAAA")
+    response = client.get("/api/session/YL-DEMO-AAAAAAAA/audit")
+    assert response.status_code == 200
+    assert response.headers["Content-Disposition"] == 'attachment; filename="yardline-audit-DSP-8421.json"'
+    assert response.headers["Content-Type"] == "application/json"
+    assert response.headers["Cache-Control"] == "no-store"
+    doc = response.json()
+    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.3.0"
+    assert doc["session"]["pinMethod"] == "keypad" and doc["session"]["unitId"] == "UNIT-418"
+
+    frames = doc["frames"]
+    assert doc["droppedFrames"] == 0
+    assert [f["seq"] for f in frames] == list(range(1, len(frames) + 1))
+    assert [f["offsetMs"] for f in frames] == sorted(f["offsetMs"] for f in frames)
+    assert (frames[0]["direction"], frames[0]["type"], frames[0]["offsetMs"]) == ("in", "setup", 0)
+    assert {(f["direction"], f["type"]) for f in frames} == {
+        ("in", "setup"), ("in", "dtmf"), ("in", "prompt"), ("in", "interrupt"),
+        ("out", "text"), ("out", "language"), ("out", "end"),
+    }
+    assert [f["data"]["digit"] for f in frames if f["type"] == "dtmf"] == ["•"] * 4
+    # Every outbound token is there, not a per-reply summary.
+    tokens = [f["data"]["token"] for f in frames if f["type"] == "text"]
+    events = state(client, "YL-DEMO-AAAAAAAA")["protocolEvents"]
+    assert len(tokens) == sum(e["data"]["frames"] for e in events if e["type"] == "text")
+    assert "Dispatch DSP-8421, revision 1. Miller Heavy Wrecker," in "".join(tokens)
+
+    calls = doc["toolCalls"]
+    assert {c["name"] for c in calls} == {
+        "verify_driver", "lookup_unit_telemetry", "find_nearest_vendors", "create_or_update_dispatch",
+        "send_sms_dispatch_card", "escalate_warm_handoff",
+    }
+    assert all(isinstance(c["latencyMs"], int) and c["createdAt"].endswith("Z") for c in calls)
+    assert calls[0]["args"]["pin"] == "••••"
+
+    first, second = doc["revisions"]
+    assert (first["rev"], first["diff"], second["rev"]) == (1, {}, 2)
+    assert second["diff"]["etaMin"] == {"from": 59, "to": 19}
+    assert second["diff"]["milepost"] == {"from": 142, "to": 146}
+    assert second["diff"]["poNumber"] == {"from": "PO-8421-1", "to": "PO-8421-2"}
+    assert [card["rev"] for card in doc["smsDispatchCards"]] == [1, 2]
+
+    briefing = doc["supervisorBriefing"]
+    assert briefing["severity"] == "EMERGENCY"
+    twiml = client.post("/twiml/handoff", data={"HandoffData": json.dumps(briefing["handoffPacket"])})
+    assert briefing["script"] == ElementTree.fromstring(twiml.text).findtext("Say")
+    assert briefing["script"].startswith("Yardline handoff briefing. EMERGENCY: Reported fire or smoke.")
+
+    assert leaked(doc, "4812", "7390", "555-0") == []
+    assert "•••• 0198" in set(leaves(doc))
+
+
+def test_audit_export_strips_spoken_pins_phones_and_tokens(client):
+    spoken = (
+        f"My PIN is seven three nine zero, call 308-555-0123. Keys {LLM_KEY} {TWILIO_KEY} "
+        "and my CDL number is NE7654321"
+    )
+    with client.websocket_connect("/ws/relay") as ws:
+        ws.send_json({
+            "type": "setup", "accountSid": TWILIO_ACCOUNT, "callSid": "CA" + "1" * 32, "from": PHONE,
+            "to": "+13085550100", "customParameters": {"sessionId": "test", "token": JWT},
+        })
+        speech(ws)
+        prompt(ws, spoken)
+        speech(ws)
+        prompt(ws, "The reefer is at 42 degrees at milepost 184. My number is +1 (308) 555-0144, PIN 7 3 9 0")
+        speech(ws)
+    doc = audit(client)
+    assert leaked(
+        doc, "7390", "seven three", "7 3 9 0", PHONE, "555-01", TWILIO_ACCOUNT, TWILIO_KEY, LLM_KEY, JWT, "NE765",
+    ) == []
+    setup = doc["frames"][0]["data"]
+    assert (setup["from"], setup["to"], setup["accountSid"]) == ("•••• 0123", "•••• 0100", "AC••••")
+    assert setup["callSid"] == "CA" + "1" * 32
+    said = [f["data"]["voicePrompt"] for f in doc["frames"] if f["type"] == "prompt"]
+    assert said[0] == "My PIN is ••••, call •••• 0123. Keys sk-•••• SK•••• and my [redacted]"
+    assert said[1] == "The reefer is at 42 degrees at milepost 184. My number is •••• 0144, PIN ••••"
+    assert doc["ticket"]["reeferTempF"] == 42 and doc["ticket"]["milepost"] == 184
+
+
+def test_audit_export_requires_the_console_key(client, monkeypatch):
+    monkeypatch.setenv("CONSOLE_API_KEY", "test-console")
+    for headers in ({}, {"X-Console-Api-Key": "wrong"}, {"Authorization": "Bearer wrong"}):
+        response = client.get("/api/session/test/audit", headers=headers)
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"].startswith("Bearer")
+        assert "Content-Disposition" not in response.headers and "frames" not in response.text
+    for headers in ({"X-Console-Api-Key": "test-console"}, {"Authorization": "Bearer test-console"}):
+        assert client.get("/api/session/test/audit", headers=headers).status_code == 200
+    assert client.get("/api/session/bad%20id/audit").status_code == 401
+    assert client.get("/api/session/bad%20id/audit", headers={"X-Console-Api-Key": "test-console"}).status_code == 400
+
+
+def test_audit_export_is_empty_for_an_unknown_or_reset_session(client):
+    def empty(session):
+        response = client.get(f"/api/session/{session}/audit")
+        assert response.headers["Content-Disposition"] == f'attachment; filename="yardline-audit-{session}.json"'
+        doc = response.json()
+        assert (doc["frames"], doc["toolCalls"], doc["revisions"], doc["smsDispatchCards"]) == ([], [], [], [])
+        assert doc["ticket"] is None and doc["supervisorBriefing"] is None
+
+    empty("never-called")
+    with call(client) as ws:
+        verify(ws)
+        dispatch(ws)
+        assert audit(client)["ticket"]["ticketId"] == "DSP-8421"
+        client.post("/api/session/test/reset")
+    empty("test")
+
+
+def test_audit_reports_frames_dropped_past_the_limit(client, monkeypatch):
+    monkeypatch.setattr("server.relay.WIRE_LIMIT", 5)
+    with call(client) as ws:
+        verify(ws)
+    doc = audit(client)
+    assert len(doc["frames"]) == 5 and doc["droppedFrames"] == doc["frames"][0]["seq"] - 1 > 0

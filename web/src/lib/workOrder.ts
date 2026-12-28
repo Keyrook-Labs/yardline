@@ -3,10 +3,13 @@
  * Every sentence is a fixed template over recorded facts; no model writes any of it.
  */
 import { describeChange, sentence } from '../components/DispatchBoard';
-import { fmtClock } from '../format';
+import { fmtClock, formatReading } from '../format';
 import { mpLabel, placeNear, unitTitle } from '../mapScene';
 import type { DispatchTicket, HandoffPacket, StateSnapshot, TicketRevision } from '../types';
+import { coldChainImpact, type ColdChainImpact } from './impact';
 import { REEFER_LIMIT_F, slaClock, type SlaClock } from './workflow';
+
+export { formatReading };
 
 export interface WorkOrderModel {
   incidentId: string;
@@ -34,13 +37,11 @@ export interface WorkOrderModel {
   vendor: { name: string; phone: string; milepost: number | null; etaMin: number; po: string | null };
   released: { name: string; po: string | null }[];
   sla: SlaClock;
+  /** Set from Rev 2 on. */
+  impact: ColdChainImpact | null;
   supervisor: { severity: string; reason: string } | null;
   log: { rev: number; time: string; text: string }[];
   summary: { en: string; es: string };
-}
-
-export function formatReading(tempF: number): string {
-  return `${tempF > 0 ? '+' : tempF < 0 ? '−' : ''}${Math.abs(tempF)}°F`;
 }
 
 /** Drops consecutive repeats. */
@@ -221,6 +222,7 @@ export function buildWorkOrder(
     },
     released,
     sla: slaClock(ticket, nowMs, ticket.slaMinutes ?? 60),
+    impact: coldChainImpact(snapshot),
     supervisor,
     log: revisionLog(revisions),
     summary: { en: summarize(story, 'en'), es: summarize(story, 'es') },
