@@ -1,0 +1,193 @@
+/**
+ * Guided demo replay: a fixed four-step dispatch call played over the live /ws/relay simulator.
+ * The utterances live in demoScript.json, which the backend tests replay frame for frame.
+ */
+import { createSessionId } from '../relayClient';
+import type { DockTab, LanguageCode } from '../types';
+import script from './demoScript.json';
+
+export interface DemoLine {
+  lang: LanguageCode;
+  text: string;
+}
+
+export interface DemoScript {
+  digits: string;
+  report: DemoLine;
+  /** The driver cuts the dispatcher off right after hearing this phrase. */
+  bargeInAfter: string;
+  correction: DemoLine;
+  escalation: DemoLine;
+}
+
+export const DEMO_SCRIPT = script as DemoScript;
+
+export const DEMO_STEPS = [
+  'Incoming call · PIN 4812 verifies Unit 418',
+  'Steer-tire blowout at MP 142 · ticket and SMS card',
+  'Spanish barge-in · MP 146 and reefer · vendor swap',
+  'Smoke · supervisor whisper brief, then warm transfer',
+] as const;
+
+/** Dwell times in ms. With the dispatcher's voicing pace, the whole call runs just under 30 seconds. */
+export const DEMO_TIMING = {
+  ring: 1400,
+  greeting: 900,
+  digit: 260,
+  beat: 350,
+  ticket: 2200,
+  bargeToSpeech: 1200,
+  rollback: 2600,
+  handoff: 600,
+  poll: 40,
+  timeout: 30000,
+};
+
+/** Only an exact `?demo=1` starts the replay. */
+export function isDemoRequested(search: string): boolean {
+  return new URLSearchParams(search).get('demo') === '1';
+}
+
+/** A new session per run. It is never written to storage, so the operator's session is untouched. */
+export function createDemoSessionId(): string {
+  return createSessionId().replace(/^YL-/, 'YL-DEMO-');
+}
+
+/** How many characters of `reply` the driver hears before cutting in. */
+export function bargeInIndex(reply: string, phrase: string): number {
+  const at = reply.indexOf(phrase);
+  return at < 0 ? Math.floor(reply.length * 0.4) : at + phrase.length;
+}
+
+/** What the replay needs from the console. */
+export interface DemoHost {
+  /** Rings the incoming line and returns a function that silences it. */
+  ring(): () => void;
+  answer(): Promise<boolean>;
+  dial(digit: string): Promise<boolean>;
+  say(text: string, lang: LanguageCode): Promise<boolean>;
+  /** Number of dispatcher replies started so far. */
+  replies(): number;
+  /** Text of the newest dispatcher reply. */
+  replyText(): string;
+  spokenChars(): number;
+  speaking(): boolean;
+  bargeIn(atChars: number): void;
+  verified(): boolean;
+  ticketRev(): number;
+  handedOff(): boolean;
+  show(tab: DockTab): void;
+  step(n: number): void;
+}
+
+export type DemoOutcome = 'done' | 'stopped' | 'failed';
+
+export type Sleep = (ms: number, signal: AbortSignal) => Promise<void>;
+
+export const abortableSleep: Sleep = (ms, signal) =>
+  new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(id);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const id = setTimeout(done, ms);
+    signal.addEventListener('abort', done);
+  });
+
+class Halt extends Error {
+  constructor(readonly outcome: DemoOutcome) {
+    super(outcome);
+  }
+}
+
+export async function runDemo(
+  host: DemoHost,
+  { signal, sleep = abortableSleep }: { signal: AbortSignal; sleep?: Sleep },
+): Promise<DemoOutcome> {
+  const t = DEMO_TIMING;
+  const check = () => {
+    if (signal.aborted) throw new Halt('stopped');
+  };
+  const pause = async (ms: number) => {
+    check();
+    await sleep(ms, signal);
+    check();
+  };
+  const until = async (ready: () => boolean) => {
+    for (let waited = 0; !ready(); waited += t.poll) {
+      if (waited >= t.timeout) throw new Halt('failed');
+      await pause(t.poll);
+    }
+  };
+  const attempt = async (action: Promise<boolean>) => {
+    const ok = await action;
+    check();
+    if (!ok) throw new Halt('failed');
+  };
+  /** Speaks as the driver, then waits for the dispatcher to start answering. */
+  const say = async (line: DemoLine, landed: () => boolean) => {
+    const seen = host.replies();
+    await attempt(host.say(line.text, line.lang));
+    await until(() => host.replies() > seen && landed());
+  };
+  const finishSpeaking = async () => {
+    await until(() => !host.speaking());
+    await pause(t.beat);
+  };
+
+  try {
+    check();
+    // 1. The line rings, the dispatcher answers, the driver keys the PIN over the greeting.
+    host.step(1);
+    host.show('dispatch');
+    const hush = host.ring();
+    try {
+      await pause(t.ring);
+    } finally {
+      hush();
+    }
+    const beforeGreeting = host.replies();
+    await attempt(host.answer());
+    await until(() => host.replies() > beforeGreeting);
+    await pause(t.greeting);
+    const beforePin = host.replies();
+    for (const digit of DEMO_SCRIPT.digits) {
+      await attempt(host.dial(digit));
+      await pause(t.digit);
+    }
+    await until(() => host.verified() && host.replies() > beforePin);
+    await finishSpeaking();
+
+    // 2. Blowout report: revision 1 and its SMS card.
+    host.step(2);
+    await say(DEMO_SCRIPT.report, () => host.ticketRev() >= 1 && host.replyText().includes(DEMO_SCRIPT.bargeInAfter));
+    await pause(t.ticket);
+
+    // 3. Barge in mid-sentence and correct the report in Spanish.
+    host.step(3);
+    host.show('transcript');
+    const cut = bargeInIndex(host.replyText(), DEMO_SCRIPT.bargeInAfter);
+    await until(() => host.spokenChars() >= cut);
+    host.bargeIn(cut);
+    await pause(t.bargeToSpeech);
+    await say(DEMO_SCRIPT.correction, () => host.ticketRev() >= 2);
+    await pause(t.rollback);
+    host.show('dispatch');
+    await finishSpeaking();
+
+    // 4. Smoke: the supervisor brief appears, the driver hears the notice, then the transfer.
+    host.step(4);
+    await say(DEMO_SCRIPT.escalation, () => host.handedOff());
+    await finishSpeaking();
+    await pause(t.handoff);
+    return 'done';
+  } catch (err) {
+    if (err instanceof Halt) return err.outcome;
+    return signal.aborted ? 'stopped' : 'failed';
+  }
+}

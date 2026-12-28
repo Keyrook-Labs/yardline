@@ -6,8 +6,9 @@ import { RadioHeader } from './RadioHeader';
 import { DispatchBoard } from './DispatchBoard';
 import { CallTranscript } from './CallTranscript';
 import { ToolAudit } from './ToolAudit';
-
-export type DockTab = 'dispatch' | 'transcript' | 'tools';
+import { DEMO_STEPS } from '../lib/demo';
+import { countRollbacks } from '../lib/telemetry';
+import type { DockTab } from '../types';
 
 /** Index of the next demo step: 0 verify, 1 correction, 2 handoff, 3 all done. */
 export function nextCueStep(p: { verified: boolean; rev: number; handoff: boolean }): number {
@@ -86,6 +87,32 @@ function Cues({ ctl }: { ctl: DispatchController }) {
   );
 }
 
+function Replay({ ctl }: { ctl: DispatchController }) {
+  const { status, step } = ctl.demo;
+  const done = status === 'done';
+  return (
+    <div className={`replay${done ? ' done' : ''}`} role="status">
+      <div className="replay-line">
+        <span className="replay-dot" />
+        <span className="replay-title">{done ? 'Guided replay complete' : 'Guided replay'}</span>
+        <span className="mono replay-count">
+          {step} / {DEMO_STEPS.length}
+        </span>
+      </div>
+      {!done && (
+        <>
+          <span className="replay-caption">{DEMO_STEPS[step - 1]}</span>
+          <div className="replay-bar" aria-hidden="true">
+            {DEMO_STEPS.map((label, i) => (
+              <span key={label} className={i < step ? 'on' : undefined} />
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 function Composer({ ctl }: { ctl: DispatchController }) {
   const [draft, setDraft] = useState('');
   const spanish = ctl.language === 'es-US';
@@ -104,7 +131,15 @@ function Composer({ ctl }: { ctl: DispatchController }) {
         id="driver-line"
         value={ctl.pttActive ? ctl.interim : draft}
         onChange={(e) => setDraft(e.target.value)}
-        placeholder={ctl.pttActive ? 'Listening…' : spanish ? 'Habla el conductor…' : 'Speak as the driver…'}
+        placeholder={
+          ctl.pttActive
+            ? 'Listening…'
+            : ctl.demo.status === 'running'
+              ? 'Type to take over the call…'
+              : spanish
+                ? 'Habla el conductor…'
+                : 'Speak as the driver…'
+        }
         readOnly={ctl.pttActive}
         autoComplete="off"
       />
@@ -116,7 +151,8 @@ function Composer({ ctl }: { ctl: DispatchController }) {
 }
 
 export function DispatchDock({ ctl }: { ctl: DispatchController }) {
-  const [tab, setTab] = useState<DockTab>('dispatch');
+  const { tab, demo } = ctl;
+  const setTab = ctl.actions.setTab;
   const turns = ctl.snapshot?.transcripts ?? [];
   const tabs: { id: DockTab; label: string; count?: number }[] = [
     { id: 'dispatch', label: 'Dispatch' },
@@ -142,20 +178,28 @@ export function DispatchDock({ ctl }: { ctl: DispatchController }) {
             </button>
           ))}
         </div>
-        <div className="dock-scroll" role="tabpanel">
-          {tab === 'dispatch' && <DispatchBoard snapshot={ctl.snapshot} handoff={ctl.handoff} toolCalls={ctl.toolCalls} />}
+        {/* Keyed by tab, so each tab opens at its own top. */}
+        <div className="dock-scroll" role="tabpanel" key={tab}>
+          {tab === 'dispatch' && (
+            <DispatchBoard
+              snapshot={ctl.snapshot}
+              handoff={ctl.handoff}
+              toolCalls={ctl.toolCalls}
+              briefing={ctl.canBargeIn || ctl.phase === 'thinking'}
+            />
+          )}
           {tab === 'transcript' && (
             <CallTranscript
               transcripts={turns}
               streaming={ctl.streaming}
-              interruptions={ctl.snapshot?.state.interruptionCount ?? 0}
+              interruptions={countRollbacks(turns)}
             />
           )}
           {tab === 'tools' && <ToolAudit calls={ctl.toolCalls} />}
         </div>
         {tab !== 'tools' && (
           <div className="dock-foot">
-            {tab === 'dispatch' && <Cues ctl={ctl} />}
+            {demo.status !== 'idle' ? <Replay ctl={ctl} /> : tab === 'dispatch' && <Cues ctl={ctl} />}
             <Composer ctl={ctl} />
           </div>
         )}

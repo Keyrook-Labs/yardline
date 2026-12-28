@@ -560,7 +560,7 @@ describe('browser voice default', () => {
 });
 
 describe('source hygiene', () => {
-  const sources = import.meta.glob(['./**/*.{ts,tsx,css}', '!./dispatch.test.ts'], {
+  const sources = import.meta.glob(['./**/*.{ts,tsx,css}', '!./**/*.test.ts'], {
     query: '?raw',
     import: 'default',
     eager: true,
@@ -571,7 +571,10 @@ describe('source hygiene', () => {
   it('scans the whole frontend', () => {
     const names = files.map(([n]) => n);
     expect(names).toEqual(
-      expect.arrayContaining(['./styles.css', './App.tsx', './voice.ts', './mapScene.ts', './components/CorridorMap.tsx', './components/DispatchDock.tsx']),
+      expect.arrayContaining([
+        './styles.css', './App.tsx', './voice.ts', './mapScene.ts', './lib/demo.ts', './lib/foley.ts',
+        './components/CorridorMap.tsx', './components/DispatchDock.tsx', './components/ProtocolInspector.tsx',
+      ]),
     );
   });
 
@@ -617,8 +620,10 @@ describe('source hygiene', () => {
     expect(css).not.toMatch(/text-transform:\s*uppercase/);
     for (const [name, src] of files) {
       if (!name.endsWith('.tsx')) continue;
-      // JSX text nodes of three or more all-caps words read as tracked section headers.
-      expect(src, name).not.toMatch(/>\s*[A-Z]{3,}(?:\s+[A-Z]{3,}){1,}\s*</);
+      // JSX text nodes of several all-caps words read as tracked section headers.
+      // The one exception is the barge-in stamp, a requested status mark on a struck-through tail.
+      const markup = src.replace('<span className="rolled-stamp">ROLLED BACK</span>', '');
+      expect(markup, name).not.toMatch(/>\s*[A-Z]{3,}(?:\s+[A-Z]{3,}){1,}\s*</);
     }
   });
 

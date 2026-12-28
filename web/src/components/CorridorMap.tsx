@@ -5,6 +5,7 @@ import {
   CORRIDOR_END_MP,
   CORRIDOR_START_MP,
   INTERCHANGES,
+  arrowHead,
   buildScene,
   milepostTicks,
   milepostX,
@@ -366,7 +367,8 @@ export function CorridorMap({ snapshot, handoff }: Props) {
             </text>
           </g>
         ))}
-        {scene.ticks.map((t) => (
+        {/* A label under the booked vendor's drive-up leg would be struck through by it. */}
+        {scene.ticks.filter((t) => !scene.route || Math.abs(t.at.x - scene.route[0].x) > 12).map((t) => (
           <text key={t.mp} x={t.at.x} y={t.at.y} textAnchor="middle" className="tick-label">
             {t.mp}
           </text>
@@ -374,17 +376,23 @@ export function CorridorMap({ snapshot, handoff }: Props) {
 
         {scene.ghost && (
           <g key={`ghost-${ghostMp}-${unitMp}`} className="trail">
-            <path d={toPath(scene.ghost.trail)} className="trail-line" />
-            {[scene.ghost.trail[0], scene.ghost.trail[scene.ghost.trail.length - 1]].map((p, i) => (
-              <line key={i} x1={p.x} x2={p.x} y1={p.y - 4} y2={p.y + 4} className="trail-end" />
-            ))}
+            <path d={toPath(scene.ghost.trail)} className="trail-casing" pathLength={1} />
+            <path d={toPath(scene.ghost.trail)} className="trail-line" pathLength={1} />
+            <line
+              x1={scene.ghost.trail[0].x}
+              x2={scene.ghost.trail[0].x}
+              y1={scene.ghost.trail[0].y - 4}
+              y2={scene.ghost.trail[0].y + 4}
+              className="trail-start"
+            />
+            <path d={arrowHead(scene.ghost.trail)} className="trail-head" />
           </g>
         )}
 
         {routeD && (
           <g key={`route-${assigned?.id}-${unitMp}`} className="route">
-            <path d={routeD} className="route-casing" />
-            <path d={routeD} className="route-line" />
+            <path d={routeD} className="route-casing" pathLength={1} />
+            <path d={routeD} className="route-line" pathLength={1} />
             <path d={routeD} className="route-flow" />
           </g>
         )}
@@ -436,6 +444,7 @@ export function CorridorMap({ snapshot, handoff }: Props) {
           <>
             <div className={`beacon${hasIncident ? ' live' : ''}${handoffActive ? ' alert' : ''}`} style={at(scene.unit.pin)}>
               {hasIncident && <span className="beacon-ring" />}
+              {ghostMp !== null && <span className="beacon-ring late" />}
               <span className="beacon-core" />
             </div>
             <div

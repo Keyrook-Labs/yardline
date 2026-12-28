@@ -17,6 +17,33 @@ export function splitInterrupted(entry: Pick<TranscriptEntry, 'text' | 'interrup
   return { spoken, tail };
 }
 
+/** Marks a reply cut by barge-in: everything struck through was never heard. */
+function RolledBack() {
+  return (
+    <span className="rolled-note">
+      <span className="rolled-stamp">ROLLED BACK</span>
+      past <span className="mono">utteranceUntilInterrupt</span>
+    </span>
+  );
+}
+
+/**
+ * While a reply is being voiced its live bubble stands in for the stored copy.
+ * Once the server has recorded a rollback, the stored copy is the record.
+ */
+export function liveView<T extends Pick<TranscriptEntry, 'role' | 'text' | 'interrupted_tail'>>(
+  entries: T[],
+  streaming: Pick<StreamingTurn, 'text' | 'interrupted'> | null,
+): { turns: T[]; live: boolean } {
+  if (!streaming) return { turns: entries, live: false };
+  const isCopy = (e: T) => e.role === 'assistant' && streaming.text.startsWith(e.text);
+  if (streaming.interrupted && entries.some((e) => e.interrupted_tail && isCopy(e))) return { turns: entries, live: false };
+  const last = entries[entries.length - 1];
+  if (last && isCopy(last)) return { turns: entries.slice(0, -1), live: true };
+  // The call has moved past a reply that is still being voiced: its stored copy stands.
+  return { turns: entries, live: !entries.some((e) => e.role === 'assistant' && e.text === streaming.text) };
+}
+
 function Lang({ lang }: { lang: string }) {
   const es = isSpanish(lang);
   return <span className={`lang-tag mono${es ? ' es' : ''}`}>{es ? 'ES-US' : 'EN-US'}</span>;
@@ -47,7 +74,7 @@ function Turn({ entry, prevLang }: { entry: TranscriptEntry; prevLang: string | 
             </>
           )}
         </p>
-        {tail && <span className="rolled-note">Cut by barge-in · tail rolled back</span>}
+        {tail && <RolledBack />}
       </li>
     </>
   );
@@ -82,7 +109,7 @@ function Streaming({ turn }: { turn: StreamingTurn }) {
         )}
         {!turn.interrupted && !turn.done && <span className="caret" aria-hidden="true" />}
       </p>
-      {turn.interrupted && <span className="rolled-note">Cut by barge-in · tail rolled back</span>}
+      {turn.interrupted && <RolledBack />}
     </li>
   );
 }
@@ -97,11 +124,13 @@ export function CallTranscript({
   interruptions: number;
 }) {
   const listRef = useRef<HTMLOListElement>(null);
+  const { turns, live } = liveView(transcripts, streaming);
   const tick = streaming ? `${streaming.text.length}:${streaming.spokenChars}` : '';
+  const rolled = transcripts.filter((t) => t.interrupted_tail).length;
   useEffect(() => {
     const el = listRef.current?.closest('.dock-scroll');
     if (el) el.scrollTop = el.scrollHeight;
-  }, [transcripts.length, tick]);
+  }, [transcripts.length, tick, rolled]);
 
   if (transcripts.length === 0 && !streaming) {
     return (
@@ -117,10 +146,10 @@ export function CallTranscript({
         {transcripts.length} turns · {interruptions} barge-in{interruptions === 1 ? '' : 's'}
       </div>
       <ol className="msgs" ref={listRef}>
-        {transcripts.map((t, i) => (
-          <Turn key={String(t.id)} entry={t} prevLang={i > 0 ? transcripts[i - 1].language : null} />
+        {turns.map((t, i) => (
+          <Turn key={String(t.id)} entry={t} prevLang={i > 0 ? turns[i - 1].language : null} />
         ))}
-        {streaming && <Streaming turn={streaming} />}
+        {live && streaming && <Streaming turn={streaming} />}
       </ol>
     </div>
   );

@@ -263,7 +263,7 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
     const inferredDir =
       ev.direction === 'inbound' || ev.direction === 'outbound'
         ? ev.direction
-        : frameType === 'prompt' || frameType === 'dtmf' || frameType === 'interrupt' || frameType === 'setup'
+        : ['prompt', 'dtmf', 'interrupt', 'rollback', 'setup'].includes(frameType)
         ? 'inbound'
         : 'outbound';
     return {
@@ -370,6 +370,7 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
     protocolEvents,
     handoffPacket: isRecord(data.handoffPacket) ? parseHandoffData(data.handoffPacket) : null,
     latency: { samples, lastTtftMs, averageTtftMs },
+    hmacVerified: data.hmacVerified === true,
   };
 }
 

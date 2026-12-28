@@ -6,7 +6,7 @@ Hands-free fleet and roadside dispatch over the phone, built on Twilio Conversat
 
 A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a roadside vendor, opens a ticket and texts a dispatch card. The driver can interrupt with a correction in English or Spanish, and an emergency goes to a supervisor who hears a private briefing first.
 
-![Yardline I-80 Nebraska live roadside dispatch console with bilingual barge-in and vendor dispatch card](docs/screenshot-console.png)
+![End of the guided replay: supervisor whisper brief, revision 2 work order, and the truck relocated from milepost 142 to 146 on I-80](docs/screenshot-console.png)
 
 ![Yardline Architecture](docs/architecture.svg)
 
@@ -22,6 +22,17 @@ python3 -m venv .venv
 ```
 
 Open <http://localhost:8092>. You don't need a `.env` file: the LLM runs as a mock and SMS is simulated.
+
+**Quick look:** open <http://localhost:8092/?demo=1>, or click **Demo Call** in the top bar. A guided call of about 30 seconds plays over the real `/ws/relay` simulator, in a fresh session that leaves yours alone:
+
+1. The line rings, and PIN `4812` verifies UNIT-418 (cold chain, -4°F, critical SLA).
+2. A blown steer tire at milepost 142 opens revision 1 with an SMS card.
+3. The driver barges in, in Spanish: milepost 146, and the reefer too. The unheard words are struck through, revision 2 swaps to a reefer-capable vendor, and the map moves the truck.
+4. Smoke brings up the Supervisor Whisper Brief and the warm transfer packet.
+
+**Stop demo** ends it. Ring, keypad tones and chime play only after you have clicked or pressed a key, so a `?demo=1` page load is silent until then; the bell button mutes them. The browser's OS voice stays off. A server that enforces Twilio signatures rejects the simulator, so the button is disabled there.
+
+To drive the call yourself:
 
 1. Click **Answer Line**.
 2. Click the cue under the driver line. It dials PIN `4812` and reports a blowout at milepost 142.
@@ -51,7 +62,7 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 
 ## Tests
 
-135 tests: 58 pytest and 77 Vitest.
+171 tests: 64 pytest and 107 Vitest.
 
 ```sh
 .venv/bin/pytest -q

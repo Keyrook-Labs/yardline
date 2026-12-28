@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { MessageSquareText, PhoneForwarded } from 'lucide-react';
 import type { DispatchTicket, HandoffPacket, SmsRecord, StateSnapshot, TicketRevision, ToolCall } from '../types';
 import { fmtClock, isOkStatus } from '../format';
@@ -58,7 +59,8 @@ export function etaChange(calls: Pick<ToolCall, 'name' | 'result'>[]): { from: n
 
 const DISPATCHED = /dispatch|confirm|en.?route|assigned|booked/i;
 
-function WorkOrder({ ticket }: { ticket: DispatchTicket }) {
+/** `diff`, when given, takes the place of the facts it already states. */
+function WorkOrder({ ticket, diff }: { ticket: DispatchTicket; diff?: ReactNode }) {
   const dispatched = DISPATCHED.test(ticket.status);
   const critical = ticket.priority.toUpperCase() === 'CRITICAL';
   return (
@@ -80,6 +82,7 @@ function WorkOrder({ ticket }: { ticket: DispatchTicket }) {
           <span className="wo-eta-unit">min ETA</span>
         </div>
       </div>
+      {diff ?? (
       <dl className="facts">
         <div>
           <dt>Location</dt>
@@ -96,30 +99,37 @@ function WorkOrder({ ticket }: { ticket: DispatchTicket }) {
           <dd className={critical ? 'critical' : undefined}>{sentence(ticket.priority)}</dd>
         </div>
       </dl>
+      )}
     </section>
   );
 }
 
-function Changes({ revision, eta }: { revision: TicketRevision; eta: { from: number; to: number } | null }) {
+function Chips({ revision, eta }: { revision: TicketRevision; eta: { from: number; to: number } | null }) {
   const chips = revision.changes.map(describeChange);
   if (eta) chips.push({ label: 'ETA', from: `${eta.from}`, to: `${eta.to} min` });
-  if (!chips.length) return null;
+  return (
+    <div className="chips" aria-label={`What changed in Rev ${revision.rev}`}>
+      {chips.map((c, i) => (
+        <span key={i} className="chip">
+          {c.label && <span className="chip-label">{c.label}</span>}
+          {c.from !== null && <span className="chip-from">{c.from}</span>}
+          {c.from !== null && <span className="chip-arrow">→</span>}
+          <span className="chip-to">{c.to}</span>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+function Changes({ revision, eta }: { revision: TicketRevision; eta: { from: number; to: number } | null }) {
+  if (!revision.changes.length) return null;
   return (
     <section className="changes">
       <h3>
         What changed in Rev {revision.rev}
         <span className="mono muted">{fmtClock(revision.createdAt)}</span>
       </h3>
-      <div className="chips">
-        {chips.map((c, i) => (
-          <span key={i} className="chip">
-            {c.label && <span className="chip-label">{c.label}</span>}
-            {c.from !== null && <span className="chip-from">{c.from}</span>}
-            {c.from !== null && <span className="chip-arrow">→</span>}
-            <span className="chip-to">{c.to}</span>
-          </span>
-        ))}
-      </div>
+      <Chips revision={revision} eta={eta} />
     </section>
   );
 }
@@ -145,12 +155,10 @@ function SmsPreview({ sms, total }: { sms: SmsRecord; total: number }) {
   );
 }
 
-function Handoff({ packet }: { packet: HandoffPacket }) {
-  // Ticket, location and vendor stay on the work order card right below.
-  const rows: [string, string | null, boolean][] = [
-    ['Reason', sentence(packet.reason), false],
-    ['Tools run', String(packet.toolCount), false],
-  ];
+/** Mirrors the briefing /twiml/handoff plays on the supervisor's leg before the bridge. */
+export const BRIEFING_LEAD = 'Yardline handoff briefing.';
+
+function Handoff({ packet, briefing }: { packet: HandoffPacket; briefing: boolean }) {
   return (
     <section className="handoff" role="alert">
       <div className="handoff-head">
@@ -158,23 +166,27 @@ function Handoff({ packet }: { packet: HandoffPacket }) {
           <PhoneForwarded size={15} />
         </span>
         <div className="handoff-copy">
-          <span className="handoff-title">Supervisor handoff</span>
-          <span className="handoff-sub">Warm transfer in progress</span>
+          <span className="handoff-title">Supervisor Whisper Brief</span>
+          <span className="handoff-sub">Heard by the supervisor only</span>
         </div>
         <span className="sev">{sentence(packet.severity)}</span>
       </div>
-      {packet.summary && <p className="handoff-summary">{packet.summary}</p>}
-      <dl className="facts compact">
-        {rows
-          .filter(([, v]) => v)
-          .map(([k, v, mono]) => (
-            <div key={k}>
-              <dt>{k}</dt>
-              <dd className={mono ? 'mono' : undefined}>{v}</dd>
-            </div>
-          ))}
-      </dl>
-      <span className="mono handoff-frame">Sent as type: end · handoffData</span>
+      {packet.summary && (
+        <blockquote className="handoff-summary">
+          {BRIEFING_LEAD} {packet.summary}
+        </blockquote>
+      )}
+      <div className="handoff-foot">
+        <ol className="handoff-steps">
+          <li className={briefing ? 'now' : 'done'}>
+            <span>Whisper brief</span>
+          </li>
+          <li className={briefing ? undefined : 'now'}>
+            <span>Warm transfer</span>
+          </li>
+        </ol>
+        <span className="mono handoff-frame">end · handoffData</span>
+      </div>
     </section>
   );
 }
@@ -183,28 +195,42 @@ export function DispatchBoard({
   snapshot,
   handoff,
   toolCalls,
+  briefing = false,
 }: {
   snapshot: StateSnapshot | null;
   handoff: HandoffPacket | null;
   toolCalls: ToolCall[];
+  /** The caller is still hearing the transfer notice. */
+  briefing?: boolean;
 }) {
   const ticket = snapshot?.activeTicket ?? null;
   const sms = snapshot?.smsLog ?? [];
   const latestSms = sms.length ? sms[sms.length - 1] : null;
   const revisions = [...(snapshot?.revisions ?? [])].sort((a, b) => b.rev - a.rev);
   const latest = revisions.find((r) => r.rev > 1 && r.changes.length) ?? null;
+  const eta = latest && latest.rev === ticket?.rev ? etaChange(toolCalls) : null;
+  // Beside the supervisor brief space is tight, so the latest diff moves into the work order.
+  const folded = Boolean(handoff && latest);
+  const work = ticket ? (
+    <WorkOrder ticket={ticket} diff={folded && latest ? <Chips revision={latest} eta={eta} /> : undefined} />
+  ) : (
+    <section className="empty-card">
+      <span className="empty-title">No work order yet</span>
+      <p>Yardline opens one as soon as the driver is verified and reports a fault. Run the cues below to play the demo call.</p>
+    </section>
+  );
   return (
-    <div className="board">
-      {handoff && <Handoff packet={handoff} />}
-      {ticket ? (
-        <WorkOrder ticket={ticket} />
+    <div className={`board${handoff ? ' pinned' : ''}`}>
+      {handoff ? (
+        // The brief and the work order fill the first screen; the SMS card starts below the fold.
+        <div className="board-lead">
+          <Handoff packet={handoff} briefing={briefing} />
+          {work}
+        </div>
       ) : (
-        <section className="empty-card">
-          <span className="empty-title">No work order yet</span>
-          <p>Yardline opens one as soon as the driver is verified and reports a fault. Run the cues below to play the demo call.</p>
-        </section>
+        work
       )}
-      {ticket && latest && <Changes revision={latest} eta={latest.rev === ticket.rev ? etaChange(toolCalls) : null} />}
+      {ticket && latest && !folded && <Changes revision={latest} eta={eta} />}
       {latestSms && <SmsPreview sms={latestSms} total={sms.length} />}
     </div>
   );

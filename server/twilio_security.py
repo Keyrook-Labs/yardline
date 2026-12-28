@@ -70,10 +70,15 @@ def validate_twilio_signature(url, params, signature, auth_token):
     )
 
 
+def signature_required():
+    """True when Twilio webhooks and relay upgrades must carry a valid X-Twilio-Signature."""
+    mode = os.getenv("ENFORCE_TWILIO_SIGNATURE", "auto").lower()
+    return mode not in {"0", "false", "no", "off"} and (mode != "auto" or bool(os.getenv("TWILIO_AUTH_TOKEN")))
+
+
 def authorized_twilio(connection, params=None, *, websocket=False):
     token = os.getenv("TWILIO_AUTH_TOKEN", "")
-    mode = os.getenv("ENFORCE_TWILIO_SIGNATURE", "auto").lower()
-    if mode in {"0", "false", "no", "off"} or (mode == "auto" and not token):
+    if not signature_required():
         return True
     url = public_url(connection, websocket=websocket)
     signature = connection.headers.get("X-Twilio-Signature")

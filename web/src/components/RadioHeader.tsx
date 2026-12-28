@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ChevronDown, KeyRound, Mic, Phone, PhoneOff, Scissors, ShieldCheck, Volume2, VolumeX } from 'lucide-react';
+import { Bell, BellOff, ChevronDown, KeyRound, Mic, Phone, PhoneOff, Scissors, ShieldCheck, Volume2, VolumeX } from 'lucide-react';
 import type { DispatchController } from '../useDispatch';
 import type { AudioPhase } from '../types';
 import { dtmfFrequencies } from '../voice';
@@ -11,6 +11,7 @@ const WAVE_BARS = 34;
 
 export const PHASE_LABEL: Record<AudioPhase, string> = {
   idle: 'Line idle',
+  ringing: 'Line ringing',
   listening: 'Listening to driver',
   thinking: 'Dispatcher thinking',
   speaking: 'Dispatcher speaking',
@@ -156,10 +157,20 @@ export function RadioHeader({ ctl }: { ctl: DispatchController }) {
         </span>
         <button
           type="button"
+          className={`radio-icon${ctl.lineSounds ? ' on' : ''}`}
+          onClick={() => actions.setLineSounds(!ctl.lineSounds)}
+          aria-label={ctl.lineSounds ? 'Mute line sounds' : 'Turn on line sounds'}
+          aria-pressed={ctl.lineSounds}
+          title={ctl.lineSounds ? 'Line sounds on: ring, keypad tones and chime, after your first click' : 'Line sounds off'}
+        >
+          {ctl.lineSounds ? <Bell size={15} /> : <BellOff size={15} />}
+        </button>
+        <button
+          type="button"
           className={`radio-icon${ctl.muted ? '' : ' on'}`}
           onClick={() => actions.setMuted(!ctl.muted)}
           aria-label={ctl.muted ? 'Turn on browser voice preview' : 'Mute browser voice preview'}
-          title={ctl.muted ? 'Browser voice muted. Real Twilio calls stream their own audio.' : 'Browser voice on'}
+          title={ctl.muted ? 'OS Voice: Off. Real Twilio calls stream their own audio.' : 'OS Voice: On'}
         >
           {ctl.muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
         </button>
@@ -171,8 +182,14 @@ export function RadioHeader({ ctl }: { ctl: DispatchController }) {
             <PhoneOff size={15} /> Hang up
           </button>
         ) : (
-          <button type="button" className="rbtn rbtn-answer" onClick={actions.answer} disabled={connecting}>
-            <Phone size={15} /> {connecting ? 'Connecting…' : 'Answer line'}
+          <button
+            type="button"
+            className={`rbtn rbtn-answer${phase === 'ringing' ? ' ringing' : ''}`}
+            // While the replay rings, it answers by itself; a click must not cancel it.
+            onClick={phase === 'ringing' ? undefined : actions.answer}
+            disabled={connecting}
+          >
+            <Phone size={15} /> {connecting ? 'Connecting…' : phase === 'ringing' ? 'Incoming call' : 'Answer line'}
           </button>
         )}
         <button

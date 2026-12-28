@@ -12,6 +12,8 @@ A voice dispatcher for stranded truckers: verify by PIN, book roadside help, cor
 
 ## Story
 
+**Quick look without a phone:** run the README quickstart and open `http://localhost:8092/?demo=1`, or click **Demo Call**. It plays a call of about 30 seconds through the real ConversationRelay WebSocket handler: PIN, blowout, a Spanish barge-in that moves the ticket to revision 2, and the supervisor whisper brief. It needs the local simulator, so it is disabled on a deployment that enforces Twilio signatures.
+
 ### Inspiration
 
 A driver on the shoulder of an interstate has their hands full and can't fill in a form. With a refrigerated load of pharmaceuticals, every wrong detail costs time. A phone call is the interface they already have.
@@ -38,7 +40,7 @@ Call Yardline and enter a PIN. It identifies the truck and cargo, takes the prob
 
 ### Accomplishments we're proud of
 
-One phone call covers verification, dispatch, a bilingual correction and a briefed handoff. 135 automated tests (58 pytest, 77 Vitest) cover signatures, barge-in, redaction, revisions and handoff.
+One phone call covers verification, dispatch, a bilingual correction and a briefed handoff. 171 automated tests (64 pytest, 107 Vitest) cover signatures, barge-in, redaction, revisions, handoff and the guided replay.
 
 ### What we learned
 

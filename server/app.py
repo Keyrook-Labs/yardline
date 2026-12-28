@@ -24,7 +24,7 @@ from .db import Database
 from .fleet import redact
 from .relay import Relay
 from .twilio_security import (
-    authorized_twilio, check_key, env_enabled, mint_voice_token, public_url, twilio_client,
+    authorized_twilio, check_key, env_enabled, mint_voice_token, public_url, signature_required, twilio_client,
     valid_e164, valid_session_id,
 )
 
@@ -113,6 +113,7 @@ def create_app(db_path=None):
             "voiceSdkConfigured": voice_sdk_ready(),
             "outboundEnabled": env_enabled("OUTBOUND_CALL_ENABLED"),
             "smsEnabled": twilio_ready,
+            "signatureEnforced": signature_required(),
             "phoneNumber": os.getenv("TWILIO_PHONE_NUMBER") or None,
             "activeCalls": active_calls,
         }
@@ -181,7 +182,8 @@ def create_app(db_path=None):
         if not authorized_twilio(ws, websocket=True):
             await ws.close(code=1008)
             return
-        await app.state.relay.handle(ws)
+        # Past the check above, the signature was verified only if one was required.
+        await app.state.relay.handle(ws, hmac_verified=signature_required())
 
     @app.websocket("/ws/console/{session_id}")
     async def console_socket(ws: WebSocket, session_id: str):

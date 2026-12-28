@@ -12,6 +12,7 @@ import {
 import type {
   AudioPhase,
   ConsoleMessage,
+  DockTab,
   HandoffPacket,
   HealthResponse,
   LanguageCode,
@@ -22,7 +23,10 @@ import type {
   StateSnapshot,
   ToolCall,
 } from './types';
-import { DtmfToneGenerator, SpeechEngine } from './voice';
+import { SpeechEngine } from './voice';
+import { Foley, installGestureUnlock } from './lib/foley';
+import { createDemoSessionId, runDemo, type DemoHost } from './lib/demo';
+import { commitKeys } from './lib/telemetry';
 
 /* ------------------------------------------------------------------ */
 /* Scenario cues: the natural arc of the demo call                     */
@@ -114,6 +118,12 @@ export interface StreamingTurn {
   ttftMs: number | null;
 }
 
+export interface DemoState {
+  status: 'idle' | 'running' | 'done';
+  /** 1-4 while running or done, 0 when idle. */
+  step: number;
+}
+
 function mergeById<T extends { id: string | number }>(base: T[], extra: T[], limit: number): T[] {
   const seen = new Set(base.map((x) => String(x.id)));
   const merged = base.concat(extra.filter((x) => !seen.has(String(x.id))));
@@ -123,7 +133,9 @@ function mergeById<T extends { id: string | number }>(base: T[], extra: T[], lim
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export function useDispatch() {
-  const sessionId = useMemo(() => getStableSessionId(), []);
+  const [sessionId, setSessionId] = useState(() => getStableSessionId());
+  // Read at call time, so callbacks stay correct across a session switch.
+  const sessionRef = useRef(sessionId);
 
   const [snapshot, setSnapshot] = useState<StateSnapshot | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -146,6 +158,10 @@ export function useDispatch() {
   const [muted, setMutedState] = useState(true);
   const [cueIndex, setCueIndex] = useState(0);
   const [consoleKey, setConsoleKeyState] = useState(() => getConsoleKey());
+  const [tab, setTab] = useState<DockTab>('dispatch');
+  const [demo, setDemo] = useState<DemoState>({ status: 'idle', step: 0 });
+  const [ringing, setRinging] = useState(false);
+  const [lineSounds, setLineSoundsState] = useState(true);
 
   const relayRef = useRef<RelayClient | null>(null);
   const openRef = useRef<Promise<RelayClient | null> | null>(null);
@@ -157,10 +173,14 @@ export function useDispatch() {
   const finalTextRef = useRef('');
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pinTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const snapshotRef = useRef<StateSnapshot | null>(null);
+  const commitsRef = useRef<{ session: string; keys: Set<string> } | null>(null);
+  const repliesRef = useRef(0);
+  const replyTextRef = useRef('');
+  const demoRef = useRef<AbortController | null>(null);
 
-  const tones = useMemo(() => new DtmfToneGenerator(), []);
+  const foley = useMemo(() => new Foley(), []);
   const engine = useMemo(() => new SpeechEngine({ onSpeakingChange: setSpeaking }), []);
-  const bargeInRef = useRef<() => void>(() => undefined);
   const flash = useCallback((msg: string) => {
     setNotice(msg);
     if (noticeTimer.current) clearTimeout(noticeTimer.current);
@@ -191,6 +211,20 @@ export function useDispatch() {
 
   const applySnapshot = useCallback(
     (snap: StateSnapshot) => {
+      const session = sessionRef.current;
+      // A late reply for the session we just left must not repaint the new one.
+      if (snap.sessionId && snap.sessionId !== session) return;
+
+      const previous = snapshotRef.current;
+      const ownLine = relayRef.current !== null || twilioRef.current?.isLive === true;
+      if (previous && !previous.active && snap.active && !ownLine) foley.ring();
+      snapshotRef.current = snap;
+
+      const commits = commitKeys(snap);
+      const seen = commitsRef.current;
+      commitsRef.current = { session, keys: new Set(commits) };
+      if (seen?.session === session && commits.some((key) => !seen.keys.has(key))) foley.chime();
+
       setSnapshot(snap);
       const toolIds = new Set(snap.toolCalls.map((t) => String(t.id)));
       setExtraTools((prev) => prev.filter((t) => !toolIds.has(String(t.id))));
@@ -198,18 +232,23 @@ export function useDispatch() {
       setExtraFrames((prev) => prev.filter((e) => !frameIds.has(String(e.id))));
       if (snap.state.language) applyLanguage(snap.state.language);
       if (snap.state.verified) setPinDigits('');
-      if (streamingRef.current?.done) updateStreaming(null);
+
+      // The live bubble stays until the reply is voiced, or until the server has rolled it back.
+      const turn = streamingRef.current;
+      if (!turn?.done || engine.isSpeaking) return;
+      const reply = [...snap.transcripts].reverse().find((t) => t.role === 'assistant');
+      if (!turn.interrupted || reply?.interrupted_tail) updateStreaming(null);
     },
-    [applyLanguage, updateStreaming],
+    [applyLanguage, engine, foley, updateStreaming],
   );
 
   const refresh = useCallback(async () => {
     try {
-      applySnapshot(await api.state(sessionId));
+      applySnapshot(await api.state(sessionRef.current));
     } catch {
       /* console socket will deliver the next snapshot */
     }
-  }, [applySnapshot, sessionId]);
+  }, [applySnapshot]);
 
   /* ---------------- console socket + bootstrap ---------------- */
 
@@ -270,10 +309,13 @@ export function useDispatch() {
       engine.stop();
       twilioRef.current?.destroy();
       recognitionRef.current?.abort();
-      tones.dispose();
+      demoRef.current?.abort();
+      foley.dispose();
     },
-    [engine, tones],
+    [engine, foley],
   );
+
+  useEffect(() => installGestureUnlock(foley, window), [foley]);
 
   /* ---------------- spoken-progress ticker (fallback timer) ---------------- */
 
@@ -285,6 +327,12 @@ export function useDispatch() {
     }, 90);
     return () => clearInterval(id);
   }, [speaking, engine, updateStreaming]);
+
+  useEffect(() => {
+    if (speaking) return;
+    const turn = streamingRef.current;
+    if (turn?.done && !turn.interrupted) updateStreaming(null);
+  }, [speaking, updateStreaming]);
 
   /* ---------------- relay frames ---------------- */
 
@@ -306,6 +354,7 @@ export function useDispatch() {
       let turn: StreamingTurn;
       if (!current || current.done) {
         engine.beginTurn();
+        repliesRef.current += 1;
         const sentAt = promptSentAtRef.current;
         turn = {
           text: '',
@@ -329,6 +378,7 @@ export function useDispatch() {
         setTimeout(() => void refresh(), 450);
       }
       turn.spokenChars = engine.spokenChars();
+      replyTextRef.current = turn.text;
       updateStreaming(turn);
     },
     [applyLanguage, engine, refresh, updateStreaming],
@@ -338,16 +388,18 @@ export function useDispatch() {
     if (relayRef.current?.isOpen) return Promise.resolve(relayRef.current);
     if (openRef.current) return openRef.current;
     const p = new Promise<RelayClient | null>((resolve) => {
-      const client = new RelayClient(sessionId, {
+      const client = new RelayClient(sessionRef.current, {
         onFrame: onRelayFrame,
         onStatus: (status) => {
-          setRelayStatus(status);
           if (status === 'open') resolve(client);
+          if (status === 'closed') resolve(null);
+          // A replaced line reports its close late. It must not touch the current one.
+          if (relayRef.current !== client) return;
+          setRelayStatus(status);
           if (status === 'closed') {
-            if (relayRef.current === client) relayRef.current = null;
+            relayRef.current = null;
             openRef.current = null;
             setAwaiting(false);
-            resolve(null);
           }
         },
       });
@@ -356,18 +408,25 @@ export function useDispatch() {
     });
     openRef.current = p;
     void p.then((c) => {
-      openRef.current = null;
+      if (openRef.current === p) openRef.current = null;
       if (!c) flash('Relay line could not connect to /ws/relay');
     });
     return p;
-  }, [flash, onRelayFrame, sessionId]);
+  }, [flash, onRelayFrame]);
+
+  /** Any manual action on the line takes over from a running demo, and clears a finished one. */
+  const takeover = useCallback(() => {
+    demoRef.current?.abort();
+    setDemo((d) => (d.status === 'done' ? { status: 'idle', step: 0 } : d));
+  }, []);
 
   const answer = useCallback(() => {
+    takeover();
     setEndHandoff(null);
     void ensureLine();
-  }, [ensureLine]);
+  }, [ensureLine, takeover]);
 
-  const hangup = useCallback(() => {
+  const dropLine = useCallback(() => {
     engine.stop();
     updateStreaming(null);
     recognitionRef.current?.abort();
@@ -378,17 +437,20 @@ export function useDispatch() {
     setAwaiting(false);
   }, [engine, updateStreaming]);
 
+  const hangup = useCallback(() => {
+    takeover();
+    dropLine();
+  }, [dropLine, takeover]);
+
   const callTwilio = useCallback(() => {
-    void twilioRef.current?.connect(sessionId);
-  }, [sessionId]);
+    takeover();
+    void twilioRef.current?.connect(sessionRef.current);
+  }, [takeover]);
 
   /* ---------------- caller actions ---------------- */
 
-  const sendText = useCallback(
-    async (text: string, lang?: LanguageCode) => {
-      const body = text.trim();
-      if (!body) return false;
-      if (engine.isSpeaking) bargeInRef.current();
+  const sendPrompt = useCallback(
+    async (body: string, lang?: LanguageCode) => {
       const line = await ensureLine();
       if (!line) return false;
       const useLang = lang ?? languageRef.current;
@@ -398,49 +460,77 @@ export function useDispatch() {
       if (ok) setAwaiting(true);
       return ok;
     },
-    [engine, ensureLine],
+    [ensureLine],
   );
 
-  const pressDigit = useCallback(
+  const sendDigit = useCallback(
     async (digit: string) => {
-      void tones.play(digit);
+      foley.dtmf(digit);
       setPinDigits((p) => (p.length >= 4 ? digit : p + digit));
       if (pinTimer.current) clearTimeout(pinTimer.current);
       pinTimer.current = setTimeout(() => setPinDigits(''), 4000);
       if (twilioRef.current?.isLive) {
         twilioRef.current.sendDigits(digit);
-        return;
+        return true;
       }
       const line = await ensureLine();
-      if (!line) return;
+      if (!line) return false;
       suppressRef.current = false;
       promptSentAtRef.current = performance.now();
-      line.dtmf(digit);
+      return line.dtmf(digit);
     },
-    [ensureLine, tones],
+    [ensureLine, foley],
+  );
+
+  /** Cuts the reply being voiced, at an exact character when given. */
+  const cut = useCallback(
+    (atChars?: number) => {
+      const s = streamingRef.current;
+      const live = engine.isSpeaking || (s !== null && !s.done);
+      if (!live || !s) return;
+      const slice = engine.interrupt(atChars);
+      suppressRef.current = true;
+      relayRef.current?.interrupt(slice.utteranceUntilInterrupt, slice.durationUntilInterruptMs);
+      updateStreaming({
+        ...s,
+        done: true,
+        interrupted: true,
+        spokenText: slice.utteranceUntilInterrupt,
+        unspokenTail: slice.unspokenTail,
+        spokenChars: slice.utteranceUntilInterrupt.length,
+      });
+      setInterruptFlash(true);
+      setTimeout(() => setInterruptFlash(false), 1400);
+      setTimeout(() => void refresh(), 500);
+    },
+    [engine, refresh, updateStreaming],
   );
 
   const bargeIn = useCallback(() => {
-    const s = streamingRef.current;
-    const live = engine.isSpeaking || (s !== null && !s.done);
-    if (!live || !s) return;
-    const slice = engine.interrupt();
-    suppressRef.current = true;
-    relayRef.current?.interrupt(slice.utteranceUntilInterrupt, slice.durationUntilInterruptMs);
-    updateStreaming({
-      ...s,
-      done: true,
-      interrupted: true,
-      spokenText: slice.utteranceUntilInterrupt,
-      unspokenTail: slice.unspokenTail,
-      spokenChars: slice.utteranceUntilInterrupt.length,
-    });
-    setInterruptFlash(true);
-    setTimeout(() => setInterruptFlash(false), 1400);
-    setTimeout(() => void refresh(), 500);
-  }, [engine, refresh, updateStreaming]);
+    // Pressing B on a quiet line must not end the demo.
+    if (!engine.isSpeaking && streamingRef.current?.done !== false) return;
+    takeover();
+    cut();
+  }, [cut, engine, takeover]);
 
-  bargeInRef.current = bargeIn;
+  const sendText = useCallback(
+    async (text: string, lang?: LanguageCode) => {
+      const body = text.trim();
+      if (!body) return false;
+      takeover();
+      if (engine.isSpeaking) cut();
+      return sendPrompt(body, lang);
+    },
+    [cut, engine, sendPrompt, takeover],
+  );
+
+  const pressDigit = useCallback(
+    async (digit: string) => {
+      takeover();
+      await sendDigit(digit);
+    },
+    [sendDigit, takeover],
+  );
 
   const runCue = useCallback(
     async (cue: ScenarioCue) => {
@@ -450,11 +540,14 @@ export function useDispatch() {
           await sleep(220);
         }
         await sleep(500);
+        // The report answers the PIN prompt. It must not count as cutting that reply off.
+        await sendPrompt(cue.text, cue.lang);
+      } else {
+        await sendText(cue.text, cue.lang);
       }
-      await sendText(cue.text, cue.lang);
       setCueIndex(cue.step % SCENARIO_CUES.length);
     },
-    [pressDigit, sendText],
+    [pressDigit, sendPrompt, sendText],
   );
 
   /* ---------------- push-to-talk ---------------- */
@@ -467,7 +560,8 @@ export function useDispatch() {
       flash('Speech recognition is not available in this browser. Type in the driver line.');
       return;
     }
-    if (engine.isSpeaking) bargeIn();
+    takeover();
+    if (engine.isSpeaking) cut();
     recognitionRef.current?.abort();
     const rec = new Ctor();
     rec.lang = languageRef.current;
@@ -501,7 +595,7 @@ export function useDispatch() {
     } catch {
       flash('Microphone could not start');
     }
-  }, [bargeIn, engine, ensureLine, flash, sendText]);
+  }, [cut, engine, ensureLine, flash, sendText, takeover]);
 
   const pttStop = useCallback(() => {
     recognitionRef.current?.stop();
@@ -509,8 +603,7 @@ export function useDispatch() {
 
   /* ---------------- session ---------------- */
 
-  const reset = useCallback(async () => {
-    hangup();
+  const clearView = useCallback(() => {
     setExtraTools([]);
     setExtraFrames([]);
     setEndHandoff(null);
@@ -518,13 +611,93 @@ export function useDispatch() {
     setPinDigits('');
     setCueIndex(0);
     applyLanguage('en-US');
+  }, [applyLanguage]);
+
+  const reset = useCallback(async () => {
+    hangup();
+    clearView();
+    setDemo({ status: 'idle', step: 0 });
     try {
-      applySnapshot(await api.reset(sessionId));
+      applySnapshot(await api.reset(sessionRef.current));
       flash('Session reset. Corridor cleared.');
     } catch (err) {
       flash(`Reset failed: ${err instanceof Error ? err.message : 'unknown error'}`);
     }
-  }, [applyLanguage, applySnapshot, flash, hangup, sessionId]);
+  }, [applySnapshot, clearView, flash, hangup]);
+
+  const startDemo = useCallback(async () => {
+    if (twilioRef.current?.isLive) {
+      flash('Hang up the live call before starting the demo.');
+      return;
+    }
+    demoRef.current?.abort();
+    const run = new AbortController();
+    demoRef.current = run;
+    setDemo({ status: 'running', step: 1 });
+    const server = await api.health().catch(() => null);
+    if (run.signal.aborted || demoRef.current !== run) return;
+    if (!server || server.signatureEnforced) {
+      demoRef.current = null;
+      setDemo({ status: 'idle', step: 0 });
+      flash(server ? 'The demo replay needs the local simulator. This server only takes signed Twilio calls.' : 'Dispatch server unreachable.');
+      return;
+    }
+
+    // A fresh, unsaved session: the operator's own session and ticket are left alone.
+    const session = createDemoSessionId();
+    dropLine();
+    sessionRef.current = session;
+    snapshotRef.current = null;
+    setSnapshot(null);
+    clearView();
+    setSessionId(session);
+
+    const host: DemoHost = {
+      ring: () => {
+        setRinging(true);
+        const hush = foley.ring();
+        return () => {
+          hush();
+          setRinging(false);
+        };
+      },
+      answer: async () => (await ensureLine()) !== null,
+      dial: sendDigit,
+      say: sendPrompt,
+      replies: () => repliesRef.current,
+      replyText: () => replyTextRef.current,
+      spokenChars: () => engine.spokenChars(),
+      speaking: () => engine.isSpeaking || streamingRef.current?.done === false,
+      bargeIn: cut,
+      verified: () => snapshotRef.current?.state.verified === true,
+      ticketRev: () => snapshotRef.current?.activeTicket?.rev ?? 0,
+      handedOff: () => Boolean(snapshotRef.current?.handoffPacket),
+      show: setTab,
+      step: (step) => setDemo({ status: 'running', step }),
+    };
+    const outcome = await runDemo(host, { signal: run.signal });
+    if (demoRef.current !== run) return;
+    demoRef.current = null;
+    setDemo(outcome === 'done' ? { status: 'done', step: 4 } : { status: 'idle', step: 0 });
+    if (outcome === 'failed') flash('The demo replay could not finish. Press Demo Call to run it again.');
+  }, [clearView, cut, dropLine, engine, ensureLine, flash, foley, sendDigit, sendPrompt]);
+
+  /** The Stop button: ends the script and hangs up the demo call. */
+  const stopDemo = useCallback(() => {
+    if (!demoRef.current) return;
+    demoRef.current.abort();
+    demoRef.current = null;
+    setDemo({ status: 'idle', step: 0 });
+    dropLine();
+  }, [dropLine]);
+
+  const setLineSounds = useCallback(
+    (on: boolean) => {
+      foley.muted = !on;
+      setLineSoundsState(on);
+    },
+    [foley],
+  );
 
   const placeOutbound = useCallback(async (to: string, key?: string) => {
     try {
@@ -565,7 +738,9 @@ export function useDispatch() {
     ? 'listening'
     : interruptFlash
       ? 'interrupted'
-      : speaking
+      : ringing
+        ? 'ringing'
+        : speaking
         ? 'speaking'
         : awaiting
           ? 'thinking'
@@ -597,7 +772,14 @@ export function useDispatch() {
     muted,
     cueIndex,
     consoleKey,
+    tab,
+    demo,
+    lineSounds,
     actions: {
+      setTab,
+      startDemo,
+      stopDemo,
+      setLineSounds,
       answer,
       hangup,
       callTwilio,

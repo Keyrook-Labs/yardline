@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowDownLeft, ArrowUpRight, KeyRound, Lock, PhoneOutgoing, Unlock, X } from 'lucide-react';
-import type { HealthResponse, LatencyStats, LinkStatus, ProtocolEvent } from '../types';
+import { ArrowDownLeft, ArrowUpRight, KeyRound, Lock, PhoneOutgoing, ShieldCheck, Unlock, X } from 'lucide-react';
+import type { HealthResponse, LatencyStats, LinkStatus, ProtocolEvent, TranscriptEntry } from '../types';
 import { E164_PATTERN, isValidConsoleKey } from '../relayClient';
 import { fmtClock, fmtMs, prettyJson } from '../format';
+import { countRollbacks, languageSwitches } from '../lib/telemetry';
 
 type Filter = 'all' | 'inbound' | 'outbound';
 
@@ -13,11 +14,48 @@ interface Props {
   health: HealthResponse | null;
   latency: LatencyStats | null;
   events: ProtocolEvent[];
+  transcripts: TranscriptEntry[];
+  /** The current call's relay upgrade carried a valid X-Twilio-Signature. */
+  hmacVerified: boolean;
   consoleStatus: LinkStatus;
   relayStatus: LinkStatus;
   placeOutbound: (to: string, key?: string) => Promise<{ ok: boolean; message: string }>;
   consoleKey: string;
   setConsoleKey: (key: string) => void;
+}
+
+/** Only claims verification for a call whose upgrade was actually checked. */
+function HmacBadge({ verified, enforced }: { verified: boolean; enforced: boolean }) {
+  return (
+    <span className={`hmac${verified ? ' ok' : ''}`} title="X-Twilio-Signature check on the /ws/relay upgrade">
+      {verified ? <ShieldCheck size={12} /> : enforced ? <Lock size={12} /> : <Unlock size={12} />}
+      {verified ? 'HMAC Verified' : enforced ? 'HMAC required' : 'HMAC off · simulator'}
+    </span>
+  );
+}
+
+/** Live ConversationRelay counters for the current call. */
+function Telemetry({ latency, events, transcripts }: Pick<Props, 'latency' | 'events' | 'transcripts'>) {
+  const switches = languageSwitches(events);
+  return (
+    <section className="telemetry" aria-label="Live ConversationRelay telemetry">
+      <div className="metric">
+        <span className="metric-label">TTFT</span>
+        <span className="mono metric-value">{fmtMs(latency?.lastTtftMs)}</span>
+        <span className="mono metric-note">avg {fmtMs(latency?.averageTtftMs)}</span>
+      </div>
+      <div className="metric">
+        <span className="metric-label">Barge-in Rollbacks</span>
+        <span className="mono metric-value">{countRollbacks(transcripts)}</span>
+        <span className="mono metric-note">unheard tails</span>
+      </div>
+      <div className="metric">
+        <span className="metric-label">Language Switches</span>
+        <span className="mono metric-value">{switches.count}</span>
+        <span className="mono metric-note">{switches.route}</span>
+      </div>
+    </section>
+  );
 }
 
 function ConsoleKeyForm({ consoleKey, setConsoleKey }: Pick<Props, 'consoleKey' | 'setConsoleKey'>) {
@@ -80,7 +118,7 @@ function Frame({ ev }: { ev: ProtocolEvent }) {
   );
 }
 
-export function ProtocolDrawer(props: Props) {
+export function ProtocolInspector(props: Props) {
   const { open, onClose, health, latency, events } = props;
   const [filter, setFilter] = useState<Filter>('all');
   const [to, setTo] = useState('');
@@ -106,7 +144,7 @@ export function ProtocolDrawer(props: Props) {
     [events],
   );
 
-  const signed = health?.twilioConfigured === true;
+  const signed = health?.signatureEnforced === true;
   const validTo = E164_PATTERN.test(to.trim());
 
   const dial = async (e: FormEvent) => {
@@ -120,35 +158,21 @@ export function ProtocolDrawer(props: Props) {
   return (
     <>
       <div className={`scrim${open ? ' open' : ''}`} onClick={onClose} aria-hidden="true" />
-      <aside className={`drawer${open ? ' open' : ''}`} inert={!open} aria-label="ConversationRelay protocol and telemetry">
+      <aside className={`drawer${open ? ' open' : ''}`} inert={!open} aria-label="Protocol Inspector">
         <header className="drawer-head">
           <div>
             <div className="drawer-kicker">Twilio ConversationRelay</div>
-            <h2>Protocol and telemetry</h2>
+            <div className="drawer-title-row">
+              <h2>Protocol Inspector</h2>
+              <HmacBadge verified={props.hmacVerified} enforced={signed} />
+            </div>
           </div>
-          <button type="button" className="icon-btn" ref={closeRef} onClick={onClose} aria-label="Close drawer (Esc)">
+          <button type="button" className="icon-btn" ref={closeRef} onClick={onClose} aria-label="Close inspector (Esc)">
             <X size={16} />
           </button>
         </header>
 
-        <section className="drawer-metrics">
-          <div className="metric">
-            <span className="metric-label">Last TTFT</span>
-            <span className="mono metric-value">{fmtMs(latency?.lastTtftMs)}</span>
-          </div>
-          <div className="metric">
-            <span className="metric-label">Average TTFT</span>
-            <span className="mono metric-value">{fmtMs(latency?.averageTtftMs)}</span>
-          </div>
-          <div className="metric">
-            <span className="metric-label">Samples</span>
-            <span className="mono metric-value">{latency?.samples ?? 0}</span>
-          </div>
-          <div className="metric">
-            <span className="metric-label">Active calls</span>
-            <span className="mono metric-value">{health?.activeCalls ?? '—'}</span>
-          </div>
-        </section>
+        <Telemetry latency={latency} events={events} transcripts={props.transcripts} />
 
         <section className="drawer-section">
           <div className={`security${signed ? ' on' : ''}`}>
@@ -158,7 +182,7 @@ export function ProtocolDrawer(props: Props) {
               <div className="mono dim">
                 {signed
                   ? 'Webhook and relay upgrade requests are validated against the account auth token.'
-                  : 'Twilio credentials absent. /ws/relay accepts simulator setup frames from this console.'}
+                  : 'Signature checks are off. /ws/relay accepts simulator setup frames from this console.'}
               </div>
             </div>
           </div>
@@ -192,6 +216,14 @@ export function ProtocolDrawer(props: Props) {
             <div>
               <dt>Build</dt>
               <dd>{health?.version ?? '—'}</dd>
+            </div>
+            <div>
+              <dt>TTFT samples</dt>
+              <dd>{latency?.samples ?? 0}</dd>
+            </div>
+            <div>
+              <dt>Active calls</dt>
+              <dd>{health?.activeCalls ?? '—'}</dd>
             </div>
           </dl>
         </section>

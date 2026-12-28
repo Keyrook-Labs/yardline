@@ -121,6 +121,19 @@ export function toPath(points: Pt[]): string {
   return points.map((p, i) => `${i ? 'L' : 'M'}${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join('');
 }
 
+/** Triangle capping a polyline, pointing the way it travels. */
+export function arrowHead(points: Pt[], size = 8): string {
+  if (points.length < 2) return '';
+  const tip = points[points.length - 1];
+  const from = points[points.length - 2];
+  const len = Math.hypot(tip.x - from.x, tip.y - from.y) || 1;
+  const ux = (tip.x - from.x) / len;
+  const uy = (tip.y - from.y) / len;
+  const base = { x: tip.x - ux * size, y: tip.y - uy * size };
+  const half = size * 0.6;
+  return `${toPath([tip, { x: base.x - uy * half, y: base.y + ux * half }, { x: base.x + uy * half, y: base.y - ux * half }])}Z`;
+}
+
 /** Major ticks every 5 miles, minor every mile. */
 export function milepostTicks(): { mp: number; major: boolean }[] {
   const out: { mp: number; major: boolean }[] = [];

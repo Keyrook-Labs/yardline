@@ -6,6 +6,7 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY as ANY_IDENTITY
 from xml.etree import ElementTree
@@ -109,6 +110,7 @@ def test_health_and_default_snapshot(client):
         "voiceSdkConfigured": False,
         "outboundEnabled": False,
         "smsEnabled": False,
+        "signatureEnforced": False,
         "phoneNumber": None,
         "activeCalls": 0,
     }
@@ -117,7 +119,7 @@ def test_health_and_default_snapshot(client):
     snapshot = response.json()
     assert set(snapshot) == {
         "sessionId", "active", "state", "unit", "vendors", "activeTicket", "revisions", "smsLog",
-        "toolCalls", "transcripts", "protocolEvents", "handoffPacket", "latency",
+        "toolCalls", "transcripts", "protocolEvents", "handoffPacket", "latency", "hmacVerified",
     }
     assert snapshot["state"]["milepost"] == 142
     assert not snapshot["active"]
@@ -805,3 +807,94 @@ def test_console_key_still_gates_voice_sdk_token_and_auth_subprotocol(client, mo
     for offered in (["yardline"], ["yardline", "auth.wrong"]):
         with pytest.raises(WebSocketDisconnect), client.websocket_connect("/ws/console/test", subprotocols=offered):
             pytest.fail("Console socket accepted without a valid key")
+
+
+DEMO = json.loads((Path(__file__).resolve().parents[1] / "web" / "src" / "lib" / "demoScript.json").read_text())
+
+
+@contextmanager
+def demo_call(client, session, sid):
+    """The browser replay's setup frame: a fresh session ID and no caller number."""
+    with client.websocket_connect("/ws/relay") as ws:
+        ws.send_json({"type": "setup", "callSid": sid, "customParameters": {"sessionId": session}})
+        assert "Yardline" in speech(ws)
+        yield ws
+
+
+def play_demo(client, session, sid):
+    """Sends the frames of the guided replay, in order, and checks the server's side of each step."""
+    fresh = state(client, session)
+    assert not fresh["active"] and fresh["activeTicket"] is None and not fresh["transcripts"]
+    with demo_call(client, session, sid) as ws:
+        for digit in DEMO["digits"]:
+            ws.send_json({"type": "dtmf", "digit": digit})
+        assert speech(ws) == "Unit 418 verified. What happened on the road?"
+
+        rev1 = dispatch(ws, DEMO["report"]["text"])
+        first = state(client, session)
+        ticket = first["activeTicket"]
+        assert (ticket["rev"], ticket["milepost"], ticket["issueType"], ticket["vendorId"]) == (1, 142, "tire", "VND-MILLER")
+        assert first["unit"]["reeferTempF"] == -4 and first["unit"]["slaPriority"] == "CRITICAL"
+        assert [sms["rev"] for sms in first["smsLog"]] == [1]
+
+        heard = rev1[:rev1.index(DEMO["bargeInAfter"]) + len(DEMO["bargeInAfter"])]
+        ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": heard, "durationUntilInterruptMs": 3400})
+        prompt(ws, DEMO["correction"]["text"])
+        assert ws.receive_json() == {"type": "language", "ttsLanguage": "es-US", "transcriptionLanguage": "es-US"}
+        rev2 = speech(ws)
+        assert rev2.startswith("Me interrumpió.") and "revisión 2" in rev2
+        second = state(client, session)
+        assert second["revisions"][-1]["changes"] == [
+            "milepost: 142 -> 146", "issueType: tire -> reefer_and_tire", "vendor: Miller -> Prairie Rapid",
+        ]
+        assert "reefer" in next(v for v in second["vendors"] if v["vendorId"] == second["activeTicket"]["vendorId"])["services"]
+        assert [sms["rev"] for sms in second["smsLog"]] == [1, 2]
+        cut = next(row for row in second["transcripts"] if row["interruptedTail"])
+        assert (cut["text"], cut["interruptedTail"]) == (heard, rev1[len(heard):])
+        assert [e["type"] for e in second["protocolEvents"]].count("rollback") == 1
+
+        packet = handoff_packet(ws, DEMO["escalation"]["text"])
+        assert (packet["severity"], packet["issueType"], packet["rev"], packet["milepost"]) == (
+            "EMERGENCY", "reefer_and_tire", 2, 146,
+        )
+    final = state(client, session)
+    assert final["handoffPacket"] == packet and final["hmacVerified"] is False
+    return packet["ticketId"]
+
+
+def test_demo_replay_sequence_on_relay_uses_clean_sessions(client):
+    first = play_demo(client, "YL-DEMO-AAAAAAAA", "SIM-DEMOAAAAAA")
+    second = play_demo(client, "YL-DEMO-BBBBBBBB", "SIM-DEMOBBBBBB")
+    assert first != second
+    assert state(client, "YL-DEMO-AAAAAAAA")["activeTicket"]["ticketId"] == first
+
+
+@pytest.mark.parametrize(("mode", "token", "enforced"), [
+    ("auto", "", False), ("auto", SECRET, True), ("false", SECRET, False), ("true", "", True),
+])
+def test_demo_simulator_is_gated_by_signature_enforcement(client, monkeypatch, mode, token, enforced):
+    monkeypatch.setenv("ENFORCE_TWILIO_SIGNATURE", mode)
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", token)
+    assert client.get("/api/health").json()["signatureEnforced"] is enforced
+    if enforced:
+        # The unsigned browser replay is refused before any session state exists.
+        with pytest.raises(WebSocketDisconnect) as failure, client.websocket_connect("/ws/relay"):
+            pytest.fail("Unsigned demo connection accepted")
+        assert failure.value.code == 1008
+        assert not state(client, "YL-DEMO-AAAAAAAA")["active"]
+    else:
+        with demo_call(client, "YL-DEMO-AAAAAAAA", "SIM-DEMOAAAAAA"):
+            assert state(client, "YL-DEMO-AAAAAAAA")["active"]
+
+
+def test_hmac_verified_only_for_a_signed_upgrade(monkeypatch, db_path):
+    monkeypatch.setenv("PUBLIC_BASE_URL", BASE)
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", SECRET)
+    signature = {"x-twilio-signature": sign("wss://dispatch.example/ws/relay")}
+    with TestClient(create_app(db_path)) as client:
+        assert state(client)["hmacVerified"] is False
+        with call(client, headers=signature):
+            assert state(client)["hmacVerified"] is True
+    monkeypatch.setenv("ENFORCE_TWILIO_SIGNATURE", "false")
+    with TestClient(create_app(db_path)) as client, call(client, sid="CA-unsigned", headers=signature):
+        assert state(client)["hmacVerified"] is False

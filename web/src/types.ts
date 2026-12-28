@@ -14,6 +14,8 @@ export interface HealthResponse {
   llmProvider: string;
   activeCalls: number;
   version: string;
+  /** True when /ws/relay demands a signed Twilio upgrade, which rules out the browser simulator. */
+  signatureEnforced?: boolean;
 }
 
 export interface CallState {
@@ -157,6 +159,8 @@ export interface StateSnapshot {
   protocolEvents: ProtocolEvent[];
   handoffPacket: HandoffPacket | null;
   latency: LatencyStats;
+  /** The call's relay socket passed X-Twilio-Signature verification. */
+  hmacVerified: boolean;
 }
 
 export interface TwilioTokenResponse {
@@ -220,5 +224,6 @@ export interface RelayEndFrame {
 }
 export type RelayInboundFrame = RelayTextFrame | RelayLanguageFrame | RelayEndFrame;
 
-export type AudioPhase = 'idle' | 'listening' | 'thinking' | 'speaking' | 'interrupted';
+export type AudioPhase = 'idle' | 'ringing' | 'listening' | 'thinking' | 'speaking' | 'interrupted';
+export type DockTab = 'dispatch' | 'transcript' | 'tools';
 export type LinkStatus = 'idle' | 'connecting' | 'open' | 'closed';

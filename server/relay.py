@@ -42,6 +42,7 @@ class Call:
     state: DispatchState = field(default_factory=DispatchState)
     unit: dict | None = None
     active: bool = True
+    hmac_verified: bool = False
     handoff: dict | None = None
     latency: dict = field(default_factory=dict)
     transcript: list = field(default_factory=list)
@@ -129,6 +130,7 @@ class Relay:
             "sessionId": session_id, "active": bool(call and call.active), "state": state_dict,
             "unit": call.unit if call else None, "vendors": find_nearest_vendors(state.milepost)["vendors"],
             **logs, "handoffPacket": call.handoff if call else None, "latency": call.latency if call else {},
+            "hmacVerified": bool(call and call.hmac_verified),
         }
 
     async def reset(self, session_id):
@@ -465,7 +467,7 @@ class Relay:
             return f"Reporte {identifier}. {ticket['vendorName']}, llegada estimada en {eta} a {location}.{suffix}"
         return f"Dispatch {identifier}. {ticket['vendorName']}, estimated arrival in {eta} at {location}.{suffix}"
 
-    def setup(self, ws, frame):
+    def setup(self, ws, frame, *, hmac_verified=False):
         raw_sid = frame.get("callSid")
         call_sid = raw_sid if valid_session_id(raw_sid) else uuid4().hex
         params = frame.get("customParameters")
@@ -488,6 +490,7 @@ class Relay:
             call.active, call.ws, call.number = True, ws, number
         else:
             call = Call(caller_hash, call_sid, number, ws)
+        call.hmac_verified = hmac_verified
         aliases = {call_sid, session_id}
         if valid_session_id(frame.get("sessionId")):
             aliases.add(frame["sessionId"])
@@ -514,7 +517,7 @@ class Relay:
                 self.event(call, "turn_error")
         call.task = asyncio.create_task(run())
 
-    async def handle(self, ws):
+    async def handle(self, ws, *, hmac_verified=False):
         await ws.accept()
         call = None
         try:
@@ -529,7 +532,7 @@ class Relay:
                     continue
                 kind = frame.get("type")
                 if call is None:
-                    if kind != "setup" or (call := self.setup(ws, frame)) is None:
+                    if kind != "setup" or (call := self.setup(ws, frame, hmac_verified=hmac_verified)) is None:
                         await ws.close(code=1008)
                         return
                     continue

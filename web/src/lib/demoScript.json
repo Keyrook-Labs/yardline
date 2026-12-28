@@ -1,0 +1,16 @@
+{
+  "digits": "4812",
+  "report": {
+    "lang": "en-US",
+    "text": "Steer tire just blew out. I'm on the shoulder eastbound at mile marker 142. Miller did our last tire, send them."
+  },
+  "bargeInAfter": "Miller Heavy Wrecker,",
+  "correction": {
+    "lang": "es-US",
+    "text": "Hola, cambia a milla 146. También falló el compresor del refrigerador."
+  },
+  "escalation": {
+    "lang": "es-US",
+    "text": "¡Sale humo del compresor! Necesito un supervisor."
+  }
+}

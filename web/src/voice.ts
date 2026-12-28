@@ -23,60 +23,6 @@ export function dtmfFrequencies(key: string): [number, number] | null {
   return null;
 }
 
-type AudioContextCtor = typeof AudioContext;
-
-function resolveAudioContext(): AudioContextCtor | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as { AudioContext?: AudioContextCtor; webkitAudioContext?: AudioContextCtor };
-  return w.AudioContext ?? w.webkitAudioContext ?? null;
-}
-
-/** Plays dual-tone keypad audio through Web Audio. Silent when Web Audio is unavailable. */
-export class DtmfToneGenerator {
-  private ctx: AudioContext | null = null;
-
-  constructor(private readonly level = 0.09) {}
-
-  private context(): AudioContext | null {
-    if (this.ctx) return this.ctx;
-    const Ctor = resolveAudioContext();
-    if (!Ctor) return null;
-    this.ctx = new Ctor();
-    return this.ctx;
-  }
-
-  play(key: string, durationMs = 110): Promise<void> {
-    const pair = dtmfFrequencies(key);
-    const ctx = this.context();
-    if (!pair || !ctx) return Promise.resolve();
-    if (ctx.state === 'suspended') void ctx.resume();
-
-    const start = ctx.currentTime + 0.005;
-    const stop = start + durationMs / 1000;
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0, start);
-    gain.gain.linearRampToValueAtTime(this.level, start + 0.006);
-    gain.gain.setValueAtTime(this.level, stop - 0.008);
-    gain.gain.linearRampToValueAtTime(0, stop);
-    gain.connect(ctx.destination);
-
-    for (const hz of pair) {
-      const osc = ctx.createOscillator();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(hz, start);
-      osc.connect(gain);
-      osc.start(start);
-      osc.stop(stop + 0.01);
-    }
-    return new Promise((resolve) => setTimeout(resolve, durationMs + 15));
-  }
-
-  dispose(): void {
-    void this.ctx?.close();
-    this.ctx = null;
-  }
-}
-
 /* ------------------------------------------------------------------ */
 /* Spoken-prefix tracking for barge-in                                 */
 /* ------------------------------------------------------------------ */
@@ -174,8 +120,9 @@ export class SpokenPrefixTracker {
     return Math.max(this.committed, seg.offset + progress);
   }
 
-  interrupt(now: number): InterruptSlice {
-    const { spoken, unspoken } = sliceAtSpokenIndex(this.text, this.spokenChars(now));
+  /** `atChars` cuts at an exact character instead of the timed estimate. */
+  interrupt(now: number, atChars = this.spokenChars(now)): InterruptSlice {
+    const { spoken, unspoken } = sliceAtSpokenIndex(this.text, atChars);
     const duration = this.turnStartedAt === null ? 0 : Math.max(0, Math.round(now - this.turnStartedAt));
     return { utteranceUntilInterrupt: spoken, unspokenTail: unspoken, durationUntilInterruptMs: duration };
   }
@@ -287,10 +234,10 @@ export class SpeechEngine {
   }
 
   /** Stops playback and returns the exact spoken prefix of the current turn. */
-  interrupt(): InterruptSlice {
+  interrupt(atChars?: number): InterruptSlice {
     if (this.buffer) this.tracker.append(this.buffer);
     this.buffer = '';
-    const slice = this.tracker.interrupt(now());
+    const slice = this.tracker.interrupt(now(), atChars);
     this.halt();
     this.turnOpen = false;
     return slice;
