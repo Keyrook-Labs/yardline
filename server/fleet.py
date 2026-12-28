@@ -28,22 +28,34 @@ UNITS = {
 PINS = {"UNIT-418": "4812", "UNIT-205": "7390"}
 VENDORS = {
     "VND-MILLER": {
-        "vendorId": "VND-MILLER", "name": "Miller Heavy Wrecker", "milepost": 130,
+        "vendorId": "VND-MILLER", "name": "Miller Heavy Wrecker", "shortName": "Miller Wrecker", "milepost": 130,
         "services": ["tire", "tow", "mechanical"], "baseEtaMin": 42, "rating": 4.4,
         "phone": "+1-308-555-0142",
     },
     "VND-PRAIRIE": {
-        "vendorId": "VND-PRAIRIE", "name": "Prairie Rapid Tire & Reefer", "milepost": 144,
+        "vendorId": "VND-PRAIRIE", "name": "Prairie Rapid Tire & Reefer", "shortName": "Prairie Rapid", "milepost": 144,
         "services": ["tire", "reefer", "battery"], "baseEtaMin": 16, "rating": 4.9,
         "phone": "+1-308-555-0198",
     },
     "VND-APEX": {
-        "vendorId": "VND-APEX", "name": "Apex Cold-Chain Mobile Tech", "milepost": 152,
+        "vendorId": "VND-APEX", "name": "Apex Cold-Chain Mobile Tech", "shortName": "Apex Cold-Chain", "milepost": 152,
         "services": ["reefer", "mechanical", "hazmat_escort"], "baseEtaMin": 22, "rating": 4.8,
         "phone": "+1-308-555-0166",
     },
 }
 VENDOR_LABELS = {"VND-MILLER": "Miller", "VND-PRAIRIE": "Prairie Rapid", "VND-APEX": "Apex"}
+PIN_MAX_ATTEMPTS = 5
+PIN_LOCKOUT_SECONDS = 60
+
+
+def spoken_unit(unit_id):
+    """'UNIT-418' -> '418', so speech reads "Unit 418" instead of "Unit UNIT-418"."""
+    return re.sub(r"^UNIT-", "", unit_id or "", flags=re.I)
+
+
+def merge_issues(*issues):
+    parts = {part for issue in issues if issue for part in issue.split("_and_")}
+    return "_and_".join(sorted(parts)) or None
 
 
 def normalize(text):
@@ -206,6 +218,8 @@ class DispatchState:
     interrupted: bool = False
     locationReported: bool = False
     toolCount: int = 0
+    pinAttemptsRemaining: int = PIN_MAX_ATTEMPTS
+    pinLockedUntil: float | None = None
 
 
 def escalate_warm_handoff(ticket, state, reason, severity):
@@ -222,7 +236,7 @@ def escalate_warm_handoff(ticket, state, reason, severity):
         f"{state.corridor} milepost {state.milepost} {state.direction}"
         if ticket or state.verified or state.locationReported else "location unconfirmed"
     )
-    unit = f"{state.unitId}, driver {state.driverName}" if state.verified else "Unverified unit"
+    unit = f"Unit {spoken_unit(state.unitId)}, driver {state.driverName}" if state.verified else "Unverified unit"
     issue = f" Issue: {state.issueType.replace('_', ' ')}." if state.issueType else ""
     assignment = (
         f" {ticket['ticketId']} revision {ticket['rev']}, {ticket['vendorName']}, "
@@ -321,10 +335,10 @@ def plan_turn(text, state, *, dtmf=None):
             found = {item for item, pattern in ISSUES.items() if re.search(pattern, outside_name)}
     issue = "_and_".join(sorted(found)) or None
     severity, reason = None, None
-    for label, pattern in EMERGENCIES.items():
-        if re.search(pattern, normalized):
-            severity, reason = "EMERGENCY", label
-            break
+    # Name every hazard heard, e.g. "Hazmat incident; Reported fire or smoke".
+    hazards = [label for label, pattern in EMERGENCIES.items() if re.search(pattern, normalized)]
+    if hazards:
+        severity, reason = "EMERGENCY", "; ".join(hazards)
     if not reason and re.search(r"\b(supervisor|human|dispatcher|escalate|operador|persona)\b", normalized):
         severity, reason = "URGENT", "Requested a human dispatcher"
     return TurnPlan(

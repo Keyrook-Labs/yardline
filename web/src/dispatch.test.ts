@@ -10,12 +10,18 @@ import {
   splitSpeakable,
 } from './voice';
 import {
+  CONSOLE_KEY_STORAGE_KEY,
   SESSION_STORAGE_KEY,
   buildDtmfFrame,
   buildInterruptFrame,
   buildPromptFrame,
   buildSetupFrame,
+  consoleHeaders,
+  consoleSubprotocols,
+  getConsoleKey,
   getStableSessionId,
+  normalizeSnapshot,
+  setConsoleKey,
   parseConsoleMessage,
   parseHandoffData,
   parseRelayFrame,
@@ -25,13 +31,21 @@ import {
   CORRIDOR_END_MP,
   CORRIDOR_START_MP,
   MAP_PAD_X,
+  META_FONT,
+  NAME_FONT,
+  etaPillX,
   layoutTags,
   milepostTicks,
+  plateWidth,
   projectMilepost,
+  relocationFrom,
+  spanLabelX,
+  vendorLabel,
+  vendorMeta,
 } from './components/CorridorMap';
 import { parseChange } from './components/DispatchBoard';
 import { splitInterrupted } from './components/CallTranscript';
-import { summarizeArgs } from './format';
+import { lockSecondsLeft, summarizeArgs } from './format';
 
 describe('DTMF (ITU-T Q.23)', () => {
   it('maps every keypad key to its row/column frequency pair', () => {
@@ -267,6 +281,139 @@ describe('CorridorMap projection', () => {
   });
 });
 
+describe('CorridorMap callouts', () => {
+  // The server's demo vendors, as find_nearest_vendors returns them at MP 142.
+  const vendors = [
+    { id: 'VND-MILLER', name: 'Miller Heavy Wrecker', shortName: 'Miller Wrecker', milepost: 130, liveEtaMin: 59 },
+    { id: 'VND-PRAIRIE', name: 'Prairie Rapid Tire & Reefer', shortName: 'Prairie Rapid', milepost: 144, liveEtaMin: 19 },
+    { id: 'VND-APEX', name: 'Apex Cold-Chain Mobile Tech', shortName: 'Apex Cold-Chain', milepost: 152, liveEtaMin: 36 },
+  ];
+
+  it('labels vendors with full short names that fit their plates', () => {
+    expect(vendors.map(vendorLabel)).toEqual(['Miller Wrecker', 'Prairie Rapid', 'Apex Cold-Chain']);
+    for (const v of vendors) {
+      const w = plateWidth(vendorLabel(v), vendorMeta(v));
+      expect(w).toBeGreaterThanOrEqual(vendorLabel(v).length * NAME_FONT.charW + 16);
+      expect(w).toBeGreaterThanOrEqual(vendorMeta(v).length * META_FONT.charW + 16);
+      expect(vendorLabel(v)).not.toContain('…');
+    }
+  });
+
+  it.each([1280 - 390 - 32, 700, 560])('places every plate without overlap inside a %ipx strip', (width) => {
+    const plates = vendors.map((v) => ({
+      id: v.id,
+      x: projectMilepost(v.milepost, width),
+      width: plateWidth(vendorLabel(v), vendorMeta(v)),
+    }));
+    const slots = layoutTags(plates, 0, 8, width - 4, 4);
+    expect(slots[0].x).toBeGreaterThanOrEqual(4);
+    expect(slots[slots.length - 1].x + slots[slots.length - 1].width).toBeLessThanOrEqual(width - 4 + 1e-6);
+    for (let i = 1; i < slots.length; i += 1) {
+      expect(slots[i].x).toBeGreaterThanOrEqual(slots[i - 1].x + slots[i - 1].width + 8 - 1e-6);
+    }
+  });
+
+  it('pulls crowded plates back inside the right edge', () => {
+    const slots = layoutTags([{ id: 'a', x: 590 }, { id: 'b', x: 595 }], 100, 6, 600);
+    expect(slots[1].x + 100).toBe(600);
+    expect(slots[1].x - (slots[0].x + 100)).toBe(6);
+  });
+
+  it('finds the relocation ghost from the latest milepost amendment', () => {
+    const revisions = [
+      { rev: 1, changes: [] },
+      { rev: 2, changes: ['milepost: 142 -> 146', 'issueType: tire -> reefer_and_tire'] },
+    ];
+    expect(relocationFrom(revisions, 146)).toBe(142);
+    expect(relocationFrom([...revisions, { rev: 3, changes: ['vendor: Prairie Rapid -> Apex'] }], 146)).toBe(142);
+    expect(relocationFrom([...revisions, { rev: 3, changes: ['milepost: 146 -> 149'] }], 149)).toBe(146);
+    expect(relocationFrom(revisions, 149)).toBeNull();
+    expect(relocationFrom([{ rev: 1, changes: [] }], 142)).toBeNull();
+  });
+
+  it('centers span labels that fit and sets the rest outside the ghost end', () => {
+    expect(spanLabelX(100, 300, 80)).toEqual({ x: 200, anchor: 'middle' });
+    expect(spanLabelX(383, 445, 96)).toEqual({ x: 377, anchor: 'end' });
+    expect(spanLabelX(445, 383, 96)).toEqual({ x: 451, anchor: 'start' });
+  });
+
+  it('keeps the ETA pill on the route but clear of the unit marker', () => {
+    expect(etaPillX(200, 600, 80, 40, 820)).toBe(400);
+    expect(etaPillX(414, 445, 80, 40, 820)).toBe(445 - 10 - 40);
+    expect(etaPillX(500, 445, 80, 40, 820)).toBe(445 + 10 + 40);
+    expect(etaPillX(41, 45, 80, 40, 820)).toBe(80);
+  });
+});
+
+describe('operator console key', () => {
+  function memoryStore() {
+    const data = new Map<string, string>();
+    return {
+      getItem: (k: string) => data.get(k) ?? null,
+      setItem: (k: string, v: string) => void data.set(k, v),
+      removeItem: (k: string) => void data.delete(k),
+      data,
+    };
+  }
+
+  it('stores a trimmed token-safe key and clears empty or unsafe input', () => {
+    const store = memoryStore();
+    expect(setConsoleKey('  op-key_2.x~  ', store)).toBe('op-key_2.x~');
+    expect(store.data.get(CONSOLE_KEY_STORAGE_KEY)).toBe('op-key_2.x~');
+    expect(getConsoleKey(store)).toBe('op-key_2.x~');
+    expect(setConsoleKey('has space', store)).toBe('');
+    expect(store.data.has(CONSOLE_KEY_STORAGE_KEY)).toBe(false);
+    expect(setConsoleKey('', store)).toBe('');
+    expect(getConsoleKey(null)).toBe('');
+  });
+
+  it('sends the key as a REST header and a WebSocket subprotocol only when set', () => {
+    expect(consoleHeaders('op-key')).toEqual({ 'X-Console-Api-Key': 'op-key' });
+    expect(consoleHeaders('')).toEqual({});
+    expect(consoleSubprotocols('op-key')).toEqual(['yardline', 'auth.op-key']);
+    expect(consoleSubprotocols('')).toEqual([]);
+  });
+});
+
+describe('PIN lockout and vendor snapshot fields', () => {
+  it('normalizes lockout state and vendor short names', () => {
+    const snap = normalizeSnapshot({
+      sessionId: 'YL-TEST01',
+      state: { pinAttemptsRemaining: 0, pinLockedUntil: 1000060.5 },
+      vendors: [
+        { vendorId: 'VND-APEX', name: 'Apex Cold-Chain Mobile Tech', shortName: 'Apex Cold-Chain' },
+        { vendorId: 'VND-X', name: 'Northern Plains Diesel Works' },
+      ],
+    });
+    expect(snap.state.pinAttemptsRemaining).toBe(0);
+    expect(snap.state.pinLockedUntil).toBe(1000060.5);
+    expect(snap.vendors.map((v) => v.shortName)).toEqual(['Apex Cold-Chain', 'Northern Plains']);
+    const idle = normalizeSnapshot({ sessionId: 'YL-TEST01', state: {} });
+    expect(idle.state.pinLockedUntil).toBeNull();
+    expect(idle.state.pinAttemptsRemaining).toBe(5);
+  });
+
+  it('normalizes a server ticket that has no status field', () => {
+    const snap = normalizeSnapshot({
+      sessionId: 'YL-TEST01',
+      state: {},
+      activeTicket: {
+        ticketId: 'DSP-8421', rev: 2, unitId: 'UNIT-418', corridor: 'I-80', milepost: 146, direction: 'EB',
+        issueType: 'reefer_and_tire', vendorId: 'VND-PRAIRIE', vendorName: 'Prairie Rapid Tire & Reefer',
+        priority: 'CRITICAL', etaMin: 19,
+      },
+    });
+    expect(snap.activeTicket).toMatchObject({ ticketId: 'DSP-8421', rev: 2, milepost: 146, status: 'DISPATCHED' });
+  });
+
+  it('counts down whole seconds of lockout', () => {
+    expect(lockSecondsLeft(null, 0)).toBe(0);
+    expect(lockSecondsLeft(1060, 1_000_000)).toBe(60);
+    expect(lockSecondsLeft(1060, 1_059_100)).toBe(1);
+    expect(lockSecondsLeft(1060, 1_061_000)).toBe(0);
+  });
+});
+
 describe('board and transcript helpers', () => {
   it('parses revision diffs', () => {
     expect(parseChange('milepost: 142 -> 146')).toEqual({ field: 'milepost', from: '142', to: '146' });
@@ -302,6 +449,18 @@ describe('source hygiene', () => {
     for (const [name, src] of files) {
       expect(src, name).not.toMatch(/border-left|borderLeft|border-inline-start|borderInlineStart/);
     }
+  });
+
+  it('has no generic blurred drop shadows', () => {
+    const css = sources['./styles.css'];
+    for (const match of css.matchAll(/box-shadow:\s*([^;]+);/g)) {
+      expect(match[1], match[0]).toMatch(/^(none|inset\s)/);
+    }
+    expect(css).not.toMatch(/filter:\s*drop-shadow/);
+  });
+
+  it('never truncates corridor labels with an ellipsis', () => {
+    expect(sources['./components/CorridorMap.tsx']).not.toMatch(/…|\.slice\(0,/);
   });
 
   it('has no console.log and no raw HTML injection', () => {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import type { DispatchTicket, FleetUnit, HandoffPacket, StateSnapshot, Vendor } from '../types';
+import type { DispatchTicket, FleetUnit, HandoffPacket, StateSnapshot, TicketRevision, Vendor } from '../types';
 
 export const CORRIDOR_START_MP = 120;
 export const CORRIDOR_END_MP = 170;
@@ -32,23 +32,105 @@ export function milepostTicks(): { mp: number; major: boolean }[] {
   return out;
 }
 
+/* ------------------------------------------------------------------ */
+/* Text metrics and callout layout                                     */
+/* ------------------------------------------------------------------ */
+
+/** Conservative advance widths: 11px Plex Sans 600 and 9.5px Plex Mono (0.6em). */
+export const NAME_FONT = { css: '600 11px "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif', charW: 6.7 };
+export const META_FONT = { css: '400 9.5px "IBM Plex Mono", ui-monospace, Menlo, monospace', charW: 5.8 };
+
+let measureCtx: CanvasRenderingContext2D | null | undefined;
+
+/** Text width in px. Uses canvas metrics when available, never less than the estimate. */
+export function textWidth(text: string, font: { css: string; charW: number }): number {
+  const estimate = text.length * font.charW;
+  if (measureCtx === undefined) {
+    try {
+      measureCtx = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null;
+    } catch {
+      measureCtx = null;
+    }
+  }
+  if (!measureCtx) return estimate;
+  measureCtx.font = font.css;
+  return Math.max(estimate, measureCtx.measureText(text).width);
+}
+
+export const PLATE_PAD_X = 8;
+
+/** Plate width that fits every line in full, so labels never need an ellipsis. */
+export function plateWidth(name: string, meta: string): number {
+  const content = Math.max(textWidth(name, NAME_FONT), textWidth(meta, META_FONT));
+  return Math.ceil(content + PLATE_PAD_X * 2 + 6);
+}
+
+export function vendorLabel(v: Pick<Vendor, 'name' | 'shortName'>): string {
+  return v.shortName || v.name;
+}
+
+export function vendorMeta(v: Pick<Vendor, 'milepost' | 'liveEtaMin'>): string {
+  return `MP ${v.milepost} · ETA ${v.liveEtaMin} MIN`;
+}
+
 export interface TagSlot {
   id: string;
   x: number;
+  width: number;
 }
 
-/** Greedy left-to-right placement so vendor tags never overlap. */
-export function layoutTags(items: { id: string; x: number }[], tagWidth: number, gap = 6, maxX = Infinity): TagSlot[] {
+/**
+ * Places callouts as close to their anchors as possible without overlap. A forward pass
+ * resolves collisions, a backward pass pulls tags inside `maxX`, and a final forward pass
+ * restores `minX` and the gaps.
+ */
+export function layoutTags(
+  items: { id: string; x: number; width?: number }[],
+  tagWidth: number,
+  gap = 6,
+  maxX = Infinity,
+  minX = -Infinity,
+): TagSlot[] {
   const sorted = [...items].sort((a, b) => a.x - b.x);
-  const out: TagSlot[] = [];
-  let cursor = -Infinity;
-  for (const item of sorted) {
-    let left = Math.max(item.x - tagWidth / 2, cursor + gap);
-    left = Math.min(left, maxX - tagWidth);
-    out.push({ id: item.id, x: left });
-    cursor = left + tagWidth;
+  const widths = sorted.map((item) => item.width ?? tagWidth);
+  const lefts = sorted.map((item, i) => item.x - widths[i] / 2);
+  for (let i = 0; i < lefts.length; i += 1) {
+    lefts[i] = Math.max(lefts[i], i === 0 ? minX : lefts[i - 1] + widths[i - 1] + gap);
   }
-  return out;
+  for (let i = lefts.length - 1; i >= 0; i -= 1) {
+    lefts[i] = Math.min(lefts[i], i === lefts.length - 1 ? maxX - widths[i] : lefts[i + 1] - gap - widths[i]);
+  }
+  for (let i = 0; i < lefts.length; i += 1) {
+    lefts[i] = Math.max(lefts[i], i === 0 ? minX : lefts[i - 1] + widths[i - 1] + gap);
+  }
+  return sorted.map((item, i) => ({ id: item.id, x: lefts[i], width: widths[i] }));
+}
+
+const RELOCATION = /^milepost:\s*(\d+(?:\.\d+)?)\s*(?:->|→)\s*(\d+(?:\.\d+)?)$/;
+
+/** The milepost the unit moved from in the most recent relocation that ends at `currentMp`. */
+export function relocationFrom(revisions: Pick<TicketRevision, 'rev' | 'changes'>[], currentMp: number): number | null {
+  const latestFirst = [...revisions].sort((a, b) => b.rev - a.rev);
+  for (const revision of latestFirst) {
+    for (const change of revision.changes) {
+      const m = RELOCATION.exec(change.trim());
+      if (m) return Number(m[2]) === currentMp && Number(m[1]) !== currentMp ? Number(m[1]) : null;
+    }
+  }
+  return null;
+}
+
+/** Centers a label on the span [a, b] when it fits, otherwise sets it outside the `a` end. */
+export function spanLabelX(a: number, b: number, labelW: number, margin = 6): { x: number; anchor: 'middle' | 'start' | 'end' } {
+  if (Math.abs(b - a) >= labelW + margin * 2) return { x: (a + b) / 2, anchor: 'middle' };
+  return a <= b ? { x: a - margin, anchor: 'end' } : { x: a + margin, anchor: 'start' };
+}
+
+/** Centers the ETA pill on the route but keeps it clear of the unit marker. */
+export function etaPillX(vendorX: number, unitX: number, pillW: number, left: number, right: number, clear = 10): number {
+  const mid = (vendorX + unitX) / 2;
+  const cx = vendorX <= unitX ? Math.min(mid, unitX - clear - pillW / 2) : Math.max(mid, unitX + clear + pillW / 2);
+  return Math.min(right - pillW / 2, Math.max(left + pillW / 2, cx));
 }
 
 function useWidth<T extends HTMLElement>(): [RefObject<T | null>, number] {
@@ -71,7 +153,13 @@ const ROAD_TOP = 96;
 const ROAD_BOTTOM = 124;
 const LANE_EB = 117;
 const LANE_WB = 103;
-const TAG_W = 138;
+const TAG_Y = 146;
+const TAG_H = 38;
+const UNIT_TAG_Y = 46;
+const UNIT_TAG_H = 34;
+const DIM_Y = 88;
+const PILL_H = 14;
+const NOTCH = 8;
 
 interface Props {
   snapshot: StateSnapshot | null;
@@ -94,23 +182,54 @@ export function CorridorMap({ snapshot, handoff }: Props) {
   const unitMp = ticket?.milepost ?? state?.milepost ?? unit?.milepost ?? 142;
   const direction = (ticket?.direction ?? state?.direction ?? unit?.direction ?? 'EB').toUpperCase();
   const laneY = direction === 'WB' ? LANE_WB : LANE_EB;
+  const oppositeLaneY = direction === 'WB' ? LANE_EB : LANE_WB;
   const unitX = projectMilepost(unitMp, width);
   const unitLabel = unit?.unitId ?? state?.unitId ?? 'UNKNOWN UNIT';
+  const mpLabel = `MP ${unitMp.toFixed(unitMp % 1 ? 1 : 0)} ${direction}`;
   const reefer = unit?.reeferTempF ?? null;
+
+  const left = projectMilepost(CORRIDOR_START_MP, width);
+  const right = projectMilepost(CORRIDOR_END_MP, width);
 
   const assigned = vendors.find((v) => isAssigned(v, ticket)) ?? null;
   const assignedX = assigned ? projectMilepost(assigned.milepost, width) : null;
-  const slots = layoutTags(
-    vendors.map((v) => ({ id: v.id, x: projectMilepost(v.milepost, width) })),
-    TAG_W,
-    6,
-    width - 4,
-  );
-  const slotFor = (id: string) => slots.find((s) => s.id === id)?.x ?? 0;
+  const plates = vendors.map((v) => ({
+    id: v.id,
+    x: projectMilepost(v.milepost, width),
+    width: plateWidth(vendorLabel(v), vendorMeta(v)),
+  }));
+  const slots = layoutTags(plates, 0, 8, width - 4, 4);
+  const slotFor = (id: string) => slots.find((s) => s.id === id) ?? { id, x: 0, width: 0 };
+
+  const routeShown = Boolean(assigned && assignedX !== null && showUnit && Math.abs(assignedX - unitX) > 1);
+  const etaMin = ticket?.etaMin ?? assigned?.liveEtaMin ?? null;
+  const etaText = etaMin !== null ? `ETA ${etaMin} MIN` : '';
+  const pillW = Math.ceil(textWidth(etaText, META_FONT)) + 22;
+  const pillX = assignedX !== null ? etaPillX(assignedX, unitX, pillW, left, right) : 0;
+
+  const ghostMp = ticket && showUnit ? relocationFrom(snapshot?.revisions ?? [], unitMp) : null;
+  const ghostX = ghostMp !== null ? projectMilepost(ghostMp, width) : null;
+  const ghostText = ghostMp !== null ? `MP ${ghostMp} → MP ${unitMp}` : '';
+  const ghostLabelW = Math.ceil(textWidth(ghostText, META_FONT)) + 10;
+  const ghostLabel = ghostX !== null ? spanLabelX(ghostX, unitX, ghostLabelW) : null;
+  const ghostPlateX = ghostLabel
+    ? ghostLabel.anchor === 'middle'
+      ? ghostLabel.x - ghostLabelW / 2
+      : ghostLabel.anchor === 'end'
+        ? ghostLabel.x - ghostLabelW
+        : ghostLabel.x
+    : 0;
+
+  const unitTagW = (reefer !== null ? 142 : 92) + (hasIncident ? NOTCH : 0);
+  const flipTag = unitX > width - unitTagW - 12;
+  const tagOffset = flipTag ? -(unitTagW - 10) : -10;
+  // The swallowtail notch sits on the plate edge away from the pole.
+  const flagPath = flipTag
+    ? `M0 0H${unitTagW}V${UNIT_TAG_H}H0L${NOTCH} ${UNIT_TAG_H / 2}Z`
+    : `M0 0H${unitTagW}L${unitTagW - NOTCH} ${UNIT_TAG_H / 2}L${unitTagW} ${UNIT_TAG_H}H0Z`;
+  const textX = flipTag && hasIncident ? NOTCH + 8 : 8;
 
   const handoffActive = Boolean(handoff || state?.handoffTriggered);
-  const left = projectMilepost(CORRIDOR_START_MP, width);
-  const right = projectMilepost(CORRIDOR_END_MP, width);
 
   return (
     <div className="corridor" ref={ref}>
@@ -128,6 +247,9 @@ export function CorridorMap({ snapshot, handoff }: Props) {
           </pattern>
           <marker id="yl-arrow" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M0 0L8 4L0 8Z" fill="#e8541e" />
+          </marker>
+          <marker id="yl-dim" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0 0L8 4L0 8Z" fill="#525866" />
           </marker>
         </defs>
         <rect x="0" y="0" width={width} height={MAP_HEIGHT} fill="url(#yl-grid)" />
@@ -182,8 +304,21 @@ export function CorridorMap({ snapshot, handoff }: Props) {
           );
         })}
 
+        {/* Relocation ghost: where the driver first reported, dimensioned to the amended milepost */}
+        {ghostX !== null && ghostLabel && (
+          <g key={`ghost-${ghostMp}-${unitMp}`} className="ghost" aria-label={ghostText}>
+            <line x1={ghostX} x2={ghostX} y1={DIM_Y - 4} y2={ROAD_TOP} className="ghost-tick" />
+            <line x1={ghostX} x2={unitX} y1={DIM_Y} y2={DIM_Y} className="ghost-dim" markerEnd="url(#yl-dim)" />
+            <circle cx={ghostX} cy={laneY} r={4.5} className="ghost-dot" />
+            <rect x={ghostPlateX} y={DIM_Y - 6} width={ghostLabelW} height={12} className="ghost-plate" />
+            <text x={ghostLabel.x + (ghostLabel.anchor === 'end' ? -5 : ghostLabel.anchor === 'start' ? 5 : 0)} y={DIM_Y + 3.5} textAnchor={ghostLabel.anchor} className="ghost-text">
+              {ghostText}
+            </text>
+          </g>
+        )}
+
         {/* Dispatch route */}
-        {assigned && assignedX !== null && showUnit && Math.abs(assignedX - unitX) > 1 && (
+        {routeShown && assignedX !== null && assigned && (
           <g key={`${assigned.id}-${unitMp}`} className="route">
             <line x1={assignedX} x2={unitX} y1={laneY} y2={laneY} className="route-base" />
             <line
@@ -200,41 +335,58 @@ export function CorridorMap({ snapshot, handoff }: Props) {
         {/* Vendors */}
         {vendors.map((v) => {
           const x = projectMilepost(v.milepost, width);
-          const tagX = slotFor(v.id);
+          const slot = slotFor(v.id);
           const on = isAssigned(v, ticket);
           return (
             <g key={v.id} className={on ? 'vendor on' : 'vendor'}>
               <path d={`M${x} ${ROAD_BOTTOM - 4} l5 5 l-5 5 l-5 -5Z`} className="vendor-node" />
-              <path d={`M${x} ${ROAD_BOTTOM + 10} V146 H${tagX + TAG_W / 2}`} className="vendor-stem" />
-              <g transform={`translate(${tagX}, 146)`}>
-                <rect width={TAG_W} height={38} className="vendor-tag" />
-                <text x={7} y={14} className="vendor-name">
-                  {v.name.length > 22 ? `${v.name.slice(0, 21)}…` : v.name}
+              <path d={`M${x} ${ROAD_BOTTOM + 10} V${TAG_Y} H${slot.x + slot.width / 2}`} className="vendor-stem" />
+              <g transform={`translate(${slot.x}, ${TAG_Y})`}>
+                <rect width={slot.width} height={TAG_H} className="vendor-tag" />
+                {on && <rect x={slot.width - 10} y={4} width={6} height={6} className="vendor-mark" />}
+                <text x={PLATE_PAD_X} y={15} className="vendor-name">
+                  {vendorLabel(v)}
+                  <title>{v.name}</title>
                 </text>
-                <text x={7} y={29} className="vendor-meta">
-                  MP {v.milepost} · ETA {v.liveEtaMin}m{on ? ' ✓' : ''}
+                <text x={PLATE_PAD_X} y={30} className="vendor-meta">
+                  {vendorMeta(v)}
                 </text>
               </g>
             </g>
           );
         })}
 
-        {/* Stranded unit */}
+        {/* Live ETA over the route vector */}
+        {routeShown && etaText && (
+          <g key={`eta-${etaMin}`} className="eta-pill" transform={`translate(${pillX - pillW / 2}, ${oppositeLaneY - PILL_H / 2})`}>
+            <rect width={pillW} height={PILL_H} rx={PILL_H / 2} className="eta-pill-body" />
+            <circle cx={8} cy={PILL_H / 2} r={2.5} className="eta-pill-live" />
+            <text x={14} y={10} className="eta-pill-text">
+              {etaText}
+            </text>
+          </g>
+        )}
+
+        {/* Stranded unit with milepost flag */}
         {showUnit && (
           <g className={hasIncident ? 'unit live' : 'unit'} style={{ transform: `translate(${unitX}px, 0px)` }}>
             {hasIncident && <circle cx={0} cy={laneY} r={7} className="unit-pulse" />}
             <circle cx={0} cy={laneY} r={4.5} className="unit-dot" />
-            <line x1={0} x2={0} y1={laneY - 6} y2={80} className="unit-stem" />
-            <g transform={`translate(${unitX > width - 150 ? -132 : -10}, 46)`}>
-              <rect width={reefer !== null ? 142 : 92} height={34} className="unit-tag" />
-              <text x={8} y={14} className="unit-id">
-                {unitLabel}
+            <line x1={0} x2={0} y1={laneY - 6} y2={UNIT_TAG_Y + UNIT_TAG_H} className="unit-stem" />
+            <g transform={`translate(${tagOffset}, ${UNIT_TAG_Y})`}>
+              {hasIncident ? (
+                <path d={flagPath} className="unit-flag" />
+              ) : (
+                <rect width={unitTagW} height={UNIT_TAG_H} className="unit-tag" />
+              )}
+              <text x={textX} y={14} className={hasIncident ? 'unit-flag-mp' : 'unit-id'}>
+                {hasIncident ? mpLabel : unitLabel}
               </text>
-              <text x={8} y={27} className="unit-mp">
-                MP {unitMp.toFixed(unitMp % 1 ? 1 : 0)} {direction}
+              <text x={textX} y={27} className={hasIncident ? 'unit-flag-id' : 'unit-mp'}>
+                {hasIncident ? unitLabel : mpLabel}
               </text>
               {reefer !== null && (
-                <g transform="translate(92, 7)">
+                <g transform={`translate(${textX + 84}, 7)`}>
                   <rect width={44} height={20} className="reefer-badge" />
                   <text x={22} y={14} textAnchor="middle" className="reefer-text">
                     {reefer > 0 ? '+' : ''}

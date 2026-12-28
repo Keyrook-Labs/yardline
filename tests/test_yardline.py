@@ -7,6 +7,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import ANY as ANY_IDENTITY
 from xml.etree import ElementTree
 
 import httpx
@@ -37,7 +38,7 @@ def clean_env(monkeypatch):
         "PUBLIC_BASE_URL", "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_NUMBER",
         "TWILIO_API_KEY_SID", "TWILIO_API_KEY_SECRET", "TWILIO_TWIML_APP_SID",
         "SUPERVISOR_TRANSFER_NUMBER", "ENFORCE_TWILIO_SIGNATURE", "OUTBOUND_CALL_ENABLED",
-        "OUTBOUND_API_KEY", "OUTBOUND_RATE_LIMIT_PER_HOUR", "CONSOLE_API_KEY",
+        "OUTBOUND_API_KEY", "OUTBOUND_RATE_LIMIT_PER_HOUR", "CONSOLE_API_KEY", "VOICE_TOKEN_RATE_LIMIT_PER_HOUR",
         "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -102,7 +103,7 @@ def dispatch(ws, text="My tire blew out at milepost 142 eastbound"):
 def test_health_and_default_snapshot(client):
     assert client.get("/api/health").json() == {
         "status": "ok",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "llmProvider": "mock",
         "twilioConfigured": False,
         "voiceSdkConfigured": False,
@@ -238,7 +239,8 @@ def test_dtmf_clear_and_verification(client):
     with call(client) as ws:
         for digit in "739*4812#":
             ws.send_json({"type": "dtmf", "digit": digit})
-        assert "UNIT-418 verified" in speech(ws)
+        spoken = speech(ws)
+        assert "Unit 418 verified" in spoken and "UNIT-" not in spoken
         snap = state(client)
         assert snap["state"]["verified"] and snap["state"]["piiRedacted"]
         assert snap["unit"]["driverName"] == "Marco Ruiz"
@@ -285,7 +287,7 @@ def test_nearest_vendor_prefers_full_capability_then_eta():
 
 def test_breakdown_dispatch_and_simulated_sms(client):
     with call(client) as ws:
-        assert "UNIT-418" in verify(ws)
+        assert "Unit 418 verified" in verify(ws)
         assert "Prairie Rapid" in dispatch(ws)
         snap = state(client)
         assert snap["activeTicket"]["ticketId"] == "DSP-8421"
@@ -544,6 +546,12 @@ def test_live_outbound_rest_contract(client, monkeypatch):
     assert params == {"to": PHONE, "from_": OTHER, "url": "http://testserver/twiml/voice?sessionId=test", "method": "POST"}
 
 
+VOICE_SDK_ENV = {
+    "TWILIO_ACCOUNT_SID": "AC" + "1" * 32, "TWILIO_API_KEY_SID": "SK" + "2" * 32,
+    "TWILIO_API_KEY_SECRET": "test-secret-for-authentication-only", "TWILIO_TWIML_APP_SID": "AP" + "3" * 32,
+}
+
+
 def test_voice_sdk_token_has_voice_grant(client, monkeypatch):
     assert client.get("/api/twilio/token").json()["token"] is None
     for env, value in {
@@ -638,3 +646,162 @@ def test_outbound_relay_uses_driver_destination_as_identity(client):
 def test_bilingual_pin_with_pauses_and_last_milepost_correction():
     result = plan_turn("Hola mi PIN es cuatro, ocho, uno, dos. Milla 142, no, milla 146", DispatchState())
     assert (result.pin, result.language, result.milepost) == ("4812", "es-US", 146)
+
+
+def handoff_packet(ws, text):
+    prompt(ws, text)
+    spoken = speech(ws)
+    assert "911" in spoken or "supervisor" in spoken
+    end = ws.receive_json()
+    assert end["type"] == "end"
+    return json.loads(end["handoffData"])
+
+
+def test_spoken_unit_never_doubles_unit_prefix(client):
+    with call(client) as ws:
+        english = verify(ws)
+        assert english.startswith("Unit 418 verified") and "UNIT-" not in english
+        dispatch(ws)
+        packet = handoff_packet(ws, "Get me a supervisor")
+        assert "Unit 418, driver Marco Ruiz" in packet["summary"] and "Unit UNIT" not in packet["summary"]
+    with call(client, sid="CA-es", number=OTHER, session="es") as ws:
+        prompt(ws, "Hola, mi PIN es siete tres nueve cero")
+        assert ws.receive_json()["type"] == "language"
+        spanish = speech(ws)
+        assert spanish.startswith("Unidad 205 verificada") and "UNIT-" not in spanish
+
+
+@pytest.mark.parametrize(("fault", "emergency", "expected"), [
+    ("My tire blew out at milepost 142 eastbound", "Smoke is coming off the reefer compressor", "reefer_and_tire"),
+    ("Flat tire at milepost 142", "Actually milepost 146, reefer too", "reefer_and_tire"),
+])
+def test_emergency_handoff_preserves_existing_fault(client, fault, emergency, expected):
+    with call(client) as ws:
+        verify(ws)
+        dispatch(ws, fault)
+        if "reefer too" in emergency:
+            dispatch(ws, emergency)
+            emergency = "I've got smoke coming off the reefer compressor, could be hazmat. Get me a supervisor now."
+        before = state(client)["activeTicket"]
+        packet = handoff_packet(ws, emergency)
+        snap = state(client)
+    assert packet["severity"] == "EMERGENCY"
+    assert packet["issueType"] == snap["state"]["issueType"] == expected
+    assert "Issue: reefer and tire." in packet["summary"]
+    assert "Reported fire or smoke" in packet["reason"]
+    if "hazmat" in emergency:
+        assert packet["reason"] == "Hazmat incident; Reported fire or smoke"
+    assert (packet["ticketId"], packet["rev"]) == (before["ticketId"], before["rev"])
+    assert snap["activeTicket"] == before
+
+
+def test_pin_lockout_after_five_failures(client):
+    relay = client.app.state.relay
+    now = [1_000_000.0]
+    relay.clock = lambda: now[0]
+    with call(client) as ws:
+        assert "4 attempts left" in verify(ws, "My PIN is 1111")
+        for digit in "0000":
+            ws.send_json({"type": "dtmf", "digit": digit})
+        assert "3 attempts left" in speech(ws)
+        assert "2 attempts left" in verify(ws, "2222")
+        assert "1 attempt left" in verify(ws, "3333")
+        assert state(client)["state"]["pinAttemptsRemaining"] == 1
+        locked = verify(ws, "5555")
+        assert locked.startswith("That PIN didn't verify. PIN entry is locked for 60 seconds")
+        snap = state(client)["state"]
+        assert snap["pinLockedUntil"] == now[0] + 60 and snap["pinAttemptsRemaining"] == 0
+        now[0] += 30
+        assert "locked for 30 seconds" in verify(ws, "My PIN is 4812")
+        snap = state(client)
+        assert not snap["state"]["verified"]
+        assert [tool["name"] for tool in snap["toolCalls"]].count("verify_driver") == 5
+        assert [event["data"] for event in snap["protocolEvents"] if event["type"] == "pin_locked"][-1] == {
+            "retryAfterSec": 30,
+        }
+    # Redialing from the same number does not clear the lockout.
+    with call(client, sid="CA-redial") as ws:
+        assert "locked for 30 seconds" in verify(ws)
+        now[0] += 31
+        assert "Unit 418 verified" in verify(ws)
+        snap = state(client)["state"]
+        assert (snap["pinAttemptsRemaining"], snap["pinLockedUntil"], snap["verified"]) == (5, None, True)
+
+
+def test_valid_pin_and_reset_clear_failed_attempts(client):
+    with call(client) as ws:
+        verify(ws, "1111")
+        verify(ws, "2222")
+        assert state(client)["state"]["pinAttemptsRemaining"] == 3
+        verify(ws)
+        assert state(client)["state"]["pinAttemptsRemaining"] == 5
+        for pin in ("1111", "2222", "3333", "4444", "5555"):
+            verify(ws, pin)
+        assert state(client)["state"]["pinLockedUntil"] is not None
+        client.post("/api/session/test/reset")
+    with call(client, sid="CA-after-reset") as ws:
+        assert state(client)["state"]["pinLockedUntil"] is None
+        assert "Unit 418 verified" in verify(ws)
+
+
+def test_locked_out_caller_can_still_escalate_emergency(client):
+    with call(client) as ws:
+        for pin in ("1111", "2222", "3333", "4444"):
+            verify(ws, pin)
+        prompt(ws, "Hola, mi PIN es cinco cinco cinco cinco")
+        assert ws.receive_json()["type"] == "language"
+        assert "bloqueada por 60 segundos" in speech(ws)
+        packet = handoff_packet(ws, "Hay humo, emergencia")
+        assert packet["severity"] == "EMERGENCY" and packet["unitId"] is None
+
+
+def test_voice_sdk_token_without_console_key_is_same_origin_and_rate_limited(client, monkeypatch):
+    for env, value in VOICE_SDK_ENV.items():
+        monkeypatch.setenv(env, value)
+    monkeypatch.setenv("VOICE_TOKEN_RATE_LIMIT_PER_HOUR", "10")
+    assert client.get("/api/twilio/token", headers={"Origin": "https://evil.example"}).status_code == 403
+    assert client.get("/api/twilio/token", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    same_origin = [
+        {}, {"Sec-Fetch-Site": "same-origin"}, {"Origin": "http://testserver"}, {"Origin": "http://localhost:5175"},
+    ]
+    for index in range(10):
+        response = client.get("/api/twilio/token", headers=same_origin[index % len(same_origin)])
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["available"] and body["expiresIn"] == 900
+        assert jwt.decode(body["token"], VOICE_SDK_ENV["TWILIO_API_KEY_SECRET"], algorithms=["HS256"])
+    limited = client.get("/api/twilio/token")
+    assert limited.status_code == 429 and limited.headers["Retry-After"] == "3600"
+    # Token minting draws from its own budget, not the outbound-call limit.
+    monkeypatch.setenv("OUTBOUND_CALL_ENABLED", "true")
+    monkeypatch.setenv("OUTBOUND_API_KEY", "out-test")
+    assert client.post("/api/call/outbound", json={"to": PHONE}, headers={
+        "X-Outbound-Api-Key": "out-test",
+    }).json()["status"] == "simulated_call"
+
+
+def test_voice_sdk_token_unconfigured_does_not_consume_limit(client, monkeypatch):
+    monkeypatch.setenv("VOICE_TOKEN_RATE_LIMIT_PER_HOUR", "1")
+    for _ in range(3):
+        assert client.get("/api/twilio/token").json() == {
+            "available": False, "configured": False, "identity": ANY_IDENTITY, "token": None,
+        }
+    for env, value in VOICE_SDK_ENV.items():
+        monkeypatch.setenv(env, value)
+    assert client.get("/api/twilio/token").status_code == 200
+    assert client.get("/api/twilio/token").status_code == 429
+
+
+def test_console_key_still_gates_voice_sdk_token_and_auth_subprotocol(client, monkeypatch):
+    for env, value in VOICE_SDK_ENV.items():
+        monkeypatch.setenv(env, value)
+    monkeypatch.setenv("CONSOLE_API_KEY", "test-console")
+    assert client.get("/api/twilio/token").status_code == 403
+    assert client.get("/api/twilio/token", headers={"X-Console-Api-Key": "wrong"}).status_code == 403
+    assert client.get("/api/twilio/token", headers={"X-Console-Api-Key": "test-console"}).json()["available"]
+    with client.websocket_connect("/ws/console/test", subprotocols=["yardline", "auth.test-console"]) as console:
+        assert console.accepted_subprotocol == "yardline"
+        assert console.receive_json()["sessionId"] == "test"
+    for offered in (["yardline"], ["yardline", "auth.wrong"]):
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect("/ws/console/test", subprotocols=offered):
+            pytest.fail("Console socket accepted without a valid key")

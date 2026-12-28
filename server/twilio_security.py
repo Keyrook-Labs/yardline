@@ -24,6 +24,24 @@ def env_enabled(name):
     return os.getenv(name, "").lower() in {"1", "true", "yes", "on"}
 
 
+# Browsers cannot set headers on a WebSocket upgrade, so a key may ride in a subprotocol.
+KEY_SUBPROTOCOLS = ("auth.", "yardkey.")
+CONSOLE_SUBPROTOCOL = "yardline"
+
+
+def check_key(connection, env_name, header, *, required=False):
+    key = os.getenv(env_name, "")
+    if not key:
+        return not required
+    provided = connection.headers.get(header, "")
+    if not provided and connection.headers.get("authorization", "").lower().startswith("bearer "):
+        provided = connection.headers["authorization"][7:]
+    if not provided and connection.scope.get("type") == "websocket":
+        provided = next((value.split(".", 1)[1] for value in connection.scope.get("subprotocols", [])
+                         if value.startswith(KEY_SUBPROTOCOLS)), "")
+    return hmac.compare_digest(key.encode(), provided.encode())
+
+
 def public_url(connection, *, websocket=False, path=None):
     base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
     if base:

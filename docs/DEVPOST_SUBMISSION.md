@@ -38,7 +38,7 @@ Call Yardline and enter a PIN. It identifies the truck and cargo, takes the prob
 
 ### Accomplishments we're proud of
 
-One phone call covers verification, dispatch, a bilingual correction and a briefed handoff. 78 automated tests (49 pytest, 29 Vitest) cover signatures, barge-in, redaction, revisions and handoff.
+One phone call covers verification, dispatch, a bilingual correction and a briefed handoff. 102 automated tests (58 pytest, 44 Vitest) cover signatures, barge-in, redaction, revisions and handoff.
 
 ### What we learned
 
@@ -46,11 +46,11 @@ For dispatch, predictable behavior matters more than open-ended conversation. Vo
 
 ### What's next
 
-Real fleet telematics and vendor APIs, per-driver credentials with attempt lockout, ticket closing, console sign-in that works with the API key, and shared call state for more than one instance.
+Real fleet telematics and vendor APIs, per-driver credentials, a persistent PIN lockout shared across instances, ticket closing, and shared call state for more than one instance.
 
 ### Current limits
 
-The fleet, PINs and vendors are demo data. No vendor is actually contacted: the SMS goes to the driver. Run it as a single instance.
+The fleet, PINs and vendors are demo data. No vendor is actually contacted: the SMS goes to the driver. Five wrong PINs lock PIN entry for 60 seconds, tracked in memory per caller number. Run it as a single instance.
 
 ## Built with
 
@@ -67,7 +67,7 @@ The fleet, PINs and vendors are demo data. No vendor is actually contacted: the 
 | Testing instructions | Call `<+1 number>`. Press 4812 (demo driver, UNIT-418). Say "Steer tire blowout at milepost 142 eastbound". Interrupt with "Actually, milepost 146, and the reefer too". Say "Get me a supervisor" to test the handoff. Second demo driver: PIN 7390 (UNIT-205). All data is synthetic. |
 | Text description | Yardline is a voice dispatcher for fleet drivers with a roadside breakdown. Drivers call, verify by PIN, and get a vendor, ETA, ticket and SMS card. They can interrupt, correct in English or Spanish, and escalate to a briefed supervisor. It uses Twilio ConversationRelay, TwiML handoff, Programmable Messaging and request signature validation. |
 | Architecture diagram / write-up | Upload `docs/architecture.svg` (export PNG if SVG is refused) and link `docs/ARCHITECTURE.md` |
-| Twilio products used | Programmable Voice, ConversationRelay, Programmable Messaging; Voice JavaScript SDK (token endpoint and client code, see limitation in the deploy guide) |
+| Twilio products used | Programmable Voice, ConversationRelay, Programmable Messaging; Voice JavaScript SDK (browser WebRTC calls from the console; same-origin, rate-limited tokens) |
 | New or existing project | `<Confirm: new project built during the submission period. If not, describe the significant changes.>` |
 
 ## Before submitting

@@ -123,6 +123,8 @@ export default function App() {
         consoleStatus={ctl.consoleStatus}
         relayStatus={ctl.relayStatus}
         placeOutbound={ctl.actions.placeOutbound}
+        consoleKey={ctl.consoleKey}
+        setConsoleKey={ctl.actions.setConsoleKey}
       />
     </div>
   );

@@ -49,3 +49,8 @@ export function humanize(value: string | null | undefined): string {
   if (!value) return '—';
   return value.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 }
+
+/** Whole seconds until a PIN lockout (epoch seconds) ends; 0 when unlocked or expired. */
+export function lockSecondsLeft(lockedUntil: number | null, nowMs: number): number {
+  return lockedUntil === null ? 0 : Math.max(0, Math.ceil(lockedUntil - nowMs / 1000));
+}

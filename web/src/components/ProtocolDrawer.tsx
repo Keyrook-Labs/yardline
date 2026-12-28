@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowDownLeft, ArrowUpRight, Lock, PhoneOutgoing, Unlock, X } from 'lucide-react';
+import { ArrowDownLeft, ArrowUpRight, KeyRound, Lock, PhoneOutgoing, Unlock, X } from 'lucide-react';
 import type { HealthResponse, LatencyStats, LinkStatus, ProtocolEvent } from '../types';
-import { E164_PATTERN } from '../relayClient';
+import { E164_PATTERN, isValidConsoleKey } from '../relayClient';
 import { fmtClock, fmtMs, prettyJson } from '../format';
 
 type Filter = 'all' | 'inbound' | 'outbound';
@@ -16,6 +16,50 @@ interface Props {
   consoleStatus: LinkStatus;
   relayStatus: LinkStatus;
   placeOutbound: (to: string, key?: string) => Promise<{ ok: boolean; message: string }>;
+  consoleKey: string;
+  setConsoleKey: (key: string) => void;
+}
+
+function ConsoleKeyForm({ consoleKey, setConsoleKey }: Pick<Props, 'consoleKey' | 'setConsoleKey'>) {
+  const [draft, setDraft] = useState('');
+  const value = draft.trim();
+  const invalid = value !== '' && !isValidConsoleKey(value);
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    if (!value || invalid) return;
+    setConsoleKey(value);
+    setDraft('');
+  };
+  return (
+    <section className="drawer-section">
+      <div className="micro">OPERATOR CONSOLE KEY</div>
+      <form className="dial key-form" onSubmit={save}>
+        <input
+          className="mono"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder={consoleKey ? '•••••••• stored for this tab' : 'CONSOLE_API_KEY (optional)'}
+          aria-label="Operator console key"
+          aria-invalid={invalid}
+          type="password"
+          autoComplete="off"
+        />
+        <button type="submit" className="btn btn-ink" disabled={!value || invalid}>
+          <KeyRound size={14} /> Save
+        </button>
+        <button type="button" className="btn" onClick={() => setConsoleKey('')} disabled={!consoleKey}>
+          Clear
+        </button>
+      </form>
+      <div className={`mono dial-result${consoleKey ? ' ok-text' : ''}`}>
+        {invalid
+          ? 'Use letters, digits and - . _ ~ only; the key travels as a WebSocket subprotocol.'
+          : consoleKey
+            ? 'KEY SET · X-Console-Api-Key on REST · auth.<key> on /ws/console · this tab only'
+            : 'NO KEY · needed only when the server sets CONSOLE_API_KEY'}
+      </div>
+    </section>
+  );
 }
 
 function Frame({ ev }: { ev: ProtocolEvent }) {
@@ -151,6 +195,8 @@ export function ProtocolDrawer(props: Props) {
             </div>
           </dl>
         </section>
+
+        <ConsoleKeyForm consoleKey={props.consoleKey} setConsoleKey={props.setConsoleKey} />
 
         {health?.outboundEnabled && (
           <section className="drawer-section">

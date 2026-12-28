@@ -28,6 +28,10 @@ export interface CallState {
   interruptionCount: number;
   handoffTriggered: boolean;
   pinBuffer?: string;
+  /** Failed PINs left before a lockout (server allows 5 in a row). */
+  pinAttemptsRemaining: number;
+  /** Epoch seconds when a PIN lockout ends; null when not locked. */
+  pinLockedUntil: number | null;
 }
 
 export interface FleetUnit {
@@ -45,6 +49,8 @@ export interface FleetUnit {
 export interface Vendor {
   id: string;
   name: string;
+  /** Map label that always fits a callout plate, e.g. "Prairie Rapid". */
+  shortName: string;
   milepost: number;
   services: string[];
   baseEtaMin: number;

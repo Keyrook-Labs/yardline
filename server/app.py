@@ -1,7 +1,6 @@
 """YARDLINE's FastAPI entry point."""
 
 import asyncio
-import hmac
 import json
 import os
 import re
@@ -25,7 +24,7 @@ from .db import Database
 from .fleet import redact
 from .relay import Relay
 from .twilio_security import (
-    authorized_twilio, env_enabled, mint_voice_token, public_url, twilio_client,
+    authorized_twilio, check_key, env_enabled, mint_voice_token, public_url, twilio_client,
     valid_e164, valid_session_id,
 )
 
@@ -36,20 +35,6 @@ LOOPBACK_ORIGIN = r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?"
 class OutboundCall(BaseModel):
     to: str
     sessionId: str = "demo"
-
-
-def check_key(connection, env_name, header, *, required=False):
-    key = os.getenv(env_name, "")
-    if not key:
-        return not required
-    provided = connection.headers.get(header, "")
-    if not provided and connection.headers.get("authorization", "").lower().startswith("bearer "):
-        provided = connection.headers["authorization"][7:]
-    # Browsers cannot set headers on a WebSocket upgrade. Offer a subprotocol credential.
-    if not provided and isinstance(connection, WebSocket):
-        provided = next((value[8:] for value in connection.scope.get("subprotocols", [])
-                         if value.startswith("yardkey.")), "")
-    return hmac.compare_digest(key.encode(), provided.encode())
 
 
 async def twilio_form(request):
@@ -68,6 +53,11 @@ async def twilio_form(request):
     return form
 
 
+def voice_sdk_ready():
+    names = ("TWILIO_ACCOUNT_SID", "TWILIO_API_KEY_SID", "TWILIO_API_KEY_SECRET", "TWILIO_TWIML_APP_SID")
+    return all(os.getenv(name) for name in names)
+
+
 def twiml(root):
     return Response(tostring(root, encoding="utf-8", xml_declaration=True), media_type="application/xml")
 
@@ -78,7 +68,7 @@ def create_app(db_path=None):
         app.state.relay = Relay(Database(db_path))
         yield
 
-    app = FastAPI(title="YARDLINE", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="YARDLINE", version="1.1.0", lifespan=lifespan)
     external = urlsplit(os.getenv("PUBLIC_BASE_URL", ""))
     origins = [f"{external.scheme}://{external.netloc}"] if external.netloc else []
     app.add_middleware(
@@ -96,6 +86,15 @@ def create_app(db_path=None):
     def console_access(connection):
         return check_key(connection, "CONSOLE_API_KEY", "X-Console-Api-Key")
 
+    def trusted_origin(connection):
+        origin = connection.headers.get("origin")
+        secure = connection.url.scheme in {"https", "wss"}
+        same_origin = f"{'https' if secure else 'http'}://{connection.url.netloc}"
+        if origin:
+            return origin == same_origin or origin in origins or re.fullmatch(LOOPBACK_ORIGIN, origin) is not None
+        # Browsers omit Origin on same-origin GETs; Fetch Metadata still identifies cross-site requests.
+        return connection.headers.get("sec-fetch-site", "same-origin") in {"same-origin", "none"}
+
     def check_session(request, session_id):
         if not console_access(request):
             raise HTTPException(403, "Invalid console API key")
@@ -105,19 +104,13 @@ def create_app(db_path=None):
     @app.get("/api/health")
     async def health():
         twilio_ready = bool(os.getenv("TWILIO_ACCOUNT_SID") and os.getenv("TWILIO_AUTH_TOKEN") and os.getenv("TWILIO_PHONE_NUMBER"))
-        voice_sdk_ready = bool(
-            os.getenv("TWILIO_ACCOUNT_SID")
-            and os.getenv("TWILIO_API_KEY_SID")
-            and os.getenv("TWILIO_API_KEY_SECRET")
-            and os.getenv("TWILIO_TWIML_APP_SID")
-        )
         active_calls = sum(1 for c in app.state.relay.connections.values() if c.active)
         return {
             "status": "ok",
             "version": app.version,
             "llmProvider": app.state.relay.llm.provider,
             "twilioConfigured": twilio_ready,
-            "voiceSdkConfigured": voice_sdk_ready,
+            "voiceSdkConfigured": voice_sdk_ready(),
             "outboundEnabled": env_enabled("OUTBOUND_CALL_ENABLED"),
             "smsEnabled": twilio_ready,
             "phoneNumber": os.getenv("TWILIO_PHONE_NUMBER") or None,
@@ -192,13 +185,7 @@ def create_app(db_path=None):
 
     @app.websocket("/ws/console/{session_id}")
     async def console_socket(ws: WebSocket, session_id: str):
-        origin = ws.headers.get("origin")
-        same_origin = f"{'https' if ws.url.scheme == 'wss' else 'http'}://{ws.url.netloc}"
-        if origin and origin != same_origin and origin not in origins:
-            if not re.fullmatch(LOOPBACK_ORIGIN, origin):
-                await ws.close(code=1008)
-                return
-        if not valid_session_id(session_id) or not console_access(ws):
+        if not trusted_origin(ws) or not valid_session_id(session_id) or not console_access(ws):
             await ws.close(code=1008)
             return
         await app.state.relay.console(ws, session_id)
@@ -215,18 +202,27 @@ def create_app(db_path=None):
 
     @app.get("/api/twilio/token")
     async def voice_token(request: Request, identity: str | None = None):
+        # CONSOLE_API_KEY, when set, gates tokens. Without it, same-origin browsers may mint
+        # short-lived tokens under a per-IP hourly limit.
         if not console_access(request):
             raise HTTPException(403, "Invalid console API key")
+        if not trusted_origin(request):
+            raise HTTPException(403, "Voice SDK tokens are issued to the console origin only")
         if identity is None:
             identity = "yardline-" + uuid4().hex
         if not valid_session_id(identity):
             raise HTTPException(400, "Invalid Voice SDK identity")
-        token = mint_voice_token(identity)
-        if not token:
+        if not voice_sdk_ready():
             return {"available": False, "configured": False, "identity": identity, "token": None}
-        if not os.getenv("CONSOLE_API_KEY"):
-            raise HTTPException(503, "Set CONSOLE_API_KEY to enable Voice SDK tokens")
-        return {"available": True, "configured": True, "identity": identity, "token": token, "expiresIn": 900}
+        try:
+            limit = int(os.getenv("VOICE_TOKEN_RATE_LIMIT_PER_HOUR", "10"))
+        except ValueError:
+            raise HTTPException(503, "Invalid Voice SDK token rate limit configuration") from None
+        if not app.state.relay.db.allow_voice_token(request.client.host if request.client else "", limit):
+            raise HTTPException(429, "Voice SDK token rate limit exceeded", headers={"Retry-After": "3600"})
+        ttl = 900
+        return {"available": True, "configured": True, "identity": identity,
+                "token": mint_voice_token(identity, ttl), "expiresIn": ttl}
 
     @app.post("/api/call/outbound")
     async def outbound(request: Request, data: OutboundCall):

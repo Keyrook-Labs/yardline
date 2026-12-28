@@ -195,9 +195,10 @@ class Database:
             for table in ("tickets", "ticket_revisions", "tool_calls", "sms_log", "transcripts", "protocol_events", "callers"):
                 conn.execute(f"DELETE FROM {table} WHERE caller_hash=?", (caller_hash,))
 
-    def allow_outbound(self, ip, destination, limit, *, window=3600):
-        ip_hash = hashlib.sha256(f"{self.salt}:ip:{ip}".encode()).hexdigest()
-        destination_hash = self.caller_hash(destination)
+    def allow_outbound(self, ip, destination, limit, *, window=3600, scope="ip"):
+        ip_hash = hashlib.sha256(f"{self.salt}:{scope}:{ip}".encode()).hexdigest()
+        # A scope without a destination counts only its own per-IP rows.
+        destination_hash = self.caller_hash(destination) if destination is not None else ip_hash
         with self.connection(write=True) as conn:
             now = time.time()
             conn.execute("DELETE FROM rate_limits WHERE created_at <= ?", (now - window,))
@@ -212,3 +213,6 @@ class Database:
                 (ip_hash, destination_hash, now),
             )
             return True
+
+    def allow_voice_token(self, ip, limit, *, window=3600):
+        return self.allow_outbound(ip, None, limit, window=window, scope="voice-token")

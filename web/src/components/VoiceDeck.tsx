@@ -16,7 +16,7 @@ import type { DispatchController } from '../useDispatch';
 import { SCENARIO_CUES, SPANISH_CORRECTION_CUE } from '../useDispatch';
 import type { AudioPhase, ToolCall } from '../types';
 import { dtmfFrequencies } from '../voice';
-import { fmtClock, isOkStatus, prettyJson, summarizeArgs } from '../format';
+import { fmtClock, isOkStatus, lockSecondsLeft, prettyJson, summarizeArgs } from '../format';
 
 const PIN_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'];
 const LEVEL_SEGMENTS = 18;
@@ -37,6 +37,18 @@ function LevelBar({ phase }: { phase: AudioPhase }) {
       ))}
     </div>
   );
+}
+
+/** Seconds left on the server PIN lockout, re-rendered once a second while locked. */
+function usePinLock(lockedUntil: number | null): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (lockedUntil === null) return;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [lockedUntil]);
+  return lockSecondsLeft(lockedUntil, now);
 }
 
 function ToolRow({ call }: { call: ToolCall }) {
@@ -79,6 +91,8 @@ export function VoiceDeck({ ctl }: { ctl: DispatchController }) {
   const unit = snapshot?.unit ?? null;
   const verified = state?.verified === true;
   const spanish = language === 'es-US';
+  const lockLeft = usePinLock(state?.pinLockedUntil ?? null);
+  const triesLeft = state?.pinAttemptsRemaining ?? 5;
 
   useEffect(() => {
     const el = feedRef.current;
@@ -158,8 +172,8 @@ export function VoiceDeck({ ctl }: { ctl: DispatchController }) {
             type="button"
             className="icon-btn"
             onClick={() => actions.setMuted(!ctl.muted)}
-            aria-label={ctl.muted ? 'Unmute dispatcher voice' : 'Mute dispatcher voice'}
-            title={ctl.muted ? 'Voice muted (timer-tracked)' : 'Voice on'}
+            aria-label={ctl.muted ? 'Enable browser voice preview' : 'Mute browser voice preview'}
+            title={ctl.muted ? 'Browser OS voice off (real Twilio calls stream Neural2 audio)' : 'Browser OS voice on'}
           >
             {ctl.muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
           </button>
@@ -209,7 +223,15 @@ export function VoiceDeck({ ctl }: { ctl: DispatchController }) {
           <>
             <div className="plate-head">
               <span className="plate-warn">UNVERIFIED CALLER</span>
-              <span className="mono dim">DIAL PIN 4812</span>
+              {lockLeft > 0 ? (
+                <span className="mono pin-lock" role="status">
+                  PIN LOCKED · {lockLeft} S
+                </span>
+              ) : (
+                <span className="mono dim">
+                  DIAL PIN 4812{triesLeft < 5 ? ` · ${triesLeft} ${triesLeft === 1 ? 'TRY' : 'TRIES'} LEFT` : ''}
+                </span>
+              )}
               <button
                 type="button"
                 className={`icon-btn${padOpen ? ' on' : ''}`}

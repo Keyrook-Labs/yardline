@@ -38,7 +38,7 @@ Copy `.env.example` to `.env`, fill in what you use, and replace or blank `PUBLI
 | --- | --- |
 | PSTN | Set `PUBLIC_BASE_URL` and `TWILIO_AUTH_TOKEN`. Point the number's voice webhook (`POST`) to `/twiml/voice?sessionId=YL-DEMO01` |
 | SMS | Set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER` |
-| WebRTC | Set the API key, TwiML App SID and `CONSOLE_API_KEY`. The bundled **Twilio** button can't send that key yet, so use your own `@twilio/voice-sdk` client |
+| WebRTC | Set the API key and TwiML App SID, then click **Twilio** in the console. Tokens are same-origin and rate-limited per IP |
 | Warm handoff | Set `SUPERVISOR_TRANSFER_NUMBER` |
 
 Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulator is rejected.
@@ -59,8 +59,8 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 ## Limits
 
 - Fleet, vendors and PINs are demo data, and vendors are not contacted.
-- There is no PIN attempt lockout.
-- The bundled console works only with `CONSOLE_API_KEY` unset, which leaves session state readable by anyone who knows the session ID.
+- The PIN lockout (5 tries, then 60 seconds) is in memory and per caller number.
+- With `CONSOLE_API_KEY` unset, session state is readable by anyone who knows the session ID. Set it and enter it under **Protocol → Operator console key**.
 
 ## Documentation
 

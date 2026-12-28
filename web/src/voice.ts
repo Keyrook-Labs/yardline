@@ -225,7 +225,8 @@ export class SpeechEngine {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private generation = 0;
   private speaking = false;
-  muted = false;
+  /** Default muted so browser simulator never plays robotic OS speech unexpectedly. */
+  muted = true;
 
   constructor(
     private readonly events: SpeechEngineEvents = {},

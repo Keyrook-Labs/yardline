@@ -54,6 +54,60 @@ export function getStableSessionId(store?: KeyValueStore | null): string {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* Operator console key (optional, this tab only)                      */
+/* ------------------------------------------------------------------ */
+
+export const CONSOLE_KEY_STORAGE_KEY = 'yardline.consoleKey';
+/** Selected by the server so browsers accept the console socket handshake. */
+export const CONSOLE_SUBPROTOCOL = 'yardline';
+/** RFC 7230 token characters: what a WebSocket subprotocol may carry. */
+const KEY_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/;
+
+type KeyStore = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+function tabStore(): KeyStore | null {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isValidConsoleKey(key: string): boolean {
+  return KEY_PATTERN.test(key);
+}
+
+export function getConsoleKey(store: KeyStore | null = tabStore()): string {
+  try {
+    const key = store?.getItem(CONSOLE_KEY_STORAGE_KEY) ?? '';
+    return isValidConsoleKey(key) ? key : '';
+  } catch {
+    return '';
+  }
+}
+
+/** Stores a key for this tab only; an empty or invalid key clears it. */
+export function setConsoleKey(key: string, store: KeyStore | null = tabStore()): string {
+  const value = key.trim();
+  try {
+    if (isValidConsoleKey(value)) store?.setItem(CONSOLE_KEY_STORAGE_KEY, value);
+    else store?.removeItem(CONSOLE_KEY_STORAGE_KEY);
+  } catch {
+    /* storage blocked: the key is not kept */
+  }
+  return getConsoleKey(store);
+}
+
+export function consoleHeaders(key = getConsoleKey()): Record<string, string> {
+  return key ? { 'X-Console-Api-Key': key } : {};
+}
+
+/** Browsers cannot set headers on a WebSocket upgrade, so the key rides in a subprotocol. */
+export function consoleSubprotocols(key = getConsoleKey()): string[] {
+  return key ? [CONSOLE_SUBPROTOCOL, `auth.${key}`] : [];
+}
+
 export function createSimCallSid(): string {
   return `SIM-${randomToken(10)}`;
 }
@@ -157,11 +211,28 @@ export function parseRelayFrame(raw: string): RelayInboundFrame | null {
   }
 }
 
+/** The server ticket carries no status; a stored ticket is a booked dispatch. */
+export function normalizeTicket(t: Record<string, unknown>): NonNullable<StateSnapshot['activeTicket']> {
+  return {
+    ticketId: String(t.ticketId ?? ''),
+    rev: num(t.rev) ?? 1,
+    unitId: String(t.unitId ?? ''),
+    milepost: num(t.milepost) ?? 142,
+    direction: String(t.direction ?? 'EB'),
+    issueType: String(t.issueType ?? ''),
+    vendorId: String(t.vendorId ?? ''),
+    vendorName: String(t.vendorName ?? ''),
+    etaMin: num(t.etaMin) ?? 0,
+    priority: String(t.priority ?? 'STANDARD'),
+    status: str(t.status) ?? 'DISPATCHED',
+  };
+}
+
 export function normalizeSnapshot(raw: unknown): StateSnapshot {
   const data = (isRecord(raw) ? raw : {}) as Record<string, unknown>;
   const rawState = (isRecord(data.state) ? data.state : {}) as Record<string, unknown>;
   const rawUnit = isRecord(data.unit) ? data.unit : null;
-  const activeTicket = isRecord(data.activeTicket) ? (data.activeTicket as unknown as StateSnapshot['activeTicket']) : null;
+  const activeTicket = isRecord(data.activeTicket) ? normalizeTicket(data.activeTicket) : null;
   const rawVendors = Array.isArray(data.vendors) ? data.vendors : [];
   const rawRevs = Array.isArray(data.revisions) ? data.revisions : [];
   const rawSms = Array.isArray(data.smsLog) ? data.smsLog : [];
@@ -227,6 +298,8 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
       interruptionCount: num(rawState.interruptionCount) ?? 0,
       handoffTriggered: Boolean(rawState.handoffTriggered),
       pinBuffer: typeof rawState.pinBuffer === 'string' ? rawState.pinBuffer : undefined,
+      pinAttemptsRemaining: num(rawState.pinAttemptsRemaining) ?? 5,
+      pinLockedUntil: num(rawState.pinLockedUntil),
     },
     unit: rawUnit
       ? {
@@ -244,9 +317,11 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
     vendors: rawVendors.map((item) => {
       const v = (isRecord(item) ? item : {}) as Record<string, unknown>;
       const id = String(v.id ?? v.vendorId ?? '');
+      const name = String(v.name ?? '');
       return {
         id,
-        name: String(v.name ?? ''),
+        name,
+        shortName: str(v.shortName) ?? name.split(/\s+/).slice(0, 2).join(' '),
         milepost: num(v.milepost) ?? 140,
         services: Array.isArray(v.services) ? v.services.map(String) : [],
         baseEtaMin: num(v.baseEtaMin) ?? 20,
@@ -346,10 +421,13 @@ const enc = encodeURIComponent;
 
 export const api = {
   health: () => getJson<HealthResponse>('/api/health'),
-  state: (sessionId: string) => getJson<unknown>(`/api/state/${enc(sessionId)}`).then(normalizeSnapshot),
+  state: (sessionId: string) =>
+    getJson<unknown>(`/api/state/${enc(sessionId)}`, { headers: consoleHeaders() }).then(normalizeSnapshot),
   reset: (sessionId: string) =>
-    getJson<unknown>(`/api/session/${enc(sessionId)}/reset`, { method: 'POST' }).then(normalizeSnapshot),
-  twilioToken: () => getJson<TwilioTokenResponse>('/api/twilio/token'),
+    getJson<unknown>(`/api/session/${enc(sessionId)}/reset`, { method: 'POST', headers: consoleHeaders() }).then(
+      normalizeSnapshot,
+    ),
+  twilioToken: () => getJson<TwilioTokenResponse>('/api/twilio/token', { headers: consoleHeaders() }),
   outbound: (to: string, key?: string) =>
     getJson<Record<string, unknown>>('/api/call/outbound', {
       method: 'POST',
@@ -459,7 +537,9 @@ export class ConsoleLiveClient {
   private open(): void {
     if (this.stopped) return;
     this.handlers.onStatus('connecting');
-    const ws = new WebSocket(wsUrl(`/ws/console/${encodeURIComponent(this.sessionId)}`));
+    const url = wsUrl(`/ws/console/${encodeURIComponent(this.sessionId)}`);
+    const protocols = consoleSubprotocols();
+    const ws = protocols.length ? new WebSocket(url, protocols) : new WebSocket(url);
     this.ws = ws;
     ws.onopen = () => {
       this.retry = 0;

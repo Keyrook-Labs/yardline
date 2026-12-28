@@ -4,7 +4,9 @@ import {
   RelayClient,
   TwilioVoiceLine,
   api,
+  getConsoleKey,
   getStableSessionId,
+  setConsoleKey as storeConsoleKey,
   type TwilioLineStatus,
 } from './relayClient';
 import type {
@@ -141,8 +143,9 @@ export function useDispatch() {
   const [pttActive, setPttActive] = useState(false);
   const [interim, setInterim] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
-  const [muted, setMutedState] = useState(false);
+  const [muted, setMutedState] = useState(true);
   const [cueIndex, setCueIndex] = useState(0);
+  const [consoleKey, setConsoleKeyState] = useState(() => getConsoleKey());
 
   const relayRef = useRef<RelayClient | null>(null);
   const openRef = useRef<Promise<RelayClient | null> | null>(null);
@@ -258,7 +261,8 @@ export function useDispatch() {
       live.stop();
       clearInterval(healthTimer);
     };
-  }, [sessionId, applySnapshot, onConsoleMessage, flash]);
+    // consoleKey restarts the socket and refetches state with the new credential.
+  }, [sessionId, consoleKey, applySnapshot, onConsoleMessage, flash]);
 
   useEffect(
     () => () => {
@@ -532,6 +536,15 @@ export function useDispatch() {
     }
   }, []);
 
+  const setConsoleKey = useCallback(
+    (key: string) => {
+      const stored = storeConsoleKey(key);
+      setConsoleKeyState(stored);
+      flash(stored ? 'Console key set for this tab.' : 'Console key cleared.');
+    },
+    [flash],
+  );
+
   const setMuted = useCallback(
     (value: boolean) => {
       engine.muted = value;
@@ -583,6 +596,7 @@ export function useDispatch() {
     notice,
     muted,
     cueIndex,
+    consoleKey,
     actions: {
       answer,
       hangup,
@@ -595,6 +609,7 @@ export function useDispatch() {
       runCue,
       reset,
       placeOutbound,
+      setConsoleKey,
       setMuted,
     },
   };

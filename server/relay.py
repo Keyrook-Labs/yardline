@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import math
 import time
 from contextlib import aclosing, suppress
 from dataclasses import asdict, dataclass, field
@@ -13,12 +14,12 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from .db import elapsed_ms, encode
 from .fleet import (
-    DispatchState, create_or_update_dispatch, escalate_warm_handoff,
-    find_nearest_vendors, lookup_unit_telemetry, plan_turn, protect_transcript,
-    send_sms_dispatch_card, verify_driver,
+    PIN_LOCKOUT_SECONDS, PIN_MAX_ATTEMPTS, DispatchState, create_or_update_dispatch,
+    escalate_warm_handoff, find_nearest_vendors, lookup_unit_telemetry, merge_issues, plan_turn,
+    protect_transcript, send_sms_dispatch_card, spoken_unit, verify_driver,
 )
 from .llm import StreamingLLM
-from .twilio_security import valid_e164, valid_session_id
+from .twilio_security import CONSOLE_SUBPROTOCOL, valid_e164, valid_session_id
 
 logger = logging.getLogger(__name__)
 
@@ -84,9 +85,42 @@ class Relay:
         self.llm = llm or StreamingLLM()
         self.resetting = set()
         self.connections = {}
+        # Consecutive failed PINs per caller hash; survives redials within this process.
+        self.pin_guard = {}
+        self.clock = time.time
+
+    def sync_pin(self, call):
+        guard = self.pin_guard.get(call.caller_hash, {})
+        call.state.pinAttemptsRemaining = PIN_MAX_ATTEMPTS - guard.get("failures", 0)
+        call.state.pinLockedUntil = guard.get("locked_until")
+
+    def pin_lock_remaining(self, call):
+        """Seconds left on this caller's PIN lockout, or 0. Clears an expired lockout."""
+        guard = self.pin_guard.get(call.caller_hash)
+        now = self.clock()
+        if guard and guard["locked_until"] is not None and guard["locked_until"] <= now:
+            del self.pin_guard[call.caller_hash]
+            guard = None
+        self.sync_pin(call)
+        return math.ceil(guard["locked_until"] - now) if guard and guard["locked_until"] is not None else 0
+
+    def record_pin(self, call, verified):
+        """Returns the lockout length in seconds when this failure starts one, else 0."""
+        if verified:
+            self.pin_guard.pop(call.caller_hash, None)
+            self.sync_pin(call)
+            return 0
+        guard = self.pin_guard.setdefault(call.caller_hash, {"failures": 0, "locked_until": None})
+        guard["failures"] = min(PIN_MAX_ATTEMPTS, guard["failures"] + 1)
+        if guard["failures"] >= PIN_MAX_ATTEMPTS:
+            guard["locked_until"] = self.clock() + PIN_LOCKOUT_SECONDS
+        self.sync_pin(call)
+        return PIN_LOCKOUT_SECONDS if guard["locked_until"] is not None else 0
 
     def snapshot(self, session_id):
         call = self.hub.sessions.get(session_id)
+        if call:
+            self.pin_lock_remaining(call)
         state = call.state if call else DispatchState()
         logs = self.db.dashboard(call.caller_hash, call.call_sid) if call else EMPTY_LOGS
         state_dict = asdict(state)
@@ -116,13 +150,16 @@ class Relay:
                 with suppress(RuntimeError, WebSocketDisconnect):
                     await current.ws.close(code=1000)
             self.db.reset_caller(caller_hash)
+            self.pin_guard.pop(caller_hash, None)
         finally:
             self.resetting.discard(caller_hash)
             self.hub.publish(aliases)
         return self.snapshot(session_id)
 
     async def console(self, ws, session_id):
-        await ws.accept()
+        # A browser that offers subprotocols drops the socket unless the server selects one.
+        offered = ws.scope.get("subprotocols", [])
+        await ws.accept(subprotocol=CONSOLE_SUBPROTOCOL if CONSOLE_SUBPROTOCOL in offered else None)
         queue = self.hub.subscribe(session_id)
         receive = asyncio.create_task(ws.receive())
         update = asyncio.create_task(queue.get())
@@ -264,9 +301,13 @@ class Relay:
             call.hint = plan.unit_hint
         verified_now = False
         pin_failed = False
-        if plan.pin is not None:
+        pin_locked = self.pin_lock_remaining(call)
+        if plan.pin is not None and pin_locked:
+            self.event(call, "pin_locked", retryAfterSec=pin_locked)
+        elif plan.pin is not None:
             verified = self.tool(call, "verify_driver", {"pin": "[redacted]", "unitHint": plan.unit_hint or call.hint},
                                  lambda: verify_driver(plan.pin, plan.unit_hint or call.hint))
+            pin_locked = self.record_pin(call, verified["verified"])
             if verified["verified"]:
                 verified_now = True
                 state.verified = True
@@ -281,6 +322,8 @@ class Relay:
                 pin_failed = True
                 if not state.verified:
                     call.hint = None
+                if pin_locked:
+                    self.event(call, "pin_locked", retryAfterSec=pin_locked)
 
         stored = self.db.ticket(call.caller_hash)
         ticket = stored if state.verified and stored and stored["unitId"] == state.unitId else None
@@ -288,8 +331,9 @@ class Relay:
             state.milepost, state.direction, state.issueType = ticket["milepost"], ticket["direction"], ticket["issueType"]
 
         issue = plan.issue
-        if issue and plan.additive_issue and state.issueType:
-            issue = "_and_".join(sorted(set(issue.split("_and_")) | set(state.issueType.split("_and_"))))
+        # An escalation adds to the known fault: smoke from the reefer keeps the blown tire on record.
+        if issue and (plan.additive_issue or plan.handoff_reason) and state.issueType:
+            issue = merge_issues(issue, state.issueType)
         corrections = {
             "milepost": plan.milepost, "direction": plan.direction, "issueType": issue,
             "vendorId": plan.vendor_id, "faster": plan.faster or None, "switchVendor": plan.switch_vendor or None,
@@ -318,15 +362,29 @@ class Relay:
             await self.end_handoff(call)
             return
 
-        if pin_failed:
-            response = "No pude verificar ese PIN. Inténtelo de nuevo." if spanish else "That PIN didn't verify. Please try again."
+        if pin_locked and (plan.pin is not None or not state.verified):
+            response = (
+                f"La entrada de PIN está bloqueada por {pin_locked} segundos tras {PIN_MAX_ATTEMPTS} intentos fallidos. "
+                "Si es una emergencia, diga emergencia."
+                if spanish else
+                f"PIN entry is locked for {pin_locked} seconds after {PIN_MAX_ATTEMPTS} failed attempts. "
+                "If this is an emergency, say emergency."
+            )
+            if pin_failed:
+                response = ("No pude verificar ese PIN. " if spanish else "That PIN didn't verify. ") + response
+        elif pin_failed:
+            left = state.pinAttemptsRemaining
+            if spanish:
+                response = f"No pude verificar ese PIN. Le {'queda 1 intento' if left == 1 else f'quedan {left} intentos'}."
+            else:
+                response = f"That PIN didn't verify. {left} {'attempt' if left == 1 else 'attempts'} left."
         elif not state.verified:
             response = GREETINGS[state.language]
         elif state.issueType and changes:
             call.pending.clear()
             response = await self.dispatch(call, ticket, changes, spanish)
         elif verified_now:
-            unit = state.unitId
+            unit = spoken_unit(state.unitId)
             if ticket:
                 response = (
                     f"Unidad {unit} verificada. Su reporte {ticket['ticketId']} sigue en la revisión {ticket['rev']}."
@@ -342,7 +400,7 @@ class Relay:
         else:
             response = "Dígame qué problema tiene y en qué milla está." if spanish else "Tell me what happened and which milepost you're at."
         await self.speak(call, prefix + response, started, deterministic=bool(
-            state.issueType and changes or pin_failed or prefix
+            state.issueType and changes or pin_failed or pin_locked or prefix
         ))
 
     async def dispatch(self, call, old, changes, spanish):
@@ -438,6 +496,7 @@ class Relay:
         for alias in aliases:
             self.hub.sessions[alias] = call
         self.connections[call_sid] = call
+        self.sync_pin(call)
         self.event(call, "setup", sessionId=session_id, reconnected=call is previous)
         if not call.transcript:
             self.start(call, self.speak, call, GREETINGS[call.state.language], time.perf_counter(), deterministic=True)

@@ -11,10 +11,11 @@
 | `ENFORCE_TWILIO_SIGNATURE` | `auto` (default), `true` or `false`. Use `true` in production |
 | `OUTBOUND_CALL_ENABLED` | `false` by default |
 | `OUTBOUND_API_KEY`, `OUTBOUND_RATE_LIMIT_PER_HOUR` | Outbound protection; limit defaults to 3 |
-| `CONSOLE_API_KEY` | Protects console and state APIs (see Console access) |
+| `CONSOLE_API_KEY` | Protects console and state APIs and Voice SDK tokens (see Console access) |
+| `VOICE_TOKEN_RATE_LIMIT_PER_HOUR` | Voice SDK tokens per client IP per hour. Default `10` |
 | `LLM_PROVIDER` | `auto`, `openai`, `anthropic`, `gemini` or `mock` |
 | `OPENAI_API_KEY`, `OPENAI_MODEL` | Default model `gpt-4o-mini` |
-| `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Code default `claude-haiku-4-5`. `.env.example` lists an older model, so set this explicitly |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Default `claude-haiku-4-5`, matching `.env.example` |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | Default model `gemini-2.5-flash` |
 | `YARDLINE_DB_PATH` | SQLite file. `/data/yardline.sqlite` in the container |
 | `PORT` | Container listen port, default 8080 |
@@ -88,16 +89,19 @@ Set `SUPERVISOR_TRANSFER_NUMBER` to a phone other than the caller's. Without it,
 ## WebRTC (Voice SDK)
 
 1. Create an API key and a TwiML App whose Voice URL is `POST https://<host>/twiml/voice`.
-2. Set `TWILIO_API_KEY_SID`, `TWILIO_API_KEY_SECRET`, `TWILIO_TWIML_APP_SID` and `CONSOLE_API_KEY`.
-3. Request a token:
+2. Set `TWILIO_API_KEY_SID`, `TWILIO_API_KEY_SECRET` and `TWILIO_TWIML_APP_SID`.
+3. Click **Twilio** in the console. It fetches a 15-minute token from `GET /api/twilio/token` and calls the TwiML App with the console's `sessionId`.
+
+Token rules:
+
+- Without `CONSOLE_API_KEY`, tokens go only to same-origin browser requests (a foreign `Origin` or `Sec-Fetch-Site: cross-site` gets 403), capped at `VOICE_TOKEN_RATE_LIMIT_PER_HOUR` per client IP (429 after that). This budget is separate from the outbound-call limit.
+- With `CONSOLE_API_KEY`, the key is also required. Enter it under **Protocol → Operator console key**, or send it yourself:
 
 ```sh
 curl -H "X-Console-Api-Key: $CONSOLE_API_KEY" "https://<host>/api/twilio/token"
 ```
 
-Pass it to `new Device(token)` from `@twilio/voice-sdk`, then `device.connect({ params: { sessionId: 'YL-DEMO01' } })`.
-
-**Known limitation:** the bundled console's **Twilio** button does not work yet. The server issues tokens only when `CONSOLE_API_KEY` is set, and the web app does not send that key. Use a custom SDK client, or use the PSTN number.
+Behind a platform proxy the per-IP limit sees the proxy's address, so it acts as a shared limit.
 
 ## Outbound calls
 
@@ -113,12 +117,16 @@ Call only people who have agreed to receive the call. Behind a platform proxy, t
 
 ## Console access
 
-The bundled console cannot send `CONSOLE_API_KEY`. You have two choices:
-
 | Setting | Effect |
 | --- | --- |
 | Unset (demo) | The console works. Anyone who knows a session ID can read its state and reset it |
-| Set | State APIs and the console socket are protected. The bundled console stops updating |
+| Set | State APIs, the console socket and Voice SDK tokens need the key. Enter it under **Protocol → Operator console key**. It is kept in `sessionStorage` for that tab, sent as `X-Console-Api-Key` on REST calls and as an `auth.<key>` WebSocket subprotocol on `/ws/console` |
+
+Keys must use token-safe characters (letters, digits, `-._~` and similar), because browsers reject other characters in a subprotocol.
+
+## PIN lockout
+
+After 5 wrong PINs in a row from one caller, PIN entry is refused for 60 seconds. The caller hears the remaining wait, and the console shows `pinAttemptsRemaining` and `pinLockedUntil`. A correct PIN or a session reset clears the count. Emergency and supervisor requests still work while locked. The counter is per caller number and held in memory, so it resets on restart and does not stop an attacker who rotates spoofed caller IDs.
 
 Every PSTN call without a `sessionId` is also visible under `demo`. Use the unset option only with the synthetic demo fleet, and pick a hard-to-guess session ID.
 
