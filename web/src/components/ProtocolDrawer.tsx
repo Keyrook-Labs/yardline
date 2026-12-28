@@ -1,0 +1,216 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { ArrowDownLeft, ArrowUpRight, Lock, PhoneOutgoing, Unlock, X } from 'lucide-react';
+import type { HealthResponse, LatencyStats, LinkStatus, ProtocolEvent } from '../types';
+import { E164_PATTERN } from '../relayClient';
+import { fmtClock, fmtMs, prettyJson } from '../format';
+
+type Filter = 'all' | 'inbound' | 'outbound';
+
+interface Props {
+  open: boolean;
+  onClose: () => void;
+  sessionId: string;
+  health: HealthResponse | null;
+  latency: LatencyStats | null;
+  events: ProtocolEvent[];
+  consoleStatus: LinkStatus;
+  relayStatus: LinkStatus;
+  placeOutbound: (to: string, key?: string) => Promise<{ ok: boolean; message: string }>;
+}
+
+function Frame({ ev }: { ev: ProtocolEvent }) {
+  const [open, setOpen] = useState(false);
+  const inbound = ev.direction === 'inbound';
+  return (
+    <li className={`frame${open ? ' open' : ''}`}>
+      <button type="button" className="frame-line" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+        <span className={`frame-dir ${inbound ? 'in' : 'out'}`} aria-label={ev.direction}>
+          {inbound ? <ArrowDownLeft size={12} /> : <ArrowUpRight size={12} />}
+        </span>
+        <span className="mono frame-type">{ev.frame_type}</span>
+        <span className="mono dim frame-who">{inbound ? 'TWILIO → APP' : 'APP → TWILIO'}</span>
+        <span className="mono dim frame-time">{fmtClock(ev.created_at)}</span>
+      </button>
+      {open && <pre className="mono frame-json">{prettyJson({ type: ev.frame_type, ...ev.payload })}</pre>}
+    </li>
+  );
+}
+
+export function ProtocolDrawer(props: Props) {
+  const { open, onClose, health, latency, events } = props;
+  const [filter, setFilter] = useState<Filter>('all');
+  const [to, setTo] = useState('');
+  const [key, setKey] = useState('');
+  const [dialResult, setDialResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [dialing, setDialing] = useState(false);
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (open) closeRef.current?.focus();
+  }, [open]);
+
+  const shown = useMemo(() => {
+    const list = filter === 'all' ? events : events.filter((e) => e.direction === filter);
+    return [...list].reverse();
+  }, [events, filter]);
+
+  const counts = useMemo(
+    () => ({
+      inbound: events.filter((e) => e.direction === 'inbound').length,
+      outbound: events.filter((e) => e.direction === 'outbound').length,
+    }),
+    [events],
+  );
+
+  const signed = health?.twilioConfigured === true;
+  const validTo = E164_PATTERN.test(to.trim());
+
+  const dial = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!validTo || dialing) return;
+    setDialing(true);
+    setDialResult(await props.placeOutbound(to.trim(), key.trim() || undefined));
+    setDialing(false);
+  };
+
+  return (
+    <>
+      <div className={`scrim${open ? ' open' : ''}`} onClick={onClose} aria-hidden="true" />
+      <aside className={`drawer${open ? ' open' : ''}`} inert={!open} aria-label="ConversationRelay protocol and telemetry">
+        <header className="drawer-head">
+          <div>
+            <div className="micro">TWILIO CONVERSATIONRELAY</div>
+            <h2>Protocol &amp; Telemetry</h2>
+          </div>
+          <button type="button" className="icon-btn" ref={closeRef} onClick={onClose} aria-label="Close drawer (Esc)">
+            <X size={16} />
+          </button>
+        </header>
+
+        <section className="drawer-metrics">
+          <div className="metric">
+            <span className="micro">LAST TTFT</span>
+            <span className="mono metric-value">{fmtMs(latency?.lastTtftMs)}</span>
+          </div>
+          <div className="metric">
+            <span className="micro">AVG TTFT</span>
+            <span className="mono metric-value">{fmtMs(latency?.averageTtftMs)}</span>
+          </div>
+          <div className="metric">
+            <span className="micro">SAMPLES</span>
+            <span className="mono metric-value">{latency?.samples ?? 0}</span>
+          </div>
+          <div className="metric">
+            <span className="micro">ACTIVE CALLS</span>
+            <span className="mono metric-value">{health?.activeCalls ?? '—'}</span>
+          </div>
+        </section>
+
+        <section className="drawer-section">
+          <div className={`security${signed ? ' on' : ''}`}>
+            {signed ? <Lock size={14} /> : <Unlock size={14} />}
+            <div>
+              <div className="security-title">{signed ? 'X-Twilio-Signature HMAC-SHA1 enforced' : 'Local simulator · unsigned frames'}</div>
+              <div className="mono dim">
+                {signed
+                  ? 'Webhook and relay upgrade requests are validated against the account auth token.'
+                  : 'Twilio credentials absent. /ws/relay accepts simulator setup frames from this console.'}
+              </div>
+            </div>
+          </div>
+          <dl className="kv mono">
+            <div>
+              <dt>SESSION</dt>
+              <dd>{props.sessionId}</dd>
+            </div>
+            <div>
+              <dt>NUMBER</dt>
+              <dd>{health?.phoneNumber || '—'}</dd>
+            </div>
+            <div>
+              <dt>LLM</dt>
+              <dd>{health?.llmProvider ?? '—'}</dd>
+            </div>
+            <div>
+              <dt>VOICE SDK</dt>
+              <dd>{health?.voiceSdkConfigured ? 'CONFIGURED' : 'OFF'}</dd>
+            </div>
+            <div>
+              <dt>SMS</dt>
+              <dd>{health?.smsEnabled ? 'ENABLED' : 'PREVIEW ONLY'}</dd>
+            </div>
+            <div>
+              <dt>SOCKETS</dt>
+              <dd>
+                console {props.consoleStatus} · relay {props.relayStatus}
+              </dd>
+            </div>
+            <div>
+              <dt>BUILD</dt>
+              <dd>{health?.version ?? '—'}</dd>
+            </div>
+          </dl>
+        </section>
+
+        {health?.outboundEnabled && (
+          <section className="drawer-section">
+            <div className="micro">OUTBOUND CALL</div>
+            <form className="dial" onSubmit={dial}>
+              <input
+                className="mono"
+                value={to}
+                onChange={(e) => setTo(e.target.value)}
+                placeholder="+15555550123"
+                aria-label="Destination number in E.164"
+                inputMode="tel"
+                autoComplete="off"
+              />
+              <input
+                className="mono"
+                value={key}
+                onChange={(e) => setKey(e.target.value)}
+                placeholder="X-Outbound-Key (optional)"
+                aria-label="Outbound key"
+                type="password"
+                autoComplete="off"
+              />
+              <button type="submit" className="btn btn-ink" disabled={!validTo || dialing}>
+                <PhoneOutgoing size={14} /> {dialing ? 'Dialing…' : 'Place Call'}
+              </button>
+            </form>
+            {dialResult && <div className={`mono dial-result${dialResult.ok ? ' ok-text' : ''}`}>{dialResult.message}</div>}
+          </section>
+        )}
+
+        <section className="drawer-frames">
+          <div className="frames-head">
+            <span className="micro">FRAMES</span>
+            <div className="seg-ctl" role="tablist">
+              {(['all', 'inbound', 'outbound'] as Filter[]).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === f}
+                  className={filter === f ? 'on' : ''}
+                  onClick={() => setFilter(f)}
+                >
+                  {f === 'all' ? `ALL ${events.length}` : f === 'inbound' ? `IN ${counts.inbound}` : `OUT ${counts.outbound}`}
+                </button>
+              ))}
+            </div>
+          </div>
+          {shown.length === 0 ? (
+            <p className="empty">setup, prompt, dtmf, interrupt, text, language and end frames are logged here.</p>
+          ) : (
+            <ol className="frames">
+              {shown.map((ev) => (
+                <Frame key={String(ev.id)} ev={ev} />
+              ))}
+            </ol>
+          )}
+        </section>
+      </aside>
+    </>
+  );
+}

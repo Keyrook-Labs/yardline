@@ -1,0 +1,74 @@
+# Yardline
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-16181c.svg)](LICENSE)
+
+Hands-free fleet and roadside dispatch over the phone, built on Twilio ConversationRelay.
+
+A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a roadside vendor, opens a ticket and texts a dispatch card. The driver can interrupt with a correction in English or Spanish, and an emergency goes to a supervisor who hears a private briefing first.
+
+![Yardline Architecture](docs/architecture.svg)
+
+## Quickstart (no keys)
+
+Needs Python 3.11+ and Node 22.
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+(cd web && npm ci && npm run build)
+.venv/bin/uvicorn server.app:app --port 8092
+```
+
+Open <http://localhost:8092>. You don't need a `.env` file: the LLM runs as a mock and SMS is simulated.
+
+1. Click **Answer Line**.
+2. Click the cue under the driver line. It dials PIN `4812` and reports a blowout at milepost 142.
+3. Run the next cue, or the Spanish one. Press **B** while the dispatcher is speaking to barge in.
+4. Run the last cue to escalate.
+
+For frontend development, keep the server on 8092 and run `cd web && npm run dev` (port 5175).
+
+Demo drivers: PIN `4812` is UNIT-418 (cold chain, -4°F, critical SLA). PIN `7390` is UNIT-205 (dry freight).
+
+## Twilio setup
+
+Copy `.env.example` to `.env`, fill in what you use, and replace or blank `PUBLIC_BASE_URL`. Full instructions are in [docs/DEPLOY_TWILIO.md](docs/DEPLOY_TWILIO.md).
+
+| Channel | Setup |
+| --- | --- |
+| PSTN | Set `PUBLIC_BASE_URL` and `TWILIO_AUTH_TOKEN`. Point the number's voice webhook (`POST`) to `/twiml/voice?sessionId=YL-DEMO01` |
+| SMS | Set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER` |
+| WebRTC | Set the API key, TwiML App SID and `CONSOLE_API_KEY`. The bundled **Twilio** button can't send that key yet, so use your own `@twilio/voice-sdk` client |
+| Warm handoff | Set `SUPERVISOR_TRANSFER_NUMBER` |
+
+Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulator is rejected.
+
+## Deploy
+
+`Dockerfile`, `fly.toml` and `render.yaml` are included. Run exactly one instance, with a volume at `/data`.
+
+## Tests
+
+78 tests: 49 pytest and 29 Vitest.
+
+```sh
+.venv/bin/pytest -q
+(cd web && npm test)
+```
+
+## Limits
+
+- Fleet, vendors and PINs are demo data, and vendors are not contacted.
+- There is no PIN attempt lockout.
+- The bundled console works only with `CONSOLE_API_KEY` unset, which leaves session state readable by anyone who knows the session ID.
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [Deployment and Twilio](docs/DEPLOY_TWILIO.md)
+- [Demo video script](docs/DEMO_SCRIPT.md)
+- [Devpost submission](docs/DEVPOST_SUBMISSION.md)
+
+## License
+
+[MIT](LICENSE)

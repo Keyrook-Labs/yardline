@@ -1,0 +1,562 @@
+import type {
+  ConsoleMessage,
+  HandoffPacket,
+  HealthResponse,
+  LanguageCode,
+  RelayDtmfFrame,
+  RelayInboundFrame,
+  RelayInterruptFrame,
+  RelayPromptFrame,
+  RelaySetupFrame,
+  StateSnapshot,
+  TwilioTokenResponse,
+} from './types';
+
+/* ------------------------------------------------------------------ */
+/* Session identity                                                    */
+/* ------------------------------------------------------------------ */
+
+export const SESSION_STORAGE_KEY = 'yardline.sessionId';
+const SESSION_PATTERN = /^[A-Za-z0-9_-]{6,64}$/;
+
+type KeyValueStore = Pick<Storage, 'getItem' | 'setItem'>;
+
+function randomToken(length: number): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(length);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(bytes);
+  else for (let i = 0; i < length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+}
+
+export function createSessionId(): string {
+  return `YL-${randomToken(8)}`;
+}
+
+/** Returns a sessionId that survives reloads; falls back to an ephemeral id if storage is blocked. */
+export function getStableSessionId(store?: KeyValueStore | null): string {
+  let storage: KeyValueStore | null = store ?? null;
+  if (store === undefined) {
+    try {
+      storage = typeof localStorage !== 'undefined' ? localStorage : null;
+    } catch {
+      storage = null;
+    }
+  }
+  try {
+    const existing = storage?.getItem(SESSION_STORAGE_KEY);
+    if (existing && SESSION_PATTERN.test(existing)) return existing;
+    const fresh = createSessionId();
+    storage?.setItem(SESSION_STORAGE_KEY, fresh);
+    return fresh;
+  } catch {
+    return createSessionId();
+  }
+}
+
+export function createSimCallSid(): string {
+  return `SIM-${randomToken(10)}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* ConversationRelay frame assembly and parsing                        */
+/* ------------------------------------------------------------------ */
+
+export function buildSetupFrame(sessionId: string, callSid = createSimCallSid()): RelaySetupFrame {
+  return { type: 'setup', callSid, customParameters: { sessionId } };
+}
+
+export function buildPromptFrame(voicePrompt: string, lang: LanguageCode): RelayPromptFrame {
+  return { type: 'prompt', voicePrompt: voicePrompt.trim(), lang, last: true };
+}
+
+export function buildDtmfFrame(digit: string): RelayDtmfFrame {
+  if (!/^[0-9A-D*#]$/i.test(digit)) throw new Error(`Invalid DTMF digit: ${digit}`);
+  return { type: 'dtmf', digit: digit.toUpperCase() };
+}
+
+export function buildInterruptFrame(utteranceUntilInterrupt: string, durationUntilInterruptMs: number): RelayInterruptFrame {
+  return {
+    type: 'interrupt',
+    utteranceUntilInterrupt,
+    durationUntilInterruptMs: Math.max(0, Math.round(durationUntilInterruptMs)),
+  };
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function str(v: unknown): string | null {
+  return typeof v === 'string' && v.length > 0 ? v : null;
+}
+
+function num(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+  return null;
+}
+
+/** Normalizes ConversationRelay handoffData, which Twilio carries as a JSON string. */
+export function parseHandoffData(raw: unknown): HandoffPacket | null {
+  let data: unknown = raw;
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return null;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!isRecord(data)) return null;
+  const inner = isRecord(data.handoffPacket) ? data.handoffPacket : data;
+  return {
+    ticketId: str(inner.ticketId),
+    rev: num(inner.rev),
+    unitId: str(inner.unitId),
+    driverName: str(inner.driverName),
+    corridor: str(inner.corridor),
+    milepost: num(inner.milepost),
+    direction: str(inner.direction),
+    issueType: str(inner.issueType),
+    vendorName: str(inner.vendorName),
+    etaMin: num(inner.etaMin),
+    severity: str(inner.severity) ?? 'UNSPECIFIED',
+    reason: str(inner.reason) ?? str(data.reasonCode) ?? 'supervisor-handoff',
+    summary: str(inner.summary) ?? '',
+    toolCount: num(inner.toolCount) ?? 0,
+  };
+}
+
+function asLanguage(v: unknown): LanguageCode {
+  return typeof v === 'string' && v.toLowerCase().startsWith('es') ? 'es-US' : 'en-US';
+}
+
+/** Parses an app->caller ConversationRelay frame; returns null for unknown or malformed frames. */
+export function parseRelayFrame(raw: string): RelayInboundFrame | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isRecord(data)) return null;
+  switch (data.type) {
+    case 'text':
+      return { type: 'text', token: typeof data.token === 'string' ? data.token : '', last: data.last === true };
+    case 'language':
+      return {
+        type: 'language',
+        ttsLanguage: asLanguage(data.ttsLanguage),
+        transcriptionLanguage: asLanguage(data.transcriptionLanguage ?? data.ttsLanguage),
+      };
+    case 'end':
+      return { type: 'end', handoffData: parseHandoffData(data.handoffData) };
+    default:
+      return null;
+  }
+}
+
+export function normalizeSnapshot(raw: unknown): StateSnapshot {
+  const data = (isRecord(raw) ? raw : {}) as Record<string, unknown>;
+  const rawState = (isRecord(data.state) ? data.state : {}) as Record<string, unknown>;
+  const rawUnit = isRecord(data.unit) ? data.unit : null;
+  const activeTicket = isRecord(data.activeTicket) ? (data.activeTicket as unknown as StateSnapshot['activeTicket']) : null;
+  const rawVendors = Array.isArray(data.vendors) ? data.vendors : [];
+  const rawRevs = Array.isArray(data.revisions) ? data.revisions : [];
+  const rawSms = Array.isArray(data.smsLog) ? data.smsLog : [];
+  const rawTools = Array.isArray(data.toolCalls) ? data.toolCalls : [];
+  const rawTurns = Array.isArray(data.transcripts) ? data.transcripts : [];
+  const rawEvents = Array.isArray(data.protocolEvents) ? data.protocolEvents : [];
+
+  const transcripts: StateSnapshot['transcripts'] = rawTurns.map((item, idx) => {
+    const t = (isRecord(item) ? item : {}) as Record<string, unknown>;
+    const tail = t.interrupted_tail ?? t.interruptedTail;
+    const lat = t.latency_ms ?? t.latencyMs;
+    const created = t.created_at ?? t.createdAt;
+    return {
+      id: (t.id ?? t.turnIndex ?? idx + 1) as string | number,
+      role: t.role === 'user' ? 'user' : 'assistant',
+      text: typeof t.text === 'string' ? t.text : '',
+      interrupted_tail: typeof tail === 'string' && tail.length > 0 ? tail : null,
+      language: typeof t.language === 'string' ? t.language : 'en-US',
+      latency_ms: num(lat),
+      created_at: typeof created === 'string' ? created : '',
+    };
+  });
+
+  const protocolEvents: StateSnapshot['protocolEvents'] = rawEvents.map((item, idx) => {
+    const ev = (isRecord(item) ? item : {}) as Record<string, unknown>;
+    const frameType = String(ev.frame_type ?? ev.frameType ?? ev.type ?? 'event');
+    const payload = (isRecord(ev.payload) ? ev.payload : isRecord(ev.data) ? ev.data : {}) as Record<string, unknown>;
+    const inferredDir =
+      ev.direction === 'inbound' || ev.direction === 'outbound'
+        ? ev.direction
+        : frameType === 'prompt' || frameType === 'dtmf' || frameType === 'interrupt' || frameType === 'setup'
+        ? 'inbound'
+        : 'outbound';
+    return {
+      id: (ev.id ?? idx + 1) as string | number,
+      direction: inferredDir,
+      frame_type: frameType,
+      payload,
+      created_at: String(ev.created_at ?? ev.createdAt ?? ''),
+    };
+  });
+
+  const rawLat = (isRecord(data.latency) ? data.latency : {}) as Record<string, unknown>;
+  const turnLats = transcripts.map((t) => t.latency_ms).filter((v): v is number => v !== null);
+  const lastTtftMs = num(rawLat.lastTtftMs) ?? num(rawLat.ttftMs) ?? (turnLats.length ? turnLats[turnLats.length - 1] : null);
+  const averageTtftMs =
+    num(rawLat.averageTtftMs) ??
+    (turnLats.length ? Math.round((turnLats.reduce((a, b) => a + b, 0) / turnLats.length) * 10) / 10 : lastTtftMs);
+  const samples = num(rawLat.samples) ?? (turnLats.length || (lastTtftMs !== null ? 1 : 0));
+
+  return {
+    sessionId: String(data.sessionId ?? ''),
+    active: Boolean(data.active),
+    state: {
+      verified: Boolean(rawState.verified),
+      driverName: str(rawState.driverName),
+      unitId: str(rawState.unitId),
+      language: asLanguage(rawState.language),
+      milepost: num(rawState.milepost) ?? 142,
+      direction: rawState.direction === 'WB' ? 'WB' : 'EB',
+      issueType: str(rawState.issueType),
+      callCount: num(rawState.callCount) ?? 0,
+      interruptionCount: num(rawState.interruptionCount) ?? 0,
+      handoffTriggered: Boolean(rawState.handoffTriggered),
+      pinBuffer: typeof rawState.pinBuffer === 'string' ? rawState.pinBuffer : undefined,
+    },
+    unit: rawUnit
+      ? {
+          unitId: String(rawUnit.unitId ?? ''),
+          truckModel: String(rawUnit.truckModel ?? rawUnit.vehicle ?? ''),
+          driverName: String(rawUnit.driverName ?? ''),
+          cargo: String(rawUnit.cargo ?? ''),
+          reeferTempF: num(rawUnit.reeferTempF),
+          slaPriority: rawUnit.slaPriority === 'CRITICAL' ? 'CRITICAL' : 'STANDARD',
+          corridor: String(rawUnit.corridor ?? 'I-80'),
+          milepost: num(rawUnit.milepost) ?? 142,
+          direction: String(rawUnit.direction ?? 'EB'),
+        }
+      : null,
+    vendors: rawVendors.map((item) => {
+      const v = (isRecord(item) ? item : {}) as Record<string, unknown>;
+      const id = String(v.id ?? v.vendorId ?? '');
+      return {
+        id,
+        name: String(v.name ?? ''),
+        milepost: num(v.milepost) ?? 140,
+        services: Array.isArray(v.services) ? v.services.map(String) : [],
+        baseEtaMin: num(v.baseEtaMin) ?? 20,
+        distanceMiles: num(v.distanceMiles) ?? 0,
+        liveEtaMin: num(v.liveEtaMin) ?? 20,
+        rating: num(v.rating) ?? 4.5,
+        phone: String(v.phone ?? ''),
+        selected: Boolean(v.selected) || (activeTicket?.vendorId === id),
+      };
+    }),
+    activeTicket,
+    revisions: rawRevs.map((item, idx) => {
+      const r = (isRecord(item) ? item : {}) as Record<string, unknown>;
+      return {
+        id: (r.id ?? `${r.ticketId ?? 'rev'}-${r.rev ?? idx}`) as string | number,
+        ticketId: String(r.ticketId ?? ''),
+        rev: num(r.rev) ?? idx + 1,
+        changes: Array.isArray(r.changes) ? r.changes.map(String) : [],
+        createdAt: String(r.createdAt ?? r.created_at ?? ''),
+      };
+    }),
+    smsLog: rawSms.map((item, idx) => {
+      const s = (isRecord(item) ? item : {}) as Record<string, unknown>;
+      return {
+        id: (s.id ?? idx + 1) as string | number,
+        ticketId: String(s.ticketId ?? ''),
+        rev: num(s.rev) ?? 1,
+        body: String(s.body ?? ''),
+        status: String(s.status ?? 'simulated_sms'),
+        createdAt: String(s.createdAt ?? s.created_at ?? ''),
+      };
+    }),
+    toolCalls: rawTools.map((item, idx) => {
+      const tc = (isRecord(item) ? item : {}) as Record<string, unknown>;
+      return {
+        id: (tc.id ?? idx + 1) as string | number,
+        name: String(tc.name ?? ''),
+        args: (isRecord(tc.args) ? tc.args : {}) as Record<string, unknown>,
+        result: (isRecord(tc.result) ? tc.result : {}) as Record<string, unknown>,
+        status: String(tc.status ?? 'ok'),
+        latencyMs: num(tc.latencyMs ?? tc.latency_ms) ?? 0,
+        createdAt: String(tc.createdAt ?? tc.created_at ?? ''),
+      };
+    }),
+    transcripts,
+    protocolEvents,
+    handoffPacket: isRecord(data.handoffPacket) ? parseHandoffData(data.handoffPacket) : null,
+    latency: { samples, lastTtftMs, averageTtftMs },
+  };
+}
+
+export function parseConsoleMessage(raw: string): ConsoleMessage | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isRecord(data)) return null;
+  if (data.type === 'state' && isRecord(data.snapshot)) {
+    return { type: 'state', snapshot: normalizeSnapshot(data.snapshot) };
+  }
+  if (typeof data.sessionId === 'string' && isRecord(data.state)) {
+    return { type: 'state', snapshot: normalizeSnapshot(data) };
+  }
+  if (data.type === 'tool' && isRecord(data.toolCall)) return data as unknown as ConsoleMessage;
+  if (data.type === 'rollback' && isRecord(data.rollback)) return data as unknown as ConsoleMessage;
+  if (data.type === 'protocol' && isRecord(data.event)) return data as unknown as ConsoleMessage;
+  return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* URLs and REST helpers                                               */
+/* ------------------------------------------------------------------ */
+
+export function wsUrl(path: string, loc: Pick<Location, 'protocol' | 'host'> = window.location): string {
+  const scheme = loc.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${scheme}//${loc.host}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, { ...init, headers: { Accept: 'application/json', ...(init?.headers ?? {}) } });
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const body = (await res.json()) as { detail?: unknown; error?: unknown };
+      detail = String(body.detail ?? body.error ?? '');
+    } catch {
+      detail = res.statusText;
+    }
+    throw new Error(`${res.status} ${detail}`.trim());
+  }
+  return (await res.json()) as T;
+}
+
+const enc = encodeURIComponent;
+
+export const api = {
+  health: () => getJson<HealthResponse>('/api/health'),
+  state: (sessionId: string) => getJson<unknown>(`/api/state/${enc(sessionId)}`).then(normalizeSnapshot),
+  reset: (sessionId: string) =>
+    getJson<unknown>(`/api/session/${enc(sessionId)}/reset`, { method: 'POST' }).then(normalizeSnapshot),
+  twilioToken: () => getJson<TwilioTokenResponse>('/api/twilio/token'),
+  outbound: (to: string, key?: string) =>
+    getJson<Record<string, unknown>>('/api/call/outbound', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(key ? { 'X-Outbound-Api-Key': key, 'X-Outbound-Key': key } : {}) },
+      body: JSON.stringify({ to }),
+    }),
+};
+
+export const E164_PATTERN = /^\+1\d{10}$/;
+
+/* ------------------------------------------------------------------ */
+/* ConversationRelay simulator socket (/ws/relay)                      */
+/* ------------------------------------------------------------------ */
+
+export interface RelayHandlers {
+  onFrame: (frame: RelayInboundFrame) => void;
+  onStatus: (status: 'connecting' | 'open' | 'closed') => void;
+  onSent?: (frame: Record<string, unknown>) => void;
+}
+
+export class RelayClient {
+  private ws: WebSocket | null = null;
+  readonly callSid = createSimCallSid();
+
+  constructor(
+    private readonly sessionId: string,
+    private readonly handlers: RelayHandlers,
+  ) {}
+
+  get isOpen(): boolean {
+    return this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  connect(): void {
+    if (this.ws) return;
+    this.handlers.onStatus('connecting');
+    const ws = new WebSocket(wsUrl('/ws/relay'));
+    this.ws = ws;
+    ws.onopen = () => {
+      this.send(buildSetupFrame(this.sessionId, this.callSid));
+      this.handlers.onStatus('open');
+    };
+    ws.onmessage = (ev: MessageEvent) => {
+      if (typeof ev.data !== 'string') return;
+      const frame = parseRelayFrame(ev.data);
+      if (frame) this.handlers.onFrame(frame);
+    };
+    ws.onclose = () => {
+      if (this.ws === ws) this.ws = null;
+      this.handlers.onStatus('closed');
+    };
+    ws.onerror = () => ws.close();
+  }
+
+  private send(frame: RelaySetupFrame | RelayPromptFrame | RelayDtmfFrame | RelayInterruptFrame): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(JSON.stringify(frame));
+    this.handlers.onSent?.(frame as unknown as Record<string, unknown>);
+    return true;
+  }
+
+  prompt(text: string, lang: LanguageCode): boolean {
+    return text.trim() ? this.send(buildPromptFrame(text, lang)) : false;
+  }
+
+  dtmf(digit: string): boolean {
+    return this.send(buildDtmfFrame(digit));
+  }
+
+  interrupt(utterance: string, durationMs: number): boolean {
+    return this.send(buildInterruptFrame(utterance, durationMs));
+  }
+
+  close(): void {
+    const ws = this.ws;
+    this.ws = null;
+    if (ws && ws.readyState <= WebSocket.OPEN) ws.close(1000, 'caller hung up');
+    this.handlers.onStatus('closed');
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Live console socket (/ws/console/{sessionId})                       */
+/* ------------------------------------------------------------------ */
+
+export interface ConsoleHandlers {
+  onMessage: (msg: ConsoleMessage) => void;
+  onStatus: (status: 'connecting' | 'open' | 'closed') => void;
+}
+
+export class ConsoleLiveClient {
+  private ws: WebSocket | null = null;
+  private retry = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopped = false;
+
+  constructor(
+    private readonly sessionId: string,
+    private readonly handlers: ConsoleHandlers,
+  ) {}
+
+  start(): void {
+    this.stopped = false;
+    this.open();
+  }
+
+  private open(): void {
+    if (this.stopped) return;
+    this.handlers.onStatus('connecting');
+    const ws = new WebSocket(wsUrl(`/ws/console/${encodeURIComponent(this.sessionId)}`));
+    this.ws = ws;
+    ws.onopen = () => {
+      this.retry = 0;
+      this.handlers.onStatus('open');
+    };
+    ws.onmessage = (ev: MessageEvent) => {
+      if (typeof ev.data !== 'string') return;
+      const msg = parseConsoleMessage(ev.data);
+      if (msg) this.handlers.onMessage(msg);
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.handlers.onStatus('closed');
+      if (this.stopped) return;
+      const delay = Math.min(8000, 500 * 2 ** this.retry);
+      this.retry += 1;
+      this.retryTimer = setTimeout(() => this.open(), delay);
+    };
+    ws.onerror = () => ws.close();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    const ws = this.ws;
+    this.ws = null;
+    ws?.close();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Twilio Voice JS SDK (WebRTC) line                                   */
+/* ------------------------------------------------------------------ */
+
+export type TwilioLineStatus = 'unavailable' | 'ready' | 'connecting' | 'live' | 'error';
+
+type TwilioDevice = import('@twilio/voice-sdk').Device;
+type TwilioCall = import('@twilio/voice-sdk').Call;
+
+export class TwilioVoiceLine {
+  private device: TwilioDevice | null = null;
+  private call: TwilioCall | null = null;
+
+  constructor(private readonly onStatus: (status: TwilioLineStatus, detail?: string) => void) {}
+
+  /** Places a WebRTC call into the Yardline TwiML app, tagged with the console sessionId. */
+  async connect(sessionId: string): Promise<void> {
+    this.onStatus('connecting');
+    try {
+      const token = await api.twilioToken();
+      if (!token.configured || !token.token) {
+        this.onStatus('unavailable');
+        return;
+      }
+      const { Device } = await import('@twilio/voice-sdk');
+      if (!this.device) {
+        this.device = new Device(token.token, { closeProtection: true, logLevel: 'error' });
+        this.device.on('tokenWillExpire', () => {
+          void api.twilioToken().then((t) => t.token && this.device?.updateToken(t.token));
+        });
+      } else {
+        this.device.updateToken(token.token);
+      }
+      const call = await this.device.connect({ params: { sessionId } });
+      this.call = call;
+      call.on('accept', () => this.onStatus('live'));
+      call.on('disconnect', () => {
+        this.call = null;
+        this.onStatus('ready');
+      });
+      call.on('cancel', () => {
+        this.call = null;
+        this.onStatus('ready');
+      });
+      call.on('error', (err: { message?: string }) => this.onStatus('error', err.message));
+    } catch (err) {
+      this.onStatus('error', err instanceof Error ? err.message : 'Twilio connect failed');
+    }
+  }
+
+  sendDigits(digits: string): void {
+    this.call?.sendDigits(digits);
+  }
+
+  get isLive(): boolean {
+    return this.call !== null;
+  }
+
+  hangup(): void {
+    this.call?.disconnect();
+    this.call = null;
+  }
+
+  destroy(): void {
+    this.hangup();
+    this.device?.destroy();
+    this.device = null;
+  }
+}

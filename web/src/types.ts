@@ -1,0 +1,218 @@
+// Wire contract shared with the Yardline server (server/).
+
+export type LanguageCode = 'en-US' | 'es-US';
+export type Direction = 'EB' | 'WB';
+export type SlaPriority = 'CRITICAL' | 'STANDARD';
+
+export interface HealthResponse {
+  status: 'ok' | string;
+  twilioConfigured: boolean;
+  voiceSdkConfigured: boolean;
+  outboundEnabled: boolean;
+  smsEnabled: boolean;
+  phoneNumber: string | null;
+  llmProvider: string;
+  activeCalls: number;
+  version: string;
+}
+
+export interface CallState {
+  verified: boolean;
+  driverName: string | null;
+  unitId: string | null;
+  language: LanguageCode;
+  milepost: number;
+  direction: Direction;
+  issueType: string | null;
+  callCount: number;
+  interruptionCount: number;
+  handoffTriggered: boolean;
+  pinBuffer?: string;
+}
+
+export interface FleetUnit {
+  unitId: string;
+  truckModel: string;
+  driverName: string;
+  cargo: string;
+  reeferTempF: number | null;
+  slaPriority: SlaPriority;
+  corridor: string;
+  milepost: number;
+  direction: string;
+}
+
+export interface Vendor {
+  id: string;
+  name: string;
+  milepost: number;
+  services: string[];
+  baseEtaMin: number;
+  distanceMiles: number;
+  liveEtaMin: number;
+  rating: number;
+  phone: string;
+  selected?: boolean;
+}
+
+export interface DispatchTicket {
+  ticketId: string;
+  rev: number;
+  unitId: string;
+  milepost: number;
+  direction: string;
+  issueType: string;
+  vendorId: string;
+  vendorName: string;
+  etaMin: number;
+  priority: string;
+  status: string;
+}
+
+export interface TicketRevision {
+  id: string | number;
+  ticketId: string;
+  rev: number;
+  changes: string[];
+  createdAt: string;
+}
+
+export interface SmsRecord {
+  id: string | number;
+  ticketId: string;
+  rev: number;
+  body: string;
+  status: string;
+  createdAt: string;
+}
+
+export interface ToolCall {
+  id: string | number;
+  name: string;
+  args: Record<string, unknown>;
+  result: Record<string, unknown>;
+  status: string;
+  latencyMs: number;
+  createdAt: string;
+}
+
+export interface TranscriptEntry {
+  id: string | number;
+  role: 'user' | 'assistant';
+  text: string;
+  interrupted_tail: string | null;
+  language: string;
+  latency_ms: number | null;
+  created_at: string;
+}
+
+export interface ProtocolEvent {
+  id: string | number;
+  direction: 'inbound' | 'outbound';
+  frame_type: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface HandoffPacket {
+  ticketId: string | null;
+  rev: number | null;
+  unitId: string | null;
+  driverName: string | null;
+  corridor: string | null;
+  milepost: number | null;
+  direction: string | null;
+  issueType: string | null;
+  vendorName: string | null;
+  etaMin: number | null;
+  severity: string;
+  reason: string;
+  summary: string;
+  toolCount: number;
+}
+
+export interface LatencyStats {
+  samples: number;
+  lastTtftMs: number | null;
+  averageTtftMs: number | null;
+}
+
+export interface StateSnapshot {
+  sessionId: string;
+  active: boolean;
+  state: CallState;
+  unit: FleetUnit | null;
+  vendors: Vendor[];
+  activeTicket: DispatchTicket | null;
+  revisions: TicketRevision[];
+  smsLog: SmsRecord[];
+  toolCalls: ToolCall[];
+  transcripts: TranscriptEntry[];
+  protocolEvents: ProtocolEvent[];
+  handoffPacket: HandoffPacket | null;
+  latency: LatencyStats;
+}
+
+export interface TwilioTokenResponse {
+  configured: boolean;
+  token?: string;
+  identity?: string;
+}
+
+/** Barge-in rollback notice pushed on the console socket. */
+export interface RollbackNotice {
+  utteranceUntilInterrupt?: string;
+  interruptedTail?: string | null;
+  durationUntilInterruptMs?: number;
+  transcriptId?: string | number;
+  [key: string]: unknown;
+}
+
+export type ConsoleMessage =
+  | { type: 'state'; snapshot: StateSnapshot }
+  | { type: 'tool'; toolCall: ToolCall }
+  | { type: 'rollback'; rollback: RollbackNotice }
+  | { type: 'protocol'; event: ProtocolEvent };
+
+// ConversationRelay frames sent by the caller side (Twilio -> app).
+export interface RelaySetupFrame {
+  type: 'setup';
+  callSid: string;
+  customParameters: { sessionId: string };
+}
+export interface RelayPromptFrame {
+  type: 'prompt';
+  voicePrompt: string;
+  lang: LanguageCode;
+  last: true;
+}
+export interface RelayDtmfFrame {
+  type: 'dtmf';
+  digit: string;
+}
+export interface RelayInterruptFrame {
+  type: 'interrupt';
+  utteranceUntilInterrupt: string;
+  durationUntilInterruptMs: number;
+}
+export type RelayOutboundFrame = RelaySetupFrame | RelayPromptFrame | RelayDtmfFrame | RelayInterruptFrame;
+
+// ConversationRelay frames sent by the app (app -> Twilio).
+export interface RelayTextFrame {
+  type: 'text';
+  token: string;
+  last: boolean;
+}
+export interface RelayLanguageFrame {
+  type: 'language';
+  ttsLanguage: LanguageCode;
+  transcriptionLanguage: LanguageCode;
+}
+export interface RelayEndFrame {
+  type: 'end';
+  handoffData: HandoffPacket | null;
+}
+export type RelayInboundFrame = RelayTextFrame | RelayLanguageFrame | RelayEndFrame;
+
+export type AudioPhase = 'idle' | 'listening' | 'thinking' | 'speaking' | 'interrupted';
+export type LinkStatus = 'idle' | 'connecting' | 'open' | 'closed';

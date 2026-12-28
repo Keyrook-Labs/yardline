@@ -1,0 +1,640 @@
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from types import SimpleNamespace
+from xml.etree import ElementTree
+
+import httpx
+import jwt
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+from twilio.base.exceptions import TwilioRestException
+
+from server.app import create_app
+from server.db import Database
+from server.fleet import (
+    DispatchState, create_or_update_dispatch, find_nearest_vendors, lookup_unit_telemetry,
+    plan_turn, send_sms_dispatch_card, verify_driver,
+)
+from server.llm import PROVIDERS, StreamingLLM, select_provider
+from server.twilio_security import valid_e164
+
+PHONE = "+13085550123"
+OTHER = "+13085550124"
+BASE = "https://dispatch.example"
+SECRET = "test-twilio-secret"
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    for name in (
+        "PUBLIC_BASE_URL", "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_NUMBER",
+        "TWILIO_API_KEY_SID", "TWILIO_API_KEY_SECRET", "TWILIO_TWIML_APP_SID",
+        "SUPERVISOR_TRANSFER_NUMBER", "ENFORCE_TWILIO_SIGNATURE", "OUTBOUND_CALL_ENABLED",
+        "OUTBOUND_API_KEY", "OUTBOUND_RATE_LIMIT_PER_HOUR", "CONSOLE_API_KEY",
+        "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LLM_PROVIDER", "auto")
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    return tmp_path / "test.sqlite"
+
+
+@pytest.fixture
+def client(db_path):
+    with TestClient(create_app(db_path)) as connection:
+        yield connection
+
+
+def sign(url, params=None):
+    message = url + "".join(key + value for key, value in sorted((params or {}).items()))
+    return base64.b64encode(hmac.digest(SECRET.encode(), message.encode(), hashlib.sha1)).decode()
+
+
+def speech(ws):
+    parts = []
+    while True:
+        frame = ws.receive_json()
+        assert frame["type"] == "text", frame
+        parts.append(frame["token"])
+        if frame["last"]:
+            return "".join(parts)
+
+
+def prompt(ws, text):
+    ws.send_json({"type": "prompt", "voicePrompt": text, "last": True})
+
+
+@contextmanager
+def call(client, *, sid="CA-test", session="test", number=PHONE, headers=None, path="/ws/relay"):
+    with client.websocket_connect(path, headers=headers or {}) as ws:
+        ws.send_json({
+            "type": "setup", "from": number, "to": "+13085550100", "callSid": sid,
+            "sessionId": "VX-test", "customParameters": {"sessionId": session},
+        })
+        assert "Yardline" in speech(ws)
+        yield ws
+
+
+def state(client, session="test"):
+    return client.get(f"/api/state/{session}").json()
+
+
+def verify(ws, speech_pin="My PIN is 4812"):
+    prompt(ws, speech_pin)
+    return speech(ws)
+
+
+def dispatch(ws, text="My tire blew out at milepost 142 eastbound"):
+    prompt(ws, text)
+    return speech(ws)
+
+
+def test_health_and_default_snapshot(client):
+    assert client.get("/api/health").json() == {
+        "status": "ok",
+        "version": "1.0.0",
+        "llmProvider": "mock",
+        "twilioConfigured": False,
+        "voiceSdkConfigured": False,
+        "outboundEnabled": False,
+        "smsEnabled": False,
+        "phoneNumber": None,
+        "activeCalls": 0,
+    }
+    response = client.get("/api/state/demo")
+    assert response.headers["Cache-Control"] == "no-store"
+    snapshot = response.json()
+    assert set(snapshot) == {
+        "sessionId", "active", "state", "unit", "vendors", "activeTicket", "revisions", "smsLog",
+        "toolCalls", "transcripts", "protocolEvents", "handoffPacket", "latency",
+    }
+    assert snapshot["state"]["milepost"] == 142
+    assert not snapshot["active"]
+    assert {row["vendorId"]: (row["distanceMiles"], row["liveEtaMin"]) for row in snapshot["vendors"]} == {
+        "VND-PRAIRIE": (2, 19), "VND-APEX": (10, 36), "VND-MILLER": (12, 59),
+    }
+
+
+def test_cors(client):
+    assert client.get("/api/health", headers={"Origin": "http://localhost:5173"}).headers[
+        "access-control-allow-origin"
+    ] == "http://localhost:5173"
+    assert "access-control-allow-origin" not in client.get(
+        "/api/health", headers={"Origin": "https://elsewhere.example"}
+    ).headers
+
+
+def test_twiml_voice(client):
+    xml = ElementTree.fromstring(client.post("/twiml/voice", data={"From": PHONE}).text)
+    connect = xml.find("Connect")
+    assert connect.attrib == {"action": "/twiml/handoff", "method": "POST"}
+    relay = connect.find("ConversationRelay")
+    assert relay.get("url") == "wss://testserver/ws/relay"
+    assert relay.get("dtmfDetection") == relay.get("interruptible") == "true"
+    assert relay.get("welcomeGreeting") == ""
+    assert {language.get("code") for language in relay.findall("Language")} == {"en-US", "es-US"}
+
+
+def test_twiml_public_url_and_http_signature(monkeypatch, db_path):
+    monkeypatch.setenv("PUBLIC_BASE_URL", BASE)
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", SECRET)
+    payload = {"From": PHONE, "Direction": "outbound-api"}
+    url = f"{BASE}/twiml/voice?sessionId=room_2"
+    with TestClient(create_app(db_path)) as client:
+        response = client.post("/twiml/voice?sessionId=room_2", data=payload, headers={
+            "X-Twilio-Signature": sign(url, payload), "Origin": BASE,
+        })
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == BASE
+        connect = ElementTree.fromstring(response.text).find("Connect")
+        relay = connect.find("ConversationRelay")
+        assert connect.get("action") == BASE + "/twiml/handoff"
+        assert relay.get("url") == "wss://dispatch.example/ws/relay"
+        assert {p.get("name"): p.get("value") for p in relay.findall("Parameter")} == {
+            "sessionId": "room_2", "outbound": "true",
+        }
+        assert client.post("/twiml/voice?sessionId=room_3", data=payload, headers={
+            "X-Twilio-Signature": sign(url, payload),
+        }).status_code == 403
+        assert client.post("/twiml/voice", data=payload).status_code == 403
+
+
+def test_signature_validates_duplicate_form_parameters(monkeypatch, client):
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", SECRET)
+    url = "http://testserver/twiml/voice"
+    signature = base64.b64encode(hmac.digest(SECRET.encode(), f"{url}From{PHONE}From{OTHER}".encode(), "sha1")).decode()
+    response = client.post("/twiml/voice", content=f"From=%2B{OTHER[1:]}&From=%2B{PHONE[1:]}&From=%2B{PHONE[1:]}", headers={
+        "content-type": "application/x-www-form-urlencoded", "X-Twilio-Signature": signature,
+    })
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize("suffix", ["", "/"])
+def test_ws_signature_accepts_only_signed_handshake(monkeypatch, db_path, suffix):
+    monkeypatch.setenv("PUBLIC_BASE_URL", BASE)
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", SECRET)
+    with TestClient(create_app(db_path)) as client:
+        for signature in ("invalid", sign("wss://dispatch.example/ws/relay?x=wrong")):
+            with pytest.raises(WebSocketDisconnect) as failure, client.websocket_connect(
+                "/ws/relay?x=ok", headers={"x-twilio-signature": signature},
+            ):
+                pytest.fail("Unauthorized WebSocket accepted")
+            assert failure.value.code == 1008
+        with call(client, headers={
+            "x-twilio-signature": sign(f"wss://dispatch.example/ws/relay{suffix}?x=ok"),
+        }, path="/ws/relay?x=ok"):
+            assert state(client)["active"]
+
+
+def test_signature_enforcement_fails_closed_without_token(monkeypatch, client):
+    monkeypatch.setenv("ENFORCE_TWILIO_SIGNATURE", "true")
+    assert client.post("/twiml/voice").status_code == 403
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect("/ws/relay"):
+        pytest.fail("Unsigned connection accepted")
+
+
+def test_handoff_twiml_validates_signature_and_escapes_briefing(client, monkeypatch):
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", SECRET)
+    payload = {"HandoffData": json.dumps({"summary": "DSP-8421, Marco & supervisor <urgent>"})}
+    uri = "http://testserver/twiml/handoff"
+    assert client.post("/twiml/handoff", data=payload).status_code == 403
+    response = client.post("/twiml/handoff", data=payload, headers={"X-Twilio-Signature": sign(uri, payload)})
+    assert ElementTree.fromstring(response.text).findtext("Say") == (
+        "Yardline handoff briefing. DSP-8421, Marco & supervisor <urgent>"
+    )
+
+
+def test_handoff_twiml_dials_only_with_packet(client, monkeypatch):
+    monkeypatch.setenv("SUPERVISOR_TRANSFER_NUMBER", OTHER)
+    assert ElementTree.fromstring(client.post("/twiml/handoff", data={"HandoffData": "not-json"}).text).find("Dial") is None
+    response = client.post("/twiml/handoff", data={"HandoffData": '{"reason":"Supervisor requested"}'})
+    assert ElementTree.fromstring(response.text).findtext("Dial/Number") == OTHER
+
+
+@pytest.mark.parametrize(("pin", "unit", "name"), [
+    ("4812", "UNIT-418", "Marco Ruiz"), ("7390", "UNIT-205", "Hannah Cho"),
+])
+def test_pin_and_telemetry(pin, unit, name):
+    result = verify_driver(pin)
+    assert result["verified"] and result["piiRedacted"]
+    assert result["unitId"] == unit and result["driverName"] == name
+    assert not verify_driver(pin, "UNIT-000")["verified"]
+    telemetry = lookup_unit_telemetry(unit)
+    assert bool(telemetry["slaAlert"]) == (unit == "UNIT-418")
+    assert telemetry["reeferTempF"] == (-4 if unit == "UNIT-418" else None)
+
+
+def test_dtmf_clear_and_verification(client):
+    with call(client) as ws:
+        for digit in "739*4812#":
+            ws.send_json({"type": "dtmf", "digit": digit})
+        assert "UNIT-418 verified" in speech(ws)
+        snap = state(client)
+        assert snap["state"]["verified"] and snap["state"]["piiRedacted"]
+        assert snap["unit"]["driverName"] == "Marco Ruiz"
+        assert [item["name"] for item in snap["toolCalls"]] == ["verify_driver", "lookup_unit_telemetry"]
+        assert snap["toolCalls"][0]["args"]["pin"] == "[redacted]"
+        assert "4812" not in json.dumps(snap)
+
+
+def test_dtmf_hash_submits_partial_invalid_pin(client):
+    with call(client) as ws:
+        for digit in "48#":
+            ws.send_json({"type": "dtmf", "digit": digit})
+        assert "didn't verify" in speech(ws)
+        assert not state(client)["state"]["verified"]
+
+
+def test_unit_hint_does_not_bypass_pin_and_pending_report_survives(client):
+    with call(client) as ws:
+        assert "four-digit" in dispatch(ws, "Unit 418, flat tire at milepost 146 westbound")
+        assert state(client)["activeTicket"] is None
+        assert "DSP-8421" in verify(ws, "four eight one two")
+        ticket = state(client)["activeTicket"]
+        assert (ticket["milepost"], ticket["direction"], ticket["issueType"]) == (146, "WB", "tire")
+
+
+def test_license_disclosure_does_not_verify_or_persist(client):
+    with call(client) as ws:
+        prompt(ws, "My CDL number is 4812 TX84A-6152")
+        speech(ws)
+        snap = state(client)
+        assert not snap["state"]["verified"]
+        assert not snap["toolCalls"]
+        assert "4812" not in json.dumps(snap)
+        assert "TX84A" not in json.dumps(snap)
+
+
+def test_nearest_vendor_prefers_full_capability_then_eta():
+    vendors = find_nearest_vendors(146, "reefer_and_tire")["vendors"]
+    assert vendors[0]["vendorId"] == "VND-PRAIRIE"
+    assert (vendors[0]["distanceMiles"], vendors[0]["liveEtaMin"], vendors[0]["fullMatch"]) == (2, 19, True)
+    assert all(not v["fullMatch"] for v in vendors[1:])
+    assert [v["vendorId"] for v in find_nearest_vendors(142, "tow")["vendors"]] == ["VND-MILLER"]
+
+
+def test_breakdown_dispatch_and_simulated_sms(client):
+    with call(client) as ws:
+        assert "UNIT-418" in verify(ws)
+        assert "Prairie Rapid" in dispatch(ws)
+        snap = state(client)
+        assert snap["activeTicket"]["ticketId"] == "DSP-8421"
+        assert snap["activeTicket"]["rev"] == 1
+        assert snap["activeTicket"]["vendorId"] == "VND-PRAIRIE"
+        assert snap["activeTicket"]["priority"] == "CRITICAL"
+        assert snap["smsLog"][0]["status"] == "simulated_sms"
+        assert snap["smsLog"][0]["body"] == (
+            "YARDLINE DSP-8421 Rev 1 | UNIT-418 | I-80 MP 142 EB | tire | "
+            "Prairie Rapid Tire & Reefer | ETA 19 min | CRITICAL"
+        )
+        assert [item["name"] for item in snap["toolCalls"]][-3:] == [
+            "find_nearest_vendors", "create_or_update_dispatch", "send_sms_dispatch_card",
+        ]
+        assert all(isinstance(tool["latencyMs"], int) for tool in snap["toolCalls"])
+
+
+def test_amend_exact_diff_resend_and_noop(client):
+    with call(client) as ws:
+        verify(ws)
+        dispatch(ws, "Flat at milepost 142, use Miller")
+        assert "revision 2" in dispatch(ws, "Actually it's milepost 146, reefer too, get someone faster")
+        snap = state(client)
+        assert snap["revisions"][1]["changes"] == [
+            "milepost: 142 -> 146", "issueType: tire -> reefer_and_tire", "vendor: Miller -> Prairie Rapid",
+        ]
+        assert [item["rev"] for item in snap["smsLog"]] == [1, 2]
+        assert "MP 146" in snap["smsLog"][-1]["body"]
+        assert "revision 3" in dispatch(ws, "Wait, milepost 149 westbound")
+        assert state(client)["revisions"][-1]["changes"] == ["milepost: 146 -> 149", "direction: EB -> WB"]
+        assert "unchanged" in dispatch(ws, "westbound milepost 149")
+        assert len(state(client)["smsLog"]) == 3
+
+
+def test_switch_to_alternative_vendor(client):
+    with call(client) as ws:
+        verify(ws)
+        dispatch(ws, "My reefer compressor is out")
+        assert "Apex" in dispatch(ws, "Switch vendor")
+        assert state(client)["revisions"][-1]["changes"] == ["vendor: Prairie Rapid -> Apex"]
+
+
+def test_language_frames_and_spanish_amendment(client):
+    with call(client) as ws:
+        prompt(ws, "Hola, mi PIN es cuatro ocho uno dos")
+        assert ws.receive_json() == {"type": "language", "ttsLanguage": "es-US", "transcriptionLanguage": "es-US"}
+        assert "verificada" in speech(ws)
+        assert "revisión 1" in dispatch(ws, "Tengo una llanta dañada en la milla 142")
+        assert "revisión 2" in dispatch(ws, "Cambiar a la milla 146")
+        prompt(ws, "Back to English")
+        assert ws.receive_json() == {"type": "language", "ttsLanguage": "en-US", "transcriptionLanguage": "en-US"}
+        speech(ws)
+        snap = state(client)
+        assert snap["activeTicket"]["milepost"] == 146
+        assert snap["state"]["language"] == "en-US"
+
+
+def test_interrupt_rolls_back_exact_text_and_acknowledges_correction(client, db_path):
+    with call(client) as ws:
+        verify(ws)
+        original = dispatch(ws)
+        heard = original[:24]
+        ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": heard, "durationUntilInterruptMs": 100})
+        corrected = dispatch(ws, "Scratch that, milepost 146")
+        assert corrected.startswith("You cut me off.")
+        with Database(db_path).connection() as conn:
+            row = conn.execute("SELECT text, interrupted_tail FROM transcripts WHERE interrupted_tail != ''").fetchone()
+        assert tuple(row) == (heard, original[len(heard):])
+        rollback = next(event for event in state(client)["protocolEvents"] if event["type"] == "rollback")
+        assert rollback["data"] == {"utteranceUntilInterrupt": heard, "interruptedTail": original[len(heard):]}
+
+
+def test_barge_in_cancels_active_provider_stream(client):
+    closed = threading.Event()
+
+    class SlowLLM:
+        async def stream(self, response, language, *, deterministic=False):
+            if deterministic:
+                yield response
+                return
+            try:
+                yield "First part "
+                yield "second part"
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    client.app.state.relay.llm = SlowLLM()
+    with call(client) as ws:
+        prompt(ws, "hello")
+        assert ws.receive_json() == {"type": "text", "token": "First part ", "last": False}
+        ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": "First"})
+        assert closed.wait(2)
+        assert dispatch(ws, "Actually, milepost 146").startswith("You cut me off.")
+        row = next(row for row in state(client)["transcripts"] if row["interruptedTail"])
+        assert (row["text"], row["interruptedTail"]) == ("First", " part ")
+
+
+def test_warm_handoff_packet(client):
+    with call(client) as ws:
+        verify(ws)
+        dispatch(ws)
+        prompt(ws, "Get me a supervisor")
+        assert "supervisor" in speech(ws)
+        end = ws.receive_json()
+        assert end["type"] == "end"
+        packet = json.loads(end["handoffData"])
+        snap = state(client)
+        assert packet == snap["handoffPacket"]
+        assert packet.items() >= {
+            "ticketId": "DSP-8421", "rev": 1, "unitId": "UNIT-418", "driverName": "Marco Ruiz",
+            "corridor": "I-80", "milepost": 142, "direction": "EB", "issueType": "tire",
+            "vendorName": "Prairie Rapid Tire & Reefer", "etaMin": 19, "severity": "URGENT",
+            "reason": "Requested a human dispatcher", "toolCount": 6,
+        }.items()
+        assert not snap["active"]
+
+
+def test_unverified_emergency_handoff(client):
+    with call(client) as ws:
+        prompt(ws, "Hay fuego y una fuga")
+        assert ws.receive_json()["ttsLanguage"] == "es-US"
+        assert "911" in speech(ws)
+        packet = json.loads(ws.receive_json()["handoffData"])
+        assert packet["severity"] == "EMERGENCY"
+        assert packet["ticketId"] is None and packet["unitId"] is None
+        assert "location unconfirmed" in packet["summary"]
+
+
+def test_returning_caller_persistence_across_instances(db_path):
+    with TestClient(create_app(db_path)) as client, call(client) as ws:
+        verify(ws)
+        dispatch(ws)
+    with TestClient(create_app(db_path)) as client, call(client, sid="CA-return") as ws:
+        assert "DSP-8421" in verify(ws)
+        assert "revision 2" in dispatch(ws, "Actually milepost 146")
+        snap = state(client)
+        assert len(snap["smsLog"]) == 2 and len(snap["revisions"]) == 2
+    with Database(db_path).connection() as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("SELECT COUNT(*) FROM callers").fetchone()[0] == 1
+        assert PHONE not in "\n".join(conn.iterdump())
+        assert "4812" not in "\n".join(conn.iterdump())
+
+
+def test_console_live_fanout_and_reset(client):
+    with client.websocket_connect("/ws/console/test") as first, client.websocket_connect("/ws/console/test") as second:
+        assert not first.receive_json()["active"] and not second.receive_json()["active"]
+        with call(client) as ws:
+            assert first.receive_json()["active"] and second.receive_json()["active"]
+            verify(ws)
+            dispatch(ws)
+            for console in (first, second):
+                for _ in range(100):
+                    snap = console.receive_json()
+                    if snap["activeTicket"]:
+                        assert snap["activeTicket"]["rev"] == 1
+                        break
+                else:
+                    pytest.fail("Ticket never reached console")
+            response = client.post("/api/session/test/reset")
+            assert response.json()["activeTicket"] is None
+            assert ws.receive()["type"] == "websocket.close"
+        for console in (first, second):
+            while True:
+                snap = console.receive_json()
+                if not snap["active"]:
+                    assert snap["activeTicket"] is None and not snap["toolCalls"]
+                    break
+
+
+def test_console_permissions(client, monkeypatch):
+    monkeypatch.setenv("CONSOLE_API_KEY", "test-console")
+    assert client.get("/api/state/test").status_code == 403
+    assert client.post("/api/session/test/reset").status_code == 403
+    assert client.get("/api/state/test", headers={"Authorization": "Bearer test-console"}).status_code == 200
+    with client.websocket_connect("/ws/console/test", subprotocols=["yardkey.test-console"]) as console:
+        assert console.receive_json()["sessionId"] == "test"
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+        "/ws/console/test", subprotocols=["yardkey.test-console"], headers={"origin": "https://evil.example"},
+    ):
+        pytest.fail("Untrusted origin accepted")
+
+
+def test_outbound_gate_and_rate_limit(client, monkeypatch):
+    assert client.post("/api/call/outbound", json={"to": PHONE}).status_code == 503
+    monkeypatch.setenv("OUTBOUND_CALL_ENABLED", "true")
+    monkeypatch.setenv("OUTBOUND_API_KEY", "out-test")
+    monkeypatch.setenv("OUTBOUND_RATE_LIMIT_PER_HOUR", "1")
+    assert client.post("/api/call/outbound", json={"to": PHONE}).status_code == 403
+    headers = {"X-Outbound-Api-Key": "out-test"}
+    assert client.post("/api/call/outbound", json={"to": "3085550123"}, headers=headers).status_code == 422
+    assert client.post("/api/call/outbound", json={"to": PHONE}, headers=headers).json()["status"] == "simulated_call"
+    response = client.post("/api/call/outbound", json={"to": OTHER}, headers=headers)
+    assert response.status_code == 429 and response.headers["Retry-After"] == "3600"
+
+
+def test_rate_limit_atomic_across_ips_and_does_not_store_destination(db_path):
+    db = Database(db_path)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda index: db.allow_outbound(f"ip-{index}", PHONE, 2), range(24)))
+    assert sum(results) == 2
+    assert db.allow_outbound("another-ip", OTHER, 2)
+    with db.connection() as conn:
+        assert PHONE not in "\n".join(conn.iterdump())
+
+
+def test_ticket_ids_and_revisions_are_atomic(db_path):
+    db = Database(db_path)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        tickets = list(pool.map(lambda milepost: create_or_update_dispatch(
+            db, db.caller_hash(PHONE), "UNIT-418", milepost, "EB", "tire", "VND-PRAIRIE", "CRITICAL",
+        ), range(140, 148)))
+    assert sorted(ticket["rev"] for ticket in tickets) == list(range(1, 9))
+    assert {ticket["ticketId"] for ticket in tickets} == {"DSP-8421"}
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_sms_twilio_rest_attempt_and_deduplication(db_path, monkeypatch, failure):
+    db = Database(db_path)
+    caller = db.caller_hash(PHONE)
+    ticket = create_or_update_dispatch(db, caller, "UNIT-418", 142, "EB", "tire", "VND-PRAIRIE", "CRITICAL")
+    attempts = []
+
+    def send(**kwargs):
+        attempts.append(kwargs)
+        if failure:
+            raise TwilioRestException(400, "/Messages.json")
+
+    fake = SimpleNamespace(messages=SimpleNamespace(create=send))
+    monkeypatch.setattr("server.fleet.twilio_client", lambda: (fake, OTHER))
+    result = send_sms_dispatch_card(db, caller, ticket, PHONE)
+    expected = "sms_failed" if failure else "sent"
+    assert result["status"] == expected
+    assert send_sms_dispatch_card(db, caller, ticket, PHONE)["status"] == expected
+    assert attempts == [{"to": PHONE, "from_": OTHER, "body": result["body"]}]
+    assert db.dashboard(caller, "")["smsLog"][0]["body"] == result["body"]
+
+
+def test_live_outbound_rest_contract(client, monkeypatch):
+    params = {}
+    monkeypatch.setenv("OUTBOUND_CALL_ENABLED", "true")
+    monkeypatch.setenv("OUTBOUND_API_KEY", "out-test")
+
+    def create(**kwargs):
+        params.update(kwargs)
+        return SimpleNamespace(sid="CA-outbound", status="queued")
+
+    monkeypatch.setattr("server.app.twilio_client", lambda: (
+        SimpleNamespace(calls=SimpleNamespace(create=create)), OTHER,
+    ))
+    response = client.post("/api/call/outbound", json={"to": PHONE, "sessionId": "test"}, headers={
+        "Authorization": "Bearer out-test",
+    })
+    assert response.json() == {"callSid": "CA-outbound", "sessionId": "test", "status": "queued"}
+    assert params == {"to": PHONE, "from_": OTHER, "url": "http://testserver/twiml/voice?sessionId=test", "method": "POST"}
+
+
+def test_voice_sdk_token_has_voice_grant(client, monkeypatch):
+    assert client.get("/api/twilio/token").json()["token"] is None
+    for env, value in {
+        "TWILIO_ACCOUNT_SID": "AC" + "1" * 32, "TWILIO_API_KEY_SID": "SK" + "2" * 32,
+        "TWILIO_API_KEY_SECRET": "test-secret-for-authentication-only",
+        "TWILIO_TWIML_APP_SID": "AP" + "3" * 32, "CONSOLE_API_KEY": "test-console",
+    }.items():
+        monkeypatch.setenv(env, value)
+    assert client.get("/api/twilio/token").status_code == 403
+    result = client.get("/api/twilio/token?identity=browser_1", headers={
+        "X-Console-Api-Key": "test-console",
+    }).json()
+    claims = jwt.decode(result["token"], "test-secret-for-authentication-only", algorithms=["HS256"])
+    assert claims["grants"]["identity"] == "browser_1"
+    assert claims["grants"]["voice"]["outgoing"]["application_sid"] == "AP" + "3" * 32
+    assert claims["exp"] - claims["nbf"] == result["expiresIn"] == 900
+
+
+@pytest.mark.parametrize(("number", "outcome"), [
+    (PHONE, True), ("+1-308-555-0123", False), ("+013085550123", False), ("+1", False),
+    ("+1234567890123456", False), ("+１３０８５５５０１２３", False),
+])
+def test_e164(number, outcome):
+    assert valid_e164(number) is outcome
+
+
+@pytest.mark.parametrize(("provider", "event"), [
+    ("openai", {"choices": [{"delta": {"content": "Hello"}}]}),
+    ("anthropic", {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hello"}}),
+    ("gemini", {"candidates": [{"content": {"parts": [{"text": "Hello"}]}}]}),
+])
+@pytest.mark.asyncio
+async def test_provider_stream_and_auto_selection(monkeypatch, provider, event):
+    monkeypatch.setenv(PROVIDERS[provider][0], "not-a-real-key")
+    assert select_provider() == provider
+
+    def respond(request):
+        assert b"server-authored prompt" in request.content
+        return httpx.Response(200, text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n")
+
+    llm = StreamingLLM(transport=httpx.MockTransport(respond))
+    assert [part async for part in llm.stream("server-authored prompt", "en-US")] == ["Hello"]
+
+
+@pytest.mark.asyncio
+async def test_provider_unavailable_falls_back_to_mock(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    assert select_provider() == "mock"
+    monkeypatch.setenv("OPENAI_API_KEY", "invalid")
+    llm = StreamingLLM(transport=httpx.MockTransport(lambda _: httpx.Response(500)))
+    assert "".join([chunk async for chunk in llm.stream("Local fallback.", "en-US")]) == "Local fallback."
+
+
+def test_unit_205_planner_recognizes_messy_english():
+    plan = plan_turn("Uh, unit 205, seven three nine zero, we're west bound, tow at MP 156", DispatchState())
+    assert (plan.pin, plan.unit_hint, plan.issue, plan.direction, plan.milepost) == (
+        "7390", "UNIT-205", "tow", "WB", 156,
+    )
+
+
+def test_supervisor_hears_private_briefing_before_bridge(client, monkeypatch):
+    monkeypatch.setenv("SUPERVISOR_TRANSFER_NUMBER", OTHER)
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", SECRET)
+    payload = {"HandoffData": json.dumps({"summary": "DSP-8421. Driver Marco Ruiz at milepost 146."})}
+    response = client.post("/twiml/handoff", data=payload, headers={
+        "X-Twilio-Signature": sign("http://testserver/twiml/handoff", payload),
+    })
+    root = ElementTree.fromstring(response.text)
+    dial = root.find("Dial")
+    assert dial.get("answerOnBridge") == "true"
+    number = dial.find("Number")
+    assert number.text == OTHER
+    callback = number.get("url")
+    assert "Marco" not in callback and "8421" not in callback
+    assert client.post(callback).status_code == 403
+    briefing = client.post(callback, headers={"X-Twilio-Signature": sign(callback)})
+    assert ElementTree.fromstring(briefing.text).findtext("Say") == (
+        "Yardline handoff briefing. DSP-8421. Driver Marco Ruiz at milepost 146."
+    )
+
+
+def test_outbound_relay_uses_driver_destination_as_identity(client):
+    with client.websocket_connect("/ws/relay") as ws:
+        ws.send_json({"type": "setup", "from": OTHER, "to": PHONE, "callSid": "CA-out", "direction": "outbound-api"})
+        speech(ws)
+        verify(ws)
+        dispatch(ws)
+    with call(client, sid="CA-return", number=PHONE) as ws:
+        assert "DSP-8421" in verify(ws)
+
+
+def test_bilingual_pin_with_pauses_and_last_milepost_correction():
+    result = plan_turn("Hola mi PIN es cuatro, ocho, uno, dos. Milla 142, no, milla 146", DispatchState())
+    assert (result.pin, result.language, result.milepost) == ("4812", "es-US", 146)

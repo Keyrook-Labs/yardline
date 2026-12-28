@@ -1,0 +1,151 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="600" viewBox="0 0 1120 600" role="img" aria-labelledby="t d" font-family="'IBM Plex Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" fill="#16181c">
+  <title id="t">Yardline architecture</title>
+  <desc id="d">Phone and browser callers reach Twilio ConversationRelay, which connects to the Yardline FastAPI orchestrator. A local simulator connects to /ws/relay directly. The orchestrator runs six audited dispatch tools, streams replies through an LLM or mock, and stores state in SQLite. SMS goes out through Twilio, and handoffs dial a supervisor who hears a private briefing.</desc>
+  <defs>
+    <marker id="ak" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#16181c"/></marker>
+    <marker id="ao" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#e8541e"/></marker>
+    <marker id="ag" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#15803d"/></marker>
+    <style>
+      .p{fill:#fff;stroke:#d8d6cf}
+      .b{fill:#fff;stroke:#16181c;stroke-width:1.2}
+      .h{font-size:11px;font-weight:700;letter-spacing:1.4px}
+      .n{font-size:13px;font-weight:700}
+      .s{font-size:10.5px;fill:#4a4e57}
+      .m{font-family:'IBM Plex Mono',Menlo,Consolas,monospace;font-size:10.5px}
+      .o{stroke:#e8541e;stroke-width:2.5;fill:none}
+      .g{stroke:#15803d;stroke-width:2.5;fill:none}
+      .k{stroke:#16181c;stroke-width:1.3;fill:none}
+      .w{font-size:9px;font-weight:700;letter-spacing:.4px}
+    </style>
+  </defs>
+  <rect width="1120" height="600" fill="#f4f3ef"/>
+
+  <text x="24" y="38" font-size="22" font-weight="700" letter-spacing="2">YARDLINE</text>
+  <rect x="24" y="48" width="40" height="4" fill="#e8541e"/>
+  <text x="160" y="37" font-size="13" fill="#4a4e57">Fleet and roadside voice dispatch on Twilio ConversationRelay</text>
+
+  <!-- Column panels -->
+  <rect class="p" x="16" y="68" width="224" height="488"/>
+  <rect class="p" x="272" y="68" width="248" height="488"/>
+  <rect class="p" x="552" y="68" width="296" height="488"/>
+  <rect class="p" x="880" y="68" width="224" height="488"/>
+  <text class="h" x="28" y="93">CALLER CHANNELS</text>
+  <text class="h" x="284" y="93">TWILIO EDGE</text>
+  <text class="h" x="564" y="93">YARDLINE · FASTAPI</text>
+  <text class="h" x="892" y="93">MODEL + STATE</text>
+
+  <!-- Callers -->
+  <rect class="b" x="28" y="108" width="200" height="58"/>
+  <text class="n" x="40" y="132">PSTN trucker phone</text>
+  <text class="s" x="40" y="150">Speech and DTMF keypad</text>
+  <rect class="b" x="28" y="180" width="200" height="58"/>
+  <text class="n" x="40" y="204">Browser WebRTC</text>
+  <text class="m" x="40" y="222">@twilio/voice-sdk</text>
+  <rect class="b" x="28" y="258" width="200" height="58" stroke-dasharray="5 3"/>
+  <text class="n" x="40" y="282">Swiss Dispatch Simulator</text>
+  <text class="s" x="40" y="300">Web console, zero keys</text>
+
+  <rect class="b" x="28" y="392" width="200" height="66"/>
+  <text class="n" x="40" y="417">Supervisor phone</text>
+  <text class="s" x="40" y="434">Hears the briefing first,</text>
+  <text class="s" x="40" y="448">then bridges to the driver</text>
+  <rect class="b" x="28" y="478" width="200" height="58"/>
+  <text class="n" x="40" y="502">Driver SMS</text>
+  <text class="s" x="40" y="520">Dispatch card per ticket revision</text>
+
+  <!-- Twilio edge -->
+  <rect class="b" x="284" y="108" width="224" height="160"/>
+  <text class="n" x="296" y="130">ConversationRelay</text>
+  <text class="m" x="296" y="150">en-US ⇄ es-US</text>
+  <text class="m" x="296" y="167">dtmfDetection="true"</text>
+  <text class="m" x="296" y="184">interruptible="true"</text>
+  <text class="m" x="296" y="201">reportInputDuring</text>
+  <text class="m" x="296" y="215">  AgentSpeech="any"</text>
+  <text class="s" x="296" y="238">Google Neural2 voices,</text>
+  <text class="s" x="296" y="253">telephony speech model</text>
+
+  <rect class="b" x="284" y="308" width="224" height="46" stroke="#15803d" style="stroke:#15803d"/>
+  <text class="n" x="296" y="328">HMAC-SHA1 verification</text>
+  <text class="m" x="296" y="345">X-Twilio-Signature</text>
+
+  <rect class="b" x="284" y="388" width="224" height="74" style="stroke:#e8541e"/>
+  <text class="m" x="296" y="408">&lt;Connect</text>
+  <text class="m" x="296" y="423"> action="/twiml/handoff"&gt;</text>
+  <text class="s" x="296" y="441">&lt;Dial&gt; + private supervisor</text>
+  <text class="s" x="296" y="454">whisper briefing</text>
+
+  <rect class="b" x="284" y="482" width="224" height="50" style="stroke:#15803d"/>
+  <text class="n" x="296" y="504">Twilio SMS API</text>
+  <text class="s" x="296" y="521">One send attempt per revision</text>
+
+  <!-- Orchestrator -->
+  <rect class="b" x="564" y="108" width="272" height="112"/>
+  <text class="m" x="576" y="128">POST /twiml/voice</text>
+  <text class="m" x="576" y="146">POST /twiml/handoff</text>
+  <text class="m" x="576" y="164">WSS  /ws/relay</text>
+  <text class="m" x="576" y="182">WSS  /ws/console/{sessionId}</text>
+  <text class="s" x="576" y="207">One worker. Call state lives in memory.</text>
+
+  <text class="h" x="564" y="244">6 AUDITED DISPATCH TOOLS</text>
+  <g class="b">
+    <rect x="564" y="254" width="272" height="30"/>
+    <rect x="564" y="290" width="272" height="30"/>
+    <rect x="564" y="326" width="272" height="30"/>
+    <rect x="564" y="362" width="272" height="30"/>
+    <rect x="564" y="410" width="272" height="34" style="stroke:#e8541e"/>
+    <rect x="564" y="490" width="272" height="34" style="stroke:#15803d"/>
+  </g>
+  <g class="m">
+    <text x="576" y="273">verify_driver</text>
+    <text x="576" y="309">lookup_unit_telemetry</text>
+    <text x="576" y="345">find_nearest_vendors</text>
+    <text x="576" y="381">create_or_update_dispatch</text>
+    <text x="576" y="431">escalate_warm_handoff</text>
+    <text x="576" y="511">send_sms_dispatch_card</text>
+  </g>
+  <text class="s" x="576" y="465">Python rules choose every tool.</text>
+  <text class="s" x="576" y="479">The model only rephrases server text.</text>
+
+  <!-- Model + state -->
+  <rect class="b" x="892" y="108" width="200" height="132"/>
+  <text class="n" x="904" y="131">Streaming LLM</text>
+  <text class="s" x="904" y="153">OpenAI</text>
+  <text class="s" x="904" y="169">Anthropic</text>
+  <text class="s" x="904" y="185">Gemini</text>
+  <text class="s" x="904" y="201">Zero-key mock</text>
+  <text class="s" x="904" y="226">Cancelled on barge-in</text>
+
+  <rect class="b" x="892" y="284" width="200" height="176"/>
+  <text class="n" x="904" y="308">SQLite (WAL)</text>
+  <text class="s" x="904" y="334">Salted caller hashes</text>
+  <text class="s" x="904" y="354">Atomic ticket revisions</text>
+  <text class="s" x="904" y="374">Tool audit log</text>
+  <text class="s" x="904" y="394">SMS log</text>
+  <text class="s" x="904" y="414">rate_limits</text>
+  <text class="s" x="904" y="434">Redacted transcripts</text>
+
+  <!-- Paths -->
+  <path class="o" d="M228 137H284" marker-end="url(#ao)"/>
+  <path class="o" d="M228 209H284" marker-end="url(#ao)"/>
+  <path class="o" d="M508 164H564" marker-start="url(#ao)" marker-end="url(#ao)"/>
+  <text class="w" x="536" y="156" text-anchor="middle">WSS</text>
+  <path class="k" d="M228 287H546V190H564" stroke-dasharray="6 4" marker-end="url(#ak)"/>
+  <text class="w" x="396" y="299" text-anchor="middle">SIMULATOR: DIRECT /ws/relay</text>
+  <path class="g" d="M508 331H536V206H564" marker-end="url(#ag)"/>
+  <path class="o" d="M564 427H508" marker-end="url(#ao)"/>
+  <path class="o" d="M284 425H228" marker-end="url(#ao)"/>
+  <path class="g" d="M564 507H508" marker-end="url(#ag)"/>
+  <path class="g" d="M284 507H228" marker-end="url(#ag)"/>
+  <path class="k" d="M836 164H892" marker-start="url(#ak)" marker-end="url(#ak)"/>
+  <path class="k" d="M836 372H892" marker-start="url(#ak)" marker-end="url(#ak)"/>
+
+  <!-- Legend -->
+  <path class="o" d="M24 578H56"/>
+  <text class="s" x="64" y="582">Live dispatch and handoff</text>
+  <path class="g" d="M240 578H272"/>
+  <text class="s" x="280" y="582">Verified requests and SMS</text>
+  <path class="k" d="M456 578H488"/>
+  <text class="s" x="496" y="582">Internal</text>
+  <path class="k" d="M576 578H608" stroke-dasharray="6 4"/>
+  <text class="s" x="616" y="582">Local simulator (rejected when signatures are enforced)</text>
+</svg>

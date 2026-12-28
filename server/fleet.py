@@ -1,0 +1,337 @@
+"""Fleet catalog, deterministic dispatch rules, and audited dispatch tools."""
+
+import hmac
+import json
+import re
+import time
+import unicodedata
+from dataclasses import dataclass, field
+
+from twilio.base.exceptions import TwilioException
+from requests import RequestException
+
+from .db import elapsed_ms, encode
+from .twilio_security import twilio_client, valid_e164
+
+UNITS = {
+    "UNIT-418": {
+        "unitId": "UNIT-418", "vehicle": "Volvo VNL 860", "driverName": "Marco Ruiz",
+        "cargo": "Cold-Chain Pharmaceuticals (-4°F · SLA Critical)", "reeferTempF": -4,
+        "slaPriority": "CRITICAL", "corridor": "I-80", "milepost": 142, "direction": "EB",
+    },
+    "UNIT-205": {
+        "unitId": "UNIT-205", "vehicle": "Freightliner Cascadia", "driverName": "Hannah Cho",
+        "cargo": "Dry Freight — Auto Parts", "reeferTempF": None, "slaPriority": "STANDARD",
+        "corridor": "I-80", "milepost": 156, "direction": "WB",
+    },
+}
+PINS = {"UNIT-418": "4812", "UNIT-205": "7390"}
+VENDORS = {
+    "VND-MILLER": {
+        "vendorId": "VND-MILLER", "name": "Miller Heavy Wrecker", "milepost": 130,
+        "services": ["tire", "tow", "mechanical"], "baseEtaMin": 42, "rating": 4.4,
+        "phone": "+1-308-555-0142",
+    },
+    "VND-PRAIRIE": {
+        "vendorId": "VND-PRAIRIE", "name": "Prairie Rapid Tire & Reefer", "milepost": 144,
+        "services": ["tire", "reefer", "battery"], "baseEtaMin": 16, "rating": 4.9,
+        "phone": "+1-308-555-0198",
+    },
+    "VND-APEX": {
+        "vendorId": "VND-APEX", "name": "Apex Cold-Chain Mobile Tech", "milepost": 152,
+        "services": ["reefer", "mechanical", "hazmat_escort"], "baseEtaMin": 22, "rating": 4.8,
+        "phone": "+1-308-555-0166",
+    },
+}
+VENDOR_LABELS = {"VND-MILLER": "Miller", "VND-PRAIRIE": "Prairie Rapid", "VND-APEX": "Apex"}
+
+
+def normalize(text):
+    return "".join(
+        char for char in unicodedata.normalize("NFKD", text.lower())
+        if not unicodedata.combining(char)
+    )
+
+
+LICENSE_FIELD = re.compile(r"\b(?:CDL|licen[cs]e|licencia|permiso de conducir)\b", re.I)
+
+
+def redact(text):
+    # License/CDL fields are never forwarded, even when their formatting is ambiguous.
+    text = LICENSE_FIELD.split(text, maxsplit=1)[0]
+    text = re.sub(r"(?<!\w)(?:\+?\d[ ().-]*){7,}\d?(?!\w)", "[redacted]", text)
+    text = re.sub(r"(?<!DSP-)(?<!\d)\d{4}(?!\d)", "[redacted]", text)
+    return re.sub(r"(?<!\d)(?:\d[ -]+){3}\d(?!\d)", "[redacted]", text)
+
+
+def protect_transcript(text):
+    """A separate store policy keeps recognized spoken PIN phrases out of logs."""
+    text = redact(text)
+    return re.sub(
+        r"\b(?:(?:zero|oh|one|two|three|four|five|six|seven|eight|nine|cero|uno|dos|tres|cuatro|"
+        r"cinco|seis|siete|ocho|nueve)[ ,.-]+){3}(?:zero|oh|one|two|three|four|five|six|seven|eight|"
+        r"nine|cero|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)\b",
+        "[redacted]", text, flags=re.I,
+    )
+
+
+def verify_driver(pin, unit_hint=None):
+    start = time.perf_counter()
+    result = {"verified": False, "driverName": None, "unitId": None, "piiRedacted": True}
+    if isinstance(pin, str) and re.fullmatch(r"[0-9]{4}", pin):
+        for unit_id, expected in PINS.items():
+            if hmac.compare_digest(pin, expected) and (not unit_hint or unit_hint == unit_id):
+                result.update(verified=True, unitId=unit_id, driverName=UNITS[unit_id]["driverName"])
+    return {**result, "latencyMs": elapsed_ms(start)}
+
+
+def lookup_unit_telemetry(unit_id):
+    start = time.perf_counter()
+    result = UNITS.get(unit_id)
+    if result is None:
+        return {"error": "unknown_unit", "latencyMs": elapsed_ms(start)}
+    alert = "Cold-chain SLA critical — prioritize temperature protection." if result["slaPriority"] == "CRITICAL" else None
+    return {**result, "slaAlert": alert, "latencyMs": elapsed_ms(start)}
+
+
+def find_nearest_vendors(milepost, issue_type=None):
+    start = time.perf_counter()
+    capabilities = set(issue_type.split("_and_")) if issue_type else set()
+    rows = []
+    for vendor in VENDORS.values():
+        distance = abs(vendor["milepost"] - milepost)
+        matches = capabilities.intersection(vendor["services"])
+        if capabilities and not matches:
+            continue
+        rows.append({
+            **vendor, "distanceMiles": distance, "liveEtaMin": vendor["baseEtaMin"] + round(distance * 1.4),
+            "matchedServices": sorted(matches), "fullMatch": capabilities == matches,
+        })
+    rows.sort(key=lambda vendor: (not vendor["fullMatch"], -len(vendor["matchedServices"]),
+                                  vendor["liveEtaMin"], -vendor["rating"], vendor["vendorId"]))
+    return {"vendors": rows, "latencyMs": elapsed_ms(start)}
+
+
+def create_or_update_dispatch(db, caller_hash, unit_id, milepost, direction, issue_type, vendor_id, priority):
+    start = time.perf_counter()
+    vendor = VENDORS[vendor_id]
+    fields = {
+        "unitId": unit_id, "corridor": UNITS[unit_id]["corridor"], "milepost": milepost,
+        "direction": direction, "issueType": issue_type, "vendorId": vendor_id,
+        "vendorName": vendor["name"], "priority": priority,
+        "etaMin": vendor["baseEtaMin"] + round(abs(vendor["milepost"] - milepost) * 1.4),
+    }
+    changes = []
+    with db.connection(write=True) as conn:
+        conn.execute("INSERT OR IGNORE INTO callers(caller_hash) VALUES (?)", (caller_hash,))
+        row = conn.execute("SELECT data_json FROM tickets WHERE caller_hash=?", (caller_hash,)).fetchone()
+        previous = json.loads(row[0]) if row else None
+        if previous:
+            ticket_id, rev = previous["ticketId"], previous["rev"]
+            for key in ("unitId", "corridor", "milepost", "direction", "issueType", "vendorId", "priority"):
+                if fields[key] == previous[key]:
+                    continue
+                if key == "vendorId":
+                    changes.append(f"vendor: {VENDOR_LABELS[previous[key]]} -> {VENDOR_LABELS[vendor_id]}")
+                else:
+                    changes.append(f"{key}: {previous[key]} -> {fields[key]}")
+            if not changes:
+                return {**previous, "changes": [], "changed": False, "latencyMs": elapsed_ms(start)}
+            rev += 1
+        else:
+            conn.execute("INSERT OR IGNORE INTO settings VALUES ('ticket_sequence', '8420')")
+            conn.execute("UPDATE settings SET value=CAST(value AS INTEGER) + 1 WHERE name='ticket_sequence'")
+            sequence = conn.execute("SELECT value FROM settings WHERE name='ticket_sequence'").fetchone()[0]
+            ticket_id, rev = f"DSP-{sequence}", 1
+        ticket = {"ticketId": ticket_id, "rev": rev, **fields}
+        conn.execute(
+            "INSERT INTO tickets(caller_hash, ticket_id, rev, data_json) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(caller_hash) DO UPDATE SET rev=excluded.rev, data_json=excluded.data_json,"
+            " updated_at=CURRENT_TIMESTAMP", (caller_hash, ticket_id, rev, encode(ticket)),
+        )
+        conn.execute(
+            "INSERT INTO ticket_revisions(caller_hash, ticket_id, rev, changes_json, snapshot_json)"
+            " VALUES (?, ?, ?, ?, ?)", (caller_hash, ticket_id, rev, encode(changes), encode(ticket)),
+        )
+    return {**ticket, "changes": changes, "changed": True, "latencyMs": elapsed_ms(start)}
+
+
+def send_sms_dispatch_card(db, caller_hash, ticket, to_number=None):
+    start = time.perf_counter()
+    body = (
+        f"YARDLINE {ticket['ticketId']} Rev {ticket['rev']} | {ticket['unitId']} | "
+        f"{ticket['corridor']} MP {ticket['milepost']} {ticket['direction']} | "
+        f"{ticket['issueType'].replace('_', ' ')} | {ticket['vendorName']} | "
+        f"ETA {ticket['etaMin']} min | {ticket['priority']}"
+    )
+    client, sender = twilio_client()
+    live = bool(client and valid_e164(to_number))
+    status = "sending" if live else "simulated_sms"
+    with db.connection(write=True) as conn:
+        inserted = conn.execute(
+            "INSERT OR IGNORE INTO sms_log(caller_hash, ticket_id, rev, body, status) VALUES (?, ?, ?, ?, ?)",
+            (caller_hash, ticket["ticketId"], ticket["rev"], body, status),
+        )
+        if not inserted.rowcount:
+            existing = conn.execute(
+                "SELECT body, status FROM sms_log WHERE ticket_id=? AND rev=?", (ticket["ticketId"], ticket["rev"]),
+            ).fetchone()
+            return {"body": existing["body"], "status": existing["status"], "latencyMs": elapsed_ms(start)}
+        row_id = inserted.lastrowid
+    if live:
+        try:
+            client.messages.create(to=to_number, from_=sender, body=body)
+            status = "sent"
+        except (TwilioException, RequestException):
+            status = "sms_failed"
+        with db.connection(write=True) as conn:
+            conn.execute(
+                "UPDATE sms_log SET status=? WHERE id=? AND ticket_id=? AND rev=?",
+                (status, row_id, ticket["ticketId"], ticket["rev"]),
+            )
+    return {"body": body, "status": status, "latencyMs": elapsed_ms(start)}
+
+
+@dataclass
+class DispatchState:
+    verified: bool = False
+    piiRedacted: bool = True
+    driverName: str | None = None
+    unitId: str | None = None
+    corridor: str = "I-80"
+    milepost: int = 142
+    direction: str = "EB"
+    issueType: str | None = None
+    language: str = "en-US"
+    interrupted: bool = False
+    locationReported: bool = False
+    toolCount: int = 0
+
+
+def escalate_warm_handoff(ticket, state, reason, severity):
+    start = time.perf_counter()
+    ticket = ticket or {}
+    packet = {
+        "ticketId": ticket.get("ticketId"), "rev": ticket.get("rev"), "unitId": state.unitId,
+        "driverName": state.driverName, "corridor": state.corridor, "milepost": state.milepost,
+        "direction": state.direction, "issueType": state.issueType, "vendorName": ticket.get("vendorName"),
+        "etaMin": ticket.get("etaMin"), "severity": severity, "reason": reason,
+        "toolCount": state.toolCount + 1,
+    }
+    location = (
+        f"{state.corridor} milepost {state.milepost} {state.direction}"
+        if ticket or state.verified or state.locationReported else "location unconfirmed"
+    )
+    unit = f"{state.unitId}, driver {state.driverName}" if state.verified else "Unverified unit"
+    issue = f" Issue: {state.issueType.replace('_', ' ')}." if state.issueType else ""
+    assignment = (
+        f" {ticket['ticketId']} revision {ticket['rev']}, {ticket['vendorName']}, "
+        f"ETA {ticket['etaMin']} minutes at milepost {ticket['milepost']}."
+        if ticket else ""
+    )
+    packet["summary"] = f"{severity}: {reason}. {unit}, {location}.{issue}{assignment}"
+    return {"handoffPacket": packet, "latencyMs": elapsed_ms(start)}
+
+
+SPANISH = r"\b(hola|llanta|milla|espanol|ayuda|emergencia|refrigerador|grua|cambiar|fuga|fuego)\b"
+ISSUES = {
+    "reefer": r"\b(reefer|compressor|refrigerador|refrigeracion|refrigeration)\b",
+    "tire": r"\b(tires?|tyres?|flat|blowout|llantas?|neumatico)\b",
+    "tow": r"\b(tow|towing|wrecker|grua)\b",
+    "mechanical": r"\b(mechanical|engine|motor|mecanico)\b",
+    "battery": r"\b(battery|bateria)\b",
+}
+EMERGENCIES = {
+    "Hazmat incident": r"\b(hazmat|hazardous materials)\b",
+    "Reported leak": r"\b(leak|leaking|fuga)\b",
+    "Reported fire or smoke": r"\b(fire|smoke|fuego|humo)\b",
+    "Reported injury": r"\b(injur(?:y|ed|ies)|herid[oa]s?)\b",
+    "Reported emergency": r"\b(emergency|emergencia)\b",
+}
+SPOKEN_DIGITS = (
+    "zero oh cero", "one uno", "two dos", "three tres", "four cuatro", "five cinco",
+    "six seis", "seven siete", "eight ocho", "nine nueve",
+)
+DIGITS = {word: str(digit) for digit, names in enumerate(SPOKEN_DIGITS) for word in names.split()}
+DIGIT_PHRASE = re.compile(r"\b(" + "|".join(DIGITS) + r")\b")
+
+
+def extract_pin(text, dtmf):
+    if dtmf is not None:
+        return dtmf
+    # A number inside a license disclosure must not become an authentication attempt.
+    text = normalize(LICENSE_FIELD.split(text, maxsplit=1)[0])
+    words = "|".join(DIGITS)
+    spoken = re.search(rf"\b(?:(?:{words})[ ,.-]+){{3}}(?:{words})\b", text)
+    if spoken:
+        return "".join(DIGITS[match[0]] for match in DIGIT_PHRASE.finditer(spoken[0]))
+    compact = DIGIT_PHRASE.sub(lambda match: DIGITS[match[0]], text)
+    groups = re.finditer(r"(?<!\w)[0-9]+(?:[ .-]+[0-9]+)*(?!\w)", compact)
+    for group in groups:
+        pin = re.sub(r"\D", "", group[0])
+        if len(pin) == 4:
+            return pin
+    return None
+
+
+
+@dataclass
+class TurnPlan:
+    language: str
+    pin: str | None = field(default=None, repr=False)
+    unit_hint: str | None = None
+    milepost: int | None = None
+    direction: str | None = None
+    issue: str | None = None
+    additive_issue: bool = False
+    vendor_id: str | None = None
+    faster: bool = False
+    switch_vendor: bool = False
+    amendment: bool = False
+    handoff_reason: str | None = None
+    severity: str | None = None
+
+
+def plan_turn(text, state, *, dtmf=None):
+    normalized = normalize(text)
+    language = state.language
+    if re.search(r"\benglish\b", normalized):
+        language = "en-US"
+    elif re.search(SPANISH, normalized):
+        language = "es-US"
+    unit_match = re.search(r"\b(?:unit|unidad)[ -]*(418|205)\b", normalized)
+    location_text = normalize(redact(text))
+    locations = list(re.finditer(r"\b(?:mile\s*(?:post|marker)?|milla|mp)\s*[-#:]?\s*([0-9]{1,3})\b", location_text))
+    if not locations:
+        locations = list(re.finditer(r"\b(1[2-6][0-9]|170)\b", location_text))
+    milepost = int(locations[-1][1]) if locations else None
+    directions = list(re.finditer(r"\b(east\s*bound|eb|este|west\s*bound|wb|oeste)\b", normalized))
+    direction = None
+    if directions:
+        direction = "EB" if directions[-1][0] in {"eastbound", "east bound", "eb", "este"} else "WB"
+    found = {issue for issue, pattern in ISSUES.items() if re.search(pattern, normalized)}
+    add_issue = re.search(r"\b(too|also|as well|tambien|ademas)\b|\b(?:and|y)\s+(?:the\s+|el\s+|la\s+)?(?:reefer|llanta|tire|refrigerador)\b", normalized)
+    vendor_matches = list(re.finditer(r"\b(miller|prairie|apex)\b", normalized))
+    vendor_id = f"VND-{vendor_matches[-1][0].upper()}" if vendor_matches else None
+    if vendor_matches:
+        # A vendor's name can itself contain a capability, such as "Prairie Rapid Tire & Reefer".
+        name = normalize(VENDORS[vendor_id]["name"])
+        outside_name = normalized.replace(name, "")
+        if outside_name != normalized:
+            found = {item for item, pattern in ISSUES.items() if re.search(pattern, outside_name)}
+    issue = "_and_".join(sorted(found)) or None
+    severity, reason = None, None
+    for label, pattern in EMERGENCIES.items():
+        if re.search(pattern, normalized):
+            severity, reason = "EMERGENCY", label
+            break
+    if not reason and re.search(r"\b(supervisor|human|dispatcher|escalate|operador|persona)\b", normalized):
+        severity, reason = "URGENT", "Requested a human dispatcher"
+    return TurnPlan(
+        language=language, pin=extract_pin(text, dtmf), unit_hint=f"UNIT-{unit_match[1]}" if unit_match else None,
+        milepost=milepost, direction=direction, issue=issue, additive_issue=bool(add_issue), vendor_id=vendor_id,
+        faster=bool(re.search(r"\b(faster|fastest|quicker|rapido|rapida)\b", normalized)),
+        switch_vendor=bool(re.search(r"\b(switch vendor|change vendor|another vendor|cambiar de proveedor)\b", normalized)),
+        amendment=bool(re.search(r"\b(scratch that|actually|wait|change|switch vendor|cambiar|en realidad)\b", normalized)),
+        handoff_reason=reason, severity=severity,
+    )

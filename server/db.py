@@ -1,0 +1,214 @@
+"""SQLite persistence shared by the relay and HTTP endpoints."""
+
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS callers (
+    caller_hash TEXT PRIMARY KEY, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS tickets (
+    caller_hash TEXT PRIMARY KEY REFERENCES callers(caller_hash),
+    ticket_id TEXT NOT NULL UNIQUE, rev INTEGER NOT NULL,
+    data_json TEXT NOT NULL, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS ticket_revisions (
+    id INTEGER PRIMARY KEY, caller_hash TEXT NOT NULL, ticket_id TEXT NOT NULL,
+    rev INTEGER NOT NULL, changes_json TEXT NOT NULL, snapshot_json TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(ticket_id, rev)
+);
+CREATE TABLE IF NOT EXISTS tool_calls (
+    id INTEGER PRIMARY KEY, caller_hash TEXT NOT NULL, call_sid TEXT NOT NULL, name TEXT NOT NULL,
+    args_json TEXT NOT NULL, result_json TEXT NOT NULL, status TEXT NOT NULL,
+    latency_ms INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS sms_log (
+    id INTEGER PRIMARY KEY, caller_hash TEXT NOT NULL, ticket_id TEXT NOT NULL,
+    rev INTEGER NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(ticket_id, rev)
+);
+CREATE TABLE IF NOT EXISTS transcripts (
+    id INTEGER PRIMARY KEY, caller_hash TEXT NOT NULL, call_sid TEXT NOT NULL,
+    turn_index INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL,
+    interrupted_tail TEXT NOT NULL DEFAULT '', language TEXT NOT NULL,
+    latency_ms INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(caller_hash, call_sid, turn_index)
+);
+CREATE TABLE IF NOT EXISTS protocol_events (
+    id INTEGER PRIMARY KEY, caller_hash TEXT NOT NULL, call_sid TEXT NOT NULL,
+    type TEXT NOT NULL, data_json TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS handoff_briefings (
+    id TEXT PRIMARY KEY, summary TEXT NOT NULL, expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rate_limits (
+    id INTEGER PRIMARY KEY, ip_hash TEXT NOT NULL, destination_hash TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tool_calls_call ON tool_calls(caller_hash, call_sid, id);
+CREATE INDEX IF NOT EXISTS protocol_events_call ON protocol_events(caller_hash, call_sid, id);
+CREATE INDEX IF NOT EXISTS rate_limits_age ON rate_limits(created_at);
+CREATE INDEX IF NOT EXISTS sms_caller ON sms_log(caller_hash, id);
+"""
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def elapsed_ms(start):
+    return round((time.perf_counter() - start) * 1000)
+
+
+class Database:
+    def __init__(self, path=None):
+        self.path = Path(path or os.getenv("YARDLINE_DB_PATH", ".cache/yardline.sqlite"))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Create new databases with owner-only permissions.
+        self.path.touch(mode=0o600, exist_ok=True)
+        with self.connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(SCHEMA)
+            conn.execute("INSERT OR IGNORE INTO settings VALUES ('caller_salt', ?)", (secrets.token_hex(32),))
+            self.salt = conn.execute("SELECT value FROM settings WHERE name='caller_salt'").fetchone()[0]
+
+    @contextmanager
+    def connection(self, *, write=False):
+        conn = sqlite3.connect(self.path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def caller_hash(self, identity):
+        return hashlib.sha256(f"{self.salt}:caller:{identity}".encode()).hexdigest()
+
+    def ticket(self, caller_hash):
+        with self.connection() as conn:
+            row = conn.execute("SELECT data_json FROM tickets WHERE caller_hash=?", (caller_hash,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def log_tool(self, caller_hash, call_sid, name, args, result, status, latency_ms):
+        with self.connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO tool_calls(caller_hash, call_sid, name, args_json, result_json, status, latency_ms)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (caller_hash, call_sid, name, encode(args), encode(result), status, latency_ms),
+            )
+
+    def transcript(self, caller_hash, call_sid, index, role, text, language, latency=None):
+        with self.connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO transcripts(caller_hash, call_sid, turn_index, role, text, language, latency_ms)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (caller_hash, call_sid, index, role, text, language, latency),
+            )
+
+    def update_transcript(self, caller_hash, call_sid, index, text, tail="", latency=None):
+        with self.connection(write=True) as conn:
+            conn.execute(
+                "UPDATE transcripts SET text=?, interrupted_tail=?, latency_ms=COALESCE(?, latency_ms)"
+                " WHERE caller_hash=? AND call_sid=? AND turn_index=?",
+                (text, tail, latency, caller_hash, call_sid, index),
+            )
+
+    def event(self, caller_hash, call_sid, kind, **data):
+        with self.connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO protocol_events(caller_hash, call_sid, type, data_json) VALUES (?, ?, ?, ?)",
+                (caller_hash, call_sid, kind, encode(data)),
+            )
+
+    def dashboard(self, caller_hash, call_sid):
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            ticket = conn.execute("SELECT data_json FROM tickets WHERE caller_hash=?", (caller_hash,)).fetchone()
+            revisions = conn.execute(
+                "SELECT ticket_id, rev, changes_json, snapshot_json, created_at FROM ticket_revisions"
+                " WHERE caller_hash=? ORDER BY rev", (caller_hash,),
+            ).fetchall()
+            sms = conn.execute(
+                "SELECT ticket_id, rev, body, status, created_at FROM sms_log WHERE caller_hash=? ORDER BY id",
+                (caller_hash,),
+            ).fetchall()
+            tools = conn.execute(
+                "SELECT name, args_json, result_json, status, latency_ms, created_at FROM tool_calls"
+                " WHERE caller_hash=? AND call_sid=? ORDER BY id", (caller_hash, call_sid),
+            ).fetchall()
+            transcripts = conn.execute(
+                "SELECT turn_index, role, text, interrupted_tail, language, latency_ms, created_at FROM transcripts"
+                " WHERE caller_hash=? AND call_sid=? ORDER BY turn_index", (caller_hash, call_sid),
+            ).fetchall()
+            events = conn.execute(
+                "SELECT type, data_json, created_at FROM protocol_events"
+                " WHERE caller_hash=? AND call_sid=? ORDER BY id", (caller_hash, call_sid),
+            ).fetchall()
+
+        def serialize(rows):
+            records = []
+            for row in rows:
+                record = {}
+                for key in row.keys():
+                    first, *rest = key.removesuffix("_json").split("_")
+                    name = first + "".join(piece.title() for piece in rest)
+                    record[name] = json.loads(row[key]) if key.endswith("_json") else row[key]
+                records.append(record)
+            return records
+
+        return {
+            "activeTicket": json.loads(ticket[0]) if ticket else None,
+            "revisions": serialize(revisions), "smsLog": serialize(sms),
+            "toolCalls": serialize(tools), "transcripts": serialize(transcripts),
+            "protocolEvents": serialize(events),
+        }
+
+    def save_briefing(self, summary):
+        reference = secrets.token_hex(24)
+        now = time.time()
+        with self.connection(write=True) as conn:
+            conn.execute("DELETE FROM handoff_briefings WHERE expires_at <= ?", (now,))
+            conn.execute("INSERT INTO handoff_briefings VALUES (?, ?, ?)", (reference, summary, now + 300))
+        return reference
+
+    def handoff_briefing(self, reference):
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT summary FROM handoff_briefings WHERE id=? AND expires_at > ?",
+                (reference, time.time()),
+            ).fetchone()
+        return row["summary"] if row else None
+
+    def reset_caller(self, caller_hash):
+        with self.connection(write=True) as conn:
+            for table in ("tickets", "ticket_revisions", "tool_calls", "sms_log", "transcripts", "protocol_events", "callers"):
+                conn.execute(f"DELETE FROM {table} WHERE caller_hash=?", (caller_hash,))
+
+    def allow_outbound(self, ip, destination, limit, *, window=3600):
+        ip_hash = hashlib.sha256(f"{self.salt}:ip:{ip}".encode()).hexdigest()
+        destination_hash = self.caller_hash(destination)
+        with self.connection(write=True) as conn:
+            now = time.time()
+            conn.execute("DELETE FROM rate_limits WHERE created_at <= ?", (now - window,))
+            ip_count, destination_count = conn.execute(
+                "SELECT COUNT(CASE WHEN ip_hash=? THEN 1 END), COUNT(CASE WHEN destination_hash=? THEN 1 END)"
+                " FROM rate_limits", (ip_hash, destination_hash),
+            ).fetchone()
+            if max(ip_count, destination_count) >= limit:
+                return False
+            conn.execute(
+                "INSERT INTO rate_limits(ip_hash, destination_hash, created_at) VALUES (?, ?, ?)",
+                (ip_hash, destination_hash, now),
+            )
+            return True
