@@ -5,6 +5,8 @@ import type { AudioPhase } from '../types';
 import { dtmfFrequencies } from '../voice';
 import { lockSecondsLeft } from '../format';
 import { unitTitle } from '../mapScene';
+import { SHIFTS } from '../lib/shifts';
+import { formatReading } from '../lib/workOrder';
 
 const PIN_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'];
 const WAVE_BARS = 34;
@@ -76,7 +78,7 @@ function PinDrawer({ ctl }: { ctl: DispatchController }) {
             </span>
           ) : (
             <span className="pin-note">
-              Not verified · demo PIN <span className="mono">4812</span>
+              Not verified · demo PIN <span className="mono">{SHIFTS[ctl.shift].pin}</span>
               {triesLeft < 5 ? ` · ${triesLeft} ${triesLeft === 1 ? 'try' : 'tries'} left` : ''}
             </span>
           )}
@@ -116,14 +118,14 @@ function PinDrawer({ ctl }: { ctl: DispatchController }) {
 function VerifiedBadge({ ctl }: { ctl: DispatchController }) {
   const unit = ctl.snapshot?.unit ?? null;
   const state = ctl.snapshot?.state;
-  const reefer = unit?.reeferTempF;
+  const reefer = state?.reeferTempF ?? unit?.reeferTempF;
   return (
     <div className="verified">
       <ShieldCheck size={16} className="verified-icon" />
       <div className="verified-copy">
         <span className="verified-name">
           {unit?.driverName ?? state?.driverName ?? 'Driver'} · {unitTitle(unit?.unitId ?? state?.unitId)}
-          {reefer !== null && reefer !== undefined ? ` · Reefer ${reefer < 0 ? '−' : ''}${Math.abs(reefer)}°F` : ''}
+          {reefer !== null && reefer !== undefined ? ` · Reefer ${formatReading(reefer)}` : ''}
         </span>
         <span className="verified-note">
           PIN verified{unit?.truckModel ? ` · ${unit.truckModel}` : ''}

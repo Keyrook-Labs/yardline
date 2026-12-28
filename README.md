@@ -6,7 +6,9 @@ Hands-free fleet and roadside dispatch over the phone, built on Twilio Conversat
 
 A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a roadside vendor, opens a ticket and texts a dispatch card. The driver can interrupt with a correction in English or Spanish, and an emergency goes to a supervisor who hears a private briefing first.
 
-![End of the guided replay: supervisor whisper brief, revision 2 work order, and the truck relocated from milepost 142 to 146 on I-80](docs/screenshot-console.png)
+![End of the guided replay: supervisor whisper brief, revision 2 work order, 4-step workflow ribbon, SLA timer, and the truck relocated from milepost 142 to 146 on I-80](docs/screenshot-console.png)
+
+![Printable A4 Fleet Breakdown Dispatch Work Order for UNIT-205 (Elena Morales, I-80 MP 184 WB, +38°F -> +42°F reefer alarm, ThermoKing swap, and bilingual English/Spanish call summary)](docs/screenshot-workorder.png)
 
 ![Yardline Architecture](docs/architecture.svg)
 
@@ -23,12 +25,11 @@ python3 -m venv .venv
 
 Open <http://localhost:8092>. You don't need a `.env` file: the LLM runs as a mock and SMS is simulated.
 
-**Quick look:** open <http://localhost:8092/?demo=1>, or click **Demo Call** in the top bar. A guided call of about 30 seconds plays over the real `/ws/relay` simulator, in a fresh session that leaves yours alone:
+**Quick look:** open <http://localhost:8092/?demo=1> (`UNIT-418`), <http://localhost:8092/?demo=2> (`UNIT-205`), or use the **Unit 418 / Unit 205** shift switcher and **Demo Call** in the top bar. Each guided call plays over the real `/ws/relay` simulator in a fresh session that leaves yours alone:
 
-1. The line rings, and PIN `4812` verifies UNIT-418 (cold chain, -4°F, critical SLA).
-2. A blown steer tire at milepost 142 opens revision 1 with an SMS card.
-3. The driver barges in, in Spanish: milepost 146, and the reefer too. The unheard words are struck through, revision 2 swaps to a reefer-capable vendor, and the map moves the truck.
-4. Smoke brings up the Supervisor Whisper Brief and the warm transfer packet.
+1. **Unit 418 (`?demo=1`, PIN `4812`, 60-min SLA):** Marco Ruiz reports a blown steer tire at I-80 MP 142 EB, then barges in speaking Spanish to move to MP 146 and add a reefer fault (Rev 2 vendor swap + map relocation) before compressor smoke triggers the Supervisor Whisper Brief.
+2. **Unit 205 (`?demo=2`, PIN `7390`, 45-min cold-chain SLA):** Elena Morales calls in Spanish from I-80 MP 184 WB near Gothenburg, NE with a `+38°F` reefer compressor alarm on Fresh Dairy & Produce. A mid-sentence barge-in escalates cargo temperature to `+42°F` (above the `40°F` threshold), swapping from `Sandhills Road & Tire` to certified **`Platte Valley ThermoKing Mobile`** (`PO-8422-2`) with live SLA margin tracking.
+3. **Dispatch Work Order & 4-Step Ribbon:** Click **Work order** in the top bar at any time to open the A4-printable physical ticket (with tilted keypad PIN stamp, PO authorization, SLA margin, revision log, and side-by-side English + Spanish call summary) or **Copy brief** for Slack/SMS handoff.
 
 **Stop demo** ends it. Ring, keypad tones and chime play only after you have clicked or pressed a key, so a `?demo=1` page load is silent until then; the bell button mutes them. The browser's OS voice stays off. A server that enforces Twilio signatures rejects the simulator, so the button is disabled there.
 
@@ -41,7 +42,7 @@ To drive the call yourself:
 
 For frontend development, keep the server on 8092 and run `cd web && npm run dev` (port 5175).
 
-Demo drivers: PIN `4812` is UNIT-418 (cold chain, -4°F, critical SLA). PIN `7390` is UNIT-205 (dry freight).
+Demo drivers: PIN `4812` is UNIT-418 (Marco Ruiz, Volvo VNL 860, cold-chain pharmaceuticals `-4°F`, 60-min critical SLA, I-80 MP 120–170). PIN `7390` is UNIT-205 (Elena Morales, Freightliner Cascadia, perishable dairy & produce `+38°F` reefer alarm, 45-min critical SLA, Spanish-first, I-80 MP 171–200).
 
 ## Twilio setup
 
@@ -62,7 +63,7 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 
 ## Tests
 
-171 tests: 64 pytest and 107 Vitest.
+220 tests: 85 pytest and 135 Vitest.
 
 ```sh
 .venv/bin/pytest -q

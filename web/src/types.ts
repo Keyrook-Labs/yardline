@@ -34,6 +34,13 @@ export interface CallState {
   pinAttemptsRemaining: number;
   /** Epoch seconds when a PIN lockout ends; null when not locked. */
   pinLockedUntil: number | null;
+  /** How the PIN arrived, and when it verified (epoch seconds). */
+  pinMethod: 'keypad' | 'voice' | null;
+  verifiedAt: number | null;
+  /** The driver named a milepost on this call. */
+  locationReported: boolean;
+  /** Latest reefer reading in °F, from telematics or the driver. */
+  reeferTempF: number | null;
 }
 
 export interface FleetUnit {
@@ -42,6 +49,7 @@ export interface FleetUnit {
   driverName: string;
   cargo: string;
   reeferTempF: number | null;
+  reeferAlarm: boolean;
   slaPriority: SlaPriority;
   corridor: string;
   milepost: number;
@@ -75,6 +83,12 @@ export interface DispatchTicket {
   etaMin: number;
   priority: string;
   status: string;
+  poNumber: string | null;
+  slaMinutes: number | null;
+  /** Epoch seconds: first booking (starts the SLA clock) and latest booking. */
+  openedAt: number | null;
+  dispatchedAt: number | null;
+  reeferTempF: number | null;
 }
 
 export interface TicketRevision {
@@ -83,6 +97,8 @@ export interface TicketRevision {
   rev: number;
   changes: string[];
   createdAt: string;
+  /** The ticket as it stood after this revision. */
+  snapshot: DispatchTicket | null;
 }
 
 export interface SmsRecord {
@@ -137,6 +153,7 @@ export interface HandoffPacket {
   reason: string;
   summary: string;
   toolCount: number;
+  reeferTempF: number | null;
 }
 
 export interface LatencyStats {
@@ -161,6 +178,12 @@ export interface StateSnapshot {
   latency: LatencyStats;
   /** The call's relay socket passed X-Twilio-Signature verification. */
   hmacVerified: boolean;
+}
+
+/** One demo shift as `/api/shifts` describes it. */
+export interface ShiftInfo {
+  unit: FleetUnit;
+  vendors: Vendor[];
 }
 
 export interface TwilioTokenResponse {
@@ -188,7 +211,7 @@ export type ConsoleMessage =
 export interface RelaySetupFrame {
   type: 'setup';
   callSid: string;
-  customParameters: { sessionId: string };
+  customParameters: { sessionId: string; language?: LanguageCode };
 }
 export interface RelayPromptFrame {
   type: 'prompt';

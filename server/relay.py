@@ -14,9 +14,10 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from .db import elapsed_ms, encode
 from .fleet import (
-    PIN_LOCKOUT_SECONDS, PIN_MAX_ATTEMPTS, DispatchState, create_or_update_dispatch,
-    escalate_warm_handoff, find_nearest_vendors, lookup_unit_telemetry, merge_issues, plan_turn,
-    protect_transcript, send_sms_dispatch_card, spoken_unit, verify_driver,
+    COVERAGE, PIN_LOCKOUT_SECONDS, PIN_MAX_ATTEMPTS, REEFER_LIMIT_F, REEFER_SPECIALIST, DispatchState,
+    cold_chain_breach, create_or_update_dispatch, escalate_warm_handoff, find_nearest_vendors,
+    lookup_unit_telemetry, merge_issues, plan_turn, protect_transcript, send_sms_dispatch_card, spoken_unit,
+    verify_driver,
 )
 from .llm import StreamingLLM
 from .twilio_security import CONSOLE_SUBPROTOCOL, valid_e164, valid_session_id
@@ -47,6 +48,8 @@ class Call:
     latency: dict = field(default_factory=dict)
     transcript: list = field(default_factory=list)
     hint: str | None = None
+    # The caller's setup frame named a language, so the driver profile must not override it.
+    language_requested: bool = False
     digits: str = field(default="", repr=False)
     pending: dict = field(default_factory=dict)
     task: asyncio.Task | None = field(default=None, repr=False)
@@ -199,6 +202,21 @@ class Relay:
         self.hub.publish_call(call)
         return result
 
+    async def send_language(self, call):
+        language = call.state.language
+        await call.ws.send_json({"type": "language", "ttsLanguage": language, "transcriptionLanguage": language})
+        self.event(call, "language", language=language, ttsLanguage=language, transcriptionLanguage=language)
+
+    async def set_language(self, call, language):
+        if call.state.language != language:
+            call.state.language = language
+            await self.send_language(call)
+
+    async def greet(self, call):
+        if call.state.language != "en-US":
+            await self.send_language(call)
+        await self.speak(call, GREETINGS[call.state.language], time.perf_counter(), deterministic=True)
+
     def append(self, call, role, text, latency=None):
         index = len(call.transcript)
         self.db.transcript(call.caller_hash, call.call_sid, index, role, text, call.state.language, latency)
@@ -210,11 +228,13 @@ class Relay:
         first = True
         entry = None
         previous = None
+        frames = 0
         # Keep a single token of lookahead so the final spoken token carries last=true.
         async with aclosing(self.llm.stream(text, call.state.language, deterministic=deterministic)) as stream:
             async def send(token, last):
-                nonlocal first, entry
+                nonlocal first, entry, frames
                 await call.ws.send_json({"type": "text", "token": token, "last": last})
+                frames += 1
                 if first:
                     latency = elapsed_ms(started)
                     call.latency["firstTokenMs"] = latency
@@ -232,6 +252,7 @@ class Relay:
                 previous = token
             if previous is not None:
                 await send(previous, True)
+                self.event(call, "text", token=entry["text"], last=True, frames=frames)
 
     async def cancel(self, call):
         if call.task:
@@ -245,6 +266,9 @@ class Relay:
         if not isinstance(heard, str):
             return
         heard = heard[:8192]
+        duration = frame.get("durationUntilInterruptMs")
+        self.event(call, "interrupt", utteranceUntilInterrupt=protect_transcript(heard),
+                   durationUntilInterruptMs=duration if type(duration) is int else None)
         candidates = [entry for entry in reversed(call.transcript) if entry["role"] == "assistant"]
         entry = next((entry for entry in candidates if heard and entry["text"].startswith(heard)), None)
         if entry is None and candidates:
@@ -283,21 +307,11 @@ class Relay:
         started = time.perf_counter()
         state = call.state
         plan = plan_turn(text, state, dtmf=dtmf)
-        spanish = plan.language == "es-US"
-        if state.language != plan.language:
-            state.language = plan.language
-            await call.ws.send_json({
-                "type": "language", "ttsLanguage": plan.language, "transcriptionLanguage": plan.language,
-            })
-            self.event(call, "language", language=plan.language)
+        await self.set_language(call, plan.language)
+        spanish = state.language == "es-US"
         self.append(call, "user", "[DTMF PIN]" if dtmf is not None else protect_transcript(text))
         call.latency = {}
         self.hub.publish_call(call)
-
-        prefix = ""
-        if state.interrupted:
-            prefix = "Me interrumpió. Ajusto el reporte. " if spanish else "You cut me off. I'll adjust the report. "
-            state.interrupted = False
 
         if plan.unit_hint:
             call.hint = plan.unit_hint
@@ -320,6 +334,15 @@ class Relay:
                 state.milepost, state.direction = call.unit["milepost"], call.unit["direction"]
                 state.corridor = call.unit["corridor"]
                 state.issueType = None
+                state.pinMethod = "voice" if dtmf is None else "keypad"
+                state.verifiedAt = int(self.clock())
+                state.reeferTempF = call.unit["reeferTempF"] if call.unit["reeferAlarm"] else None
+                state.reeferTech = False
+                # A keypad PIN says nothing about language. Use the profile unless the caller has spoken.
+                spoke = any(entry["role"] == "user" and entry["text"] != "[DTMF PIN]" for entry in call.transcript)
+                if dtmf is not None and not call.language_requested and not spoke:
+                    await self.set_language(call, call.unit["language"])
+                    spanish = state.language == "es-US"
             else:
                 pin_failed = True
                 if not state.verified:
@@ -327,10 +350,16 @@ class Relay:
                 if pin_locked:
                     self.event(call, "pin_locked", retryAfterSec=pin_locked)
 
+        prefix = ""
+        if state.interrupted:
+            prefix = "Me interrumpió. Ajusto el reporte. " if spanish else "You cut me off. I'll adjust the report. "
+            state.interrupted = False
+
         stored = self.db.ticket(call.caller_hash)
         ticket = stored if state.verified and stored and stored["unitId"] == state.unitId else None
         if verified_now and ticket:
             state.milepost, state.direction, state.issueType = ticket["milepost"], ticket["direction"], ticket["issueType"]
+            state.reeferTempF = ticket.get("reeferTempF", state.reeferTempF)
 
         issue = plan.issue
         # An escalation adds to the known fault: smoke from the reefer keeps the blown tire on record.
@@ -339,6 +368,7 @@ class Relay:
         corrections = {
             "milepost": plan.milepost, "direction": plan.direction, "issueType": issue,
             "vendorId": plan.vendor_id, "faster": plan.faster or None, "switchVendor": plan.switch_vendor or None,
+            "reeferTempF": plan.reefer_temp, "reeferTech": plan.reefer_tech or None,
         }
         call.pending.update({key: value for key, value in corrections.items() if value is not None})
         changes = call.pending.copy()
@@ -347,6 +377,8 @@ class Relay:
             state.locationReported = True
         state.direction = changes.get("direction", state.direction)
         state.issueType = changes.get("issueType", state.issueType)
+        state.reeferTempF = changes.get("reeferTempF", state.reeferTempF)
+        state.reeferTech = changes.get("reeferTech", state.reeferTech)
 
         if plan.handoff_reason:
             packet = self.tool(call, "escalate_warm_handoff", {
@@ -392,6 +424,15 @@ class Relay:
                     f"Unidad {unit} verificada. Su reporte {ticket['ticketId']} sigue en la revisión {ticket['rev']}."
                     if spanish else f"Unit {unit} verified. Your dispatch {ticket['ticketId']} is still on revision {ticket['rev']}."
                 )
+            elif call.unit["reeferAlarm"]:
+                degrees = call.unit["reeferTempF"]
+                response = (
+                    f"Unidad {unit} verificada. La telemetría marca una alarma del refrigerador a {degrees} grados. "
+                    "¿Qué pasó y en qué milla está?"
+                    if spanish else
+                    f"Unit {unit} verified. Telemetry shows a reefer alarm at {degrees} degrees. "
+                    "What happened, and at which milepost?"
+                )
             else:
                 response = (
                     f"Unidad {unit} verificada. ¿Qué problema tiene?"
@@ -407,21 +448,32 @@ class Relay:
 
     async def dispatch(self, call, old, changes, spanish):
         state = call.state
-        if not 120 <= state.milepost <= 170:
+        start, end = COVERAGE
+        if not start <= state.milepost <= end:
             return (
-                "Esa milla está fuera del tramo 120 a 170. ¿Puede confirmar su ubicación?"
-                if spanish else "That milepost is outside the 120 to 170 corridor. Can you confirm your location?"
+                f"Esa milla está fuera del tramo {start} a {end}. ¿Puede confirmar su ubicación?"
+                if spanish else f"That milepost is outside the {start} to {end} corridor. Can you confirm your location?"
             )
         args = {"milepost": state.milepost, "issueType": state.issueType}
         ranked = self.tool(call, "find_nearest_vendors", args, lambda: find_nearest_vendors(state.milepost, state.issueType))
-        matches = {vendor["vendorId"]: vendor for vendor in ranked["vendors"] if vendor["fullMatch"]}
-        if not matches:
+        full = {vendor["vendorId"]: vendor for vendor in ranked["vendors"] if vendor["fullMatch"]}
+        if not full:
             return (
                 "Ningún proveedor cubre todos esos servicios. Pida un supervisor para coordinar la asistencia."
                 if spanish else "No vendor covers all those services. Ask for a supervisor to coordinate assistance."
             )
         requested = changes.get("vendorId")
+        breach = cold_chain_breach(state.reeferTempF) and "reefer" in state.issueType.split("_and_")
+        certified = {key: vendor for key, vendor in full.items() if REEFER_SPECIALIST in vendor["services"]}
+        # Warm cargo only goes to a certified technician. A spoken request for one also narrows the choice.
+        matches = certified if certified and (breach or state.reeferTech and not requested) else full
         if requested and requested not in matches:
+            if requested in full:
+                return (
+                    f"Con la carga a {REEFER_LIMIT_F} grados o más solo envío un técnico certificado de refrigeración."
+                    if spanish else
+                    f"With cargo at {REEFER_LIMIT_F} degrees or more I only send a certified reefer technician."
+                )
             return (
                 "Ese proveedor no cubre todos los servicios. ¿Elijo el proveedor compatible más rápido?"
                 if spanish else "That vendor doesn't cover all the services. Should I choose the fastest compatible vendor?"
@@ -444,9 +496,11 @@ class Relay:
             "unitId": state.unitId, "milepost": state.milepost, "direction": state.direction,
             "issueType": state.issueType, "vendorId": selected, "priority": unit["slaPriority"],
         }
+        if state.reeferTempF is not None:
+            tool_args["reeferTempF"] = state.reeferTempF
         ticket = self.tool(call, "create_or_update_dispatch", tool_args, lambda: create_or_update_dispatch(
             self.db, call.caller_hash, state.unitId, state.milepost, state.direction,
-            state.issueType, selected, unit["slaPriority"],
+            state.issueType, selected, unit["slaPriority"], reefer_temp=state.reeferTempF,
         ))
         if ticket["changed"]:
             call.sms_task = asyncio.create_task(self.log_sms(call, ticket, call.sms_task))
@@ -463,9 +517,17 @@ class Relay:
         identifier = f"{ticket['ticketId']}, {'revisión' if spanish else 'revision'} {ticket['rev']}"
         location = f"{state.corridor}, {'milla' if spanish else 'milepost'} {state.milepost} {state.direction}"
         eta = f"{ticket['etaMin']} {'minutos' if spanish else 'minutes'}"
+        lead = ""
+        if breach and selected in certified and selected != previous:
+            degrees = state.reeferTempF
+            lead = (
+                f"La carga llegó a {degrees} grados y el límite es {REEFER_LIMIT_F}. Envío un técnico certificado. "
+                if spanish else
+                f"Cargo is at {degrees} degrees and the limit is {REEFER_LIMIT_F}. Sending a certified technician. "
+            )
         if spanish:
-            return f"Reporte {identifier}. {ticket['vendorName']}, llegada estimada en {eta} a {location}.{suffix}"
-        return f"Dispatch {identifier}. {ticket['vendorName']}, estimated arrival in {eta} at {location}.{suffix}"
+            return f"{lead}Reporte {identifier}. {ticket['vendorName']}, llegada estimada en {eta} a {location}.{suffix}"
+        return f"{lead}Dispatch {identifier}. {ticket['vendorName']}, estimated arrival in {eta} at {location}.{suffix}"
 
     def setup(self, ws, frame, *, hmac_verified=False):
         raw_sid = frame.get("callSid")
@@ -491,6 +553,9 @@ class Relay:
         else:
             call = Call(caller_hash, call_sid, number, ws)
         call.hmac_verified = hmac_verified
+        requested = params.get("language")
+        if isinstance(requested, str) and requested in GREETINGS and not call.transcript:
+            call.state.language, call.language_requested = requested, True
         aliases = {call_sid, session_id}
         if valid_session_id(frame.get("sessionId")):
             aliases.add(frame["sessionId"])
@@ -502,7 +567,7 @@ class Relay:
         self.sync_pin(call)
         self.event(call, "setup", sessionId=session_id, reconnected=call is previous)
         if not call.transcript:
-            self.start(call, self.speak, call, GREETINGS[call.state.language], time.perf_counter(), deterministic=True)
+            self.start(call, self.greet, call)
         return call
 
     def start(self, call, handler, *args, **kwargs):
@@ -542,12 +607,17 @@ class Relay:
                     utterance = frame.get("voicePrompt")
                     if isinstance(utterance, str) and utterance.strip():
                         await self.cancel(call)
+                        lang = frame.get("lang")
+                        self.event(call, "prompt", voicePrompt=protect_transcript(utterance[:8192]),
+                                   lang=lang if isinstance(lang, str) and lang in GREETINGS else None, last=True)
                         if call.handoff:
                             await self.end_handoff(call)
                         else:
                             self.start(call, self.turn, call, utterance[:8192])
                 elif kind == "dtmf":
                     digit = frame.get("digit")
+                    # Keys are PIN digits, so the record keeps only the fact of a press.
+                    self.event(call, "dtmf", digit="•")
                     if digit == "*":
                         call.digits = ""
                     elif isinstance(digit, str) and len(digit) == 1 and digit in "0123456789":

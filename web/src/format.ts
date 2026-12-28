@@ -1,10 +1,11 @@
-/** HH:MM:SS in local time; tolerates ISO strings, epoch seconds and epoch ms. */
+/** HH:MM:SS in local time; tolerates ISO strings, SQLite UTC stamps, epoch seconds and epoch ms. */
 export function fmtClock(value: string | number | null | undefined): string {
   if (value === null || value === undefined || value === '') return '--:--:--';
   let d: Date;
   if (typeof value === 'number') d = new Date(value < 1e12 ? value * 1000 : value);
   else if (/^\d+(\.\d+)?$/.test(value)) d = new Date(Number(value) < 1e12 ? Number(value) * 1000 : Number(value));
-  else d = new Date(value);
+  // SQLite's CURRENT_TIMESTAMP is UTC but carries no zone, which Date would read as local time.
+  else d = new Date(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?$/.test(value) ? `${value.replace(' ', 'T')}Z` : value);
   if (Number.isNaN(d.getTime())) return '--:--:--';
   return d.toTimeString().slice(0, 8);
 }

@@ -1,10 +1,12 @@
 /**
- * Guided demo replay: a fixed four-step dispatch call played over the live /ws/relay simulator.
- * The utterances live in demoScript.json, which the backend tests replay frame for frame.
+ * Guided demo replays: a fixed four-step dispatch call per shift, played over the live /ws/relay simulator.
+ * The utterances live in demoScript*.json, which the backend tests replay frame for frame.
  */
 import { createSessionId } from '../relayClient';
 import type { DockTab, LanguageCode } from '../types';
 import script from './demoScript.json';
+import reeferScript from './demoScript205.json';
+import { SHIFTS, type ShiftId } from './shifts';
 
 export interface DemoLine {
   lang: LanguageCode;
@@ -21,6 +23,7 @@ export interface DemoScript {
 }
 
 export const DEMO_SCRIPT = script as DemoScript;
+export const REEFER_DEMO_SCRIPT = reeferScript as DemoScript;
 
 export const DEMO_STEPS = [
   'Incoming call · PIN 4812 verifies Unit 418',
@@ -28,6 +31,18 @@ export const DEMO_STEPS = [
   'Spanish barge-in · MP 146 and reefer · vendor swap',
   'Smoke · supervisor whisper brief, then warm transfer',
 ] as const;
+
+export const REEFER_DEMO_STEPS = [
+  'Incoming call · PIN 7390 verifies Unit 205',
+  'Reefer alarm +38°F at MP 184 · ticket and SMS card',
+  'Barge-in at +42°F · ThermoKing technician swap',
+  'Load at risk · supervisor whisper brief, then warm transfer',
+] as const;
+
+export const DEMOS: Record<ShiftId, { script: DemoScript; steps: readonly string[] }> = {
+  'UNIT-418': { script: DEMO_SCRIPT, steps: DEMO_STEPS },
+  'UNIT-205': { script: REEFER_DEMO_SCRIPT, steps: REEFER_DEMO_STEPS },
+};
 
 /** Dwell times in ms. With the dispatcher's voicing pace, the whole call runs just under 30 seconds. */
 export const DEMO_TIMING = {
@@ -43,9 +58,14 @@ export const DEMO_TIMING = {
   timeout: 30000,
 };
 
-/** Only an exact `?demo=1` starts the replay. */
+/** The shift whose replay the URL asks for: exactly `?demo=1` or `?demo=2`. */
+export function requestedDemo(search: string): ShiftId | null {
+  const value = new URLSearchParams(search).get('demo');
+  return Object.values(SHIFTS).find((s) => s.demo === value)?.id ?? null;
+}
+
 export function isDemoRequested(search: string): boolean {
-  return new URLSearchParams(search).get('demo') === '1';
+  return requestedDemo(search) !== null;
 }
 
 /** A new session per run. It is never written to storage, so the operator's session is untouched. */
@@ -107,7 +127,7 @@ class Halt extends Error {
 
 export async function runDemo(
   host: DemoHost,
-  { signal, sleep = abortableSleep }: { signal: AbortSignal; sleep?: Sleep },
+  { signal, sleep = abortableSleep, script = DEMO_SCRIPT }: { signal: AbortSignal; sleep?: Sleep; script?: DemoScript },
 ): Promise<DemoOutcome> {
   const t = DEMO_TIMING;
   const check = () => {
@@ -156,7 +176,7 @@ export async function runDemo(
     await until(() => host.replies() > beforeGreeting);
     await pause(t.greeting);
     const beforePin = host.replies();
-    for (const digit of DEMO_SCRIPT.digits) {
+    for (const digit of script.digits) {
       await attempt(host.dial(digit));
       await pause(t.digit);
     }
@@ -165,24 +185,24 @@ export async function runDemo(
 
     // 2. Blowout report: revision 1 and its SMS card.
     host.step(2);
-    await say(DEMO_SCRIPT.report, () => host.ticketRev() >= 1 && host.replyText().includes(DEMO_SCRIPT.bargeInAfter));
+    await say(script.report, () => host.ticketRev() >= 1 && host.replyText().includes(script.bargeInAfter));
     await pause(t.ticket);
 
     // 3. Barge in mid-sentence and correct the report in Spanish.
     host.step(3);
     host.show('transcript');
-    const cut = bargeInIndex(host.replyText(), DEMO_SCRIPT.bargeInAfter);
+    const cut = bargeInIndex(host.replyText(), script.bargeInAfter);
     await until(() => host.spokenChars() >= cut);
     host.bargeIn(cut);
     await pause(t.bargeToSpeech);
-    await say(DEMO_SCRIPT.correction, () => host.ticketRev() >= 2);
+    await say(script.correction, () => host.ticketRev() >= 2);
     await pause(t.rollback);
     host.show('dispatch');
     await finishSpeaking();
 
     // 4. Smoke: the supervisor brief appears, the driver hears the notice, then the transfer.
     host.step(4);
-    await say(DEMO_SCRIPT.escalation, () => host.handedOff());
+    await say(script.escalation, () => host.handedOff());
     await finishSpeaking();
     await pause(t.handoff);
     return 'done';

@@ -16,16 +16,21 @@ from .twilio_security import twilio_client, valid_e164
 UNITS = {
     "UNIT-418": {
         "unitId": "UNIT-418", "vehicle": "Volvo VNL 860", "driverName": "Marco Ruiz",
-        "cargo": "Cold-Chain Pharmaceuticals (-4°F · SLA Critical)", "reeferTempF": -4,
-        "slaPriority": "CRITICAL", "corridor": "I-80", "milepost": 142, "direction": "EB",
+        "cargo": "Cold-Chain Pharmaceuticals (-4°F · SLA Critical)", "reeferTempF": -4, "reeferAlarm": False,
+        "slaPriority": "CRITICAL", "slaMinutes": 60, "language": "en-US",
+        "corridor": "I-80", "milepost": 142, "direction": "EB",
     },
     "UNIT-205": {
-        "unitId": "UNIT-205", "vehicle": "Freightliner Cascadia", "driverName": "Hannah Cho",
-        "cargo": "Dry Freight — Auto Parts", "reeferTempF": None, "slaPriority": "STANDARD",
-        "corridor": "I-80", "milepost": 156, "direction": "WB",
+        "unitId": "UNIT-205", "vehicle": "Freightliner Cascadia", "driverName": "Elena Morales",
+        "cargo": "Fresh Dairy & Produce (perishable · 34°F setpoint)", "reeferTempF": 38, "reeferAlarm": True,
+        "slaPriority": "CRITICAL", "slaMinutes": 45, "language": "es-US",
+        "corridor": "I-80", "milepost": 184, "direction": "WB",
     },
 }
 PINS = {"UNIT-418": "4812", "UNIT-205": "7390"}
+# A certification, not a fault type: cargo at or above the limit goes to a vendor that holds it.
+REEFER_SPECIALIST = "thermoking"
+REEFER_LIMIT_F = 40
 VENDORS = {
     "VND-MILLER": {
         "vendorId": "VND-MILLER", "name": "Miller Heavy Wrecker", "shortName": "Miller Wrecker", "milepost": 130,
@@ -39,11 +44,40 @@ VENDORS = {
     },
     "VND-APEX": {
         "vendorId": "VND-APEX", "name": "Apex Cold-Chain Mobile Tech", "shortName": "Apex Cold-Chain", "milepost": 152,
-        "services": ["reefer", "mechanical", "hazmat_escort"], "baseEtaMin": 22, "rating": 4.8,
+        "services": ["reefer", "mechanical", "hazmat_escort", REEFER_SPECIALIST], "baseEtaMin": 22, "rating": 4.8,
         "phone": "+1-308-555-0166",
     },
+    "VND-SANDHILLS": {
+        "vendorId": "VND-SANDHILLS", "name": "Sandhills Road & Tire", "shortName": "Sandhills Road", "milepost": 176,
+        "services": ["tire", "reefer", "battery"], "baseEtaMin": 12, "rating": 4.6,
+        "phone": "+1-308-555-0121",
+    },
+    "VND-OVERLAND": {
+        "vendorId": "VND-OVERLAND", "name": "Overland Heavy Towing", "shortName": "Overland Towing", "milepost": 189,
+        "services": ["tow", "tire", "mechanical"], "baseEtaMin": 20, "rating": 4.3,
+        "phone": "+1-308-555-0133",
+    },
+    "VND-THERMOKING": {
+        "vendorId": "VND-THERMOKING", "name": "Platte Valley ThermoKing Mobile", "shortName": "ThermoKing Mobile",
+        "milepost": 196, "services": ["reefer", REEFER_SPECIALIST], "baseEtaMin": 14, "rating": 4.9,
+        "phone": "+1-308-555-0177",
+    },
 }
-VENDOR_LABELS = {"VND-MILLER": "Miller", "VND-PRAIRIE": "Prairie Rapid", "VND-APEX": "Apex"}
+VENDOR_LABELS = {
+    "VND-MILLER": "Miller", "VND-PRAIRIE": "Prairie Rapid", "VND-APEX": "Apex",
+    "VND-SANDHILLS": "Sandhills", "VND-OVERLAND": "Overland", "VND-THERMOKING": "ThermoKing",
+}
+# Spoken vendor requests. A ThermoKing request is handled as a certification instead.
+VENDOR_NAMES = {
+    "miller": "VND-MILLER", "prairie": "VND-PRAIRIE", "apex": "VND-APEX",
+    "sandhills": "VND-SANDHILLS", "overland": "VND-OVERLAND",
+}
+# I-80 dispatch coverage. A milepost is served only by the vendors of its own segment.
+SEGMENTS = (
+    {"startMp": 120, "endMp": 170, "vendorIds": ("VND-MILLER", "VND-PRAIRIE", "VND-APEX")},
+    {"startMp": 171, "endMp": 200, "vendorIds": ("VND-SANDHILLS", "VND-OVERLAND", "VND-THERMOKING")},
+)
+COVERAGE = (SEGMENTS[0]["startMp"], SEGMENTS[-1]["endMp"])
 PIN_MAX_ATTEMPTS = 5
 PIN_LOCKOUT_SECONDS = 60
 
@@ -51,6 +85,18 @@ PIN_LOCKOUT_SECONDS = 60
 def spoken_unit(unit_id):
     """'UNIT-418' -> '418', so speech reads "Unit 418" instead of "Unit UNIT-418"."""
     return re.sub(r"^UNIT-", "", unit_id or "", flags=re.I)
+
+
+def segment_for(milepost):
+    return next((segment for segment in SEGMENTS if milepost <= segment["endMp"]), SEGMENTS[-1])
+
+
+def format_temp(temp_f):
+    return f"{temp_f:+d}°F"
+
+
+def cold_chain_breach(temp_f):
+    return temp_f is not None and temp_f >= REEFER_LIMIT_F
 
 
 def merge_issues(*issues):
@@ -102,7 +148,12 @@ def lookup_unit_telemetry(unit_id):
     result = UNITS.get(unit_id)
     if result is None:
         return {"error": "unknown_unit", "latencyMs": elapsed_ms(start)}
-    alert = "Cold-chain SLA critical — prioritize temperature protection." if result["slaPriority"] == "CRITICAL" else None
+    alert = None
+    if result["reeferAlarm"]:
+        alert = (f"Reefer compressor alarm at {format_temp(result['reeferTempF'])}. Perishable cargo, "
+                 f"{result['slaMinutes']}-minute cold-chain SLA.")
+    elif result["slaPriority"] == "CRITICAL":
+        alert = "Cold-chain SLA critical — prioritize temperature protection."
     return {**result, "slaAlert": alert, "latencyMs": elapsed_ms(start)}
 
 
@@ -110,7 +161,7 @@ def find_nearest_vendors(milepost, issue_type=None):
     start = time.perf_counter()
     capabilities = set(issue_type.split("_and_")) if issue_type else set()
     rows = []
-    for vendor in VENDORS.values():
+    for vendor in (VENDORS[vendor_id] for vendor_id in segment_for(milepost)["vendorIds"]):
         distance = abs(vendor["milepost"] - milepost)
         matches = capabilities.intersection(vendor["services"])
         if capabilities and not matches:
@@ -124,7 +175,15 @@ def find_nearest_vendors(milepost, issue_type=None):
     return {"vendors": rows, "latencyMs": elapsed_ms(start)}
 
 
-def create_or_update_dispatch(db, caller_hash, unit_id, milepost, direction, issue_type, vendor_id, priority):
+def fleet_shifts():
+    """The demo shift roster, each with the vendors covering its unit. PINs are never included."""
+    return [
+        {**unit, "vendors": find_nearest_vendors(unit["milepost"])["vendors"]} for unit in UNITS.values()
+    ]
+
+
+def create_or_update_dispatch(db, caller_hash, unit_id, milepost, direction, issue_type, vendor_id, priority,
+                              *, reefer_temp=None):
     start = time.perf_counter()
     vendor = VENDORS[vendor_id]
     fields = {
@@ -138,6 +197,9 @@ def create_or_update_dispatch(db, caller_hash, unit_id, milepost, direction, iss
         conn.execute("INSERT OR IGNORE INTO callers(caller_hash) VALUES (?)", (caller_hash,))
         row = conn.execute("SELECT data_json FROM tickets WHERE caller_hash=?", (caller_hash,)).fetchone()
         previous = json.loads(row[0]) if row else None
+        same_unit = bool(previous) and previous["unitId"] == unit_id
+        if reefer_temp is None and same_unit:
+            reefer_temp = previous.get("reeferTempF")
         if previous:
             ticket_id, rev = previous["ticketId"], previous["rev"]
             for key in ("unitId", "corridor", "milepost", "direction", "issueType", "vendorId", "priority"):
@@ -147,6 +209,10 @@ def create_or_update_dispatch(db, caller_hash, unit_id, milepost, direction, iss
                     changes.append(f"vendor: {VENDOR_LABELS[previous[key]]} -> {VENDOR_LABELS[vendor_id]}")
                 else:
                     changes.append(f"{key}: {previous[key]} -> {fields[key]}")
+            before = previous.get("reeferTempF")
+            if reefer_temp is not None and reefer_temp != before:
+                arrow = "" if before is None else f"{format_temp(before)} -> "
+                changes.append(f"reeferTemp: {arrow}{format_temp(reefer_temp)}")
             if not changes:
                 return {**previous, "changes": [], "changed": False, "latencyMs": elapsed_ms(start)}
             rev += 1
@@ -155,7 +221,19 @@ def create_or_update_dispatch(db, caller_hash, unit_id, milepost, direction, iss
             conn.execute("UPDATE settings SET value=CAST(value AS INTEGER) + 1 WHERE name='ticket_sequence'")
             sequence = conn.execute("SELECT value FROM settings WHERE name='ticket_sequence'").fetchone()[0]
             ticket_id, rev = f"DSP-{sequence}", 1
-        ticket = {"ticketId": ticket_id, "rev": rev, **fields}
+        # The SLA clock runs from the first booking. Each new vendor gets the next purchase order.
+        now = int(time.time())
+        order = previous.get("poNumber") if previous else None
+        if not order or previous["vendorId"] != vendor_id:
+            sequence_number = int(order.rsplit("-", 1)[1]) + 1 if order else 1
+            order = f"PO-{ticket_id.removeprefix('DSP-')}-{sequence_number}"
+        ticket = {
+            "ticketId": ticket_id, "rev": rev, **fields, "poNumber": order,
+            "slaMinutes": UNITS[unit_id]["slaMinutes"],
+            "openedAt": (same_unit and previous.get("openedAt")) or now, "dispatchedAt": now,
+        }
+        if reefer_temp is not None:
+            ticket["reeferTempF"] = reefer_temp
         conn.execute(
             "INSERT INTO tickets(caller_hash, ticket_id, rev, data_json) VALUES (?, ?, ?, ?)"
             " ON CONFLICT(caller_hash) DO UPDATE SET rev=excluded.rev, data_json=excluded.data_json,"
@@ -170,10 +248,14 @@ def create_or_update_dispatch(db, caller_hash, unit_id, milepost, direction, iss
 
 def send_sms_dispatch_card(db, caller_hash, ticket, to_number=None):
     start = time.perf_counter()
+    fault = ticket["issueType"].replace("_", " ")
+    if ticket.get("reeferTempF") is not None:
+        # "F" without a degree sign keeps the message in the GSM-7 character set.
+        fault += f" (cargo {ticket['reeferTempF']:+d}F)"
     body = (
         f"YARDLINE {ticket['ticketId']} Rev {ticket['rev']} | {ticket['unitId']} | "
         f"{ticket['corridor']} MP {ticket['milepost']} {ticket['direction']} | "
-        f"{ticket['issueType'].replace('_', ' ')} | {ticket['vendorName']} | "
+        f"{fault} | {ticket['vendorName']} | "
         f"ETA {ticket['etaMin']} min | {ticket['priority']}"
     )
     client, sender = twilio_client()
@@ -220,6 +302,10 @@ class DispatchState:
     toolCount: int = 0
     pinAttemptsRemaining: int = PIN_MAX_ATTEMPTS
     pinLockedUntil: float | None = None
+    pinMethod: str | None = None
+    verifiedAt: int | None = None
+    reeferTempF: int | None = None
+    reeferTech: bool = False
 
 
 def escalate_warm_handoff(ticket, state, reason, severity):
@@ -230,7 +316,7 @@ def escalate_warm_handoff(ticket, state, reason, severity):
         "driverName": state.driverName, "corridor": state.corridor, "milepost": state.milepost,
         "direction": state.direction, "issueType": state.issueType, "vendorName": ticket.get("vendorName"),
         "etaMin": ticket.get("etaMin"), "severity": severity, "reason": reason,
-        "toolCount": state.toolCount + 1,
+        "reeferTempF": state.reeferTempF, "toolCount": state.toolCount + 1,
     }
     location = (
         f"{state.corridor} milepost {state.milepost} {state.direction}"
@@ -238,16 +324,20 @@ def escalate_warm_handoff(ticket, state, reason, severity):
     )
     unit = f"Unit {spoken_unit(state.unitId)}, driver {state.driverName}" if state.verified else "Unverified unit"
     issue = f" Issue: {state.issueType.replace('_', ' ')}." if state.issueType else ""
+    reefer = ""
+    if state.reeferTempF is not None:
+        limit = f" (cold-chain limit {REEFER_LIMIT_F}°F)" if cold_chain_breach(state.reeferTempF) else ""
+        reefer = f" Reefer at {format_temp(state.reeferTempF)}{limit}."
     assignment = (
         f" {ticket['ticketId']} revision {ticket['rev']}, {ticket['vendorName']}, "
         f"ETA {ticket['etaMin']} minutes at milepost {ticket['milepost']}."
         if ticket else ""
     )
-    packet["summary"] = f"{severity}: {reason}. {unit}, {location}.{issue}{assignment}"
+    packet["summary"] = f"{severity}: {reason}. {unit}, {location}.{issue}{reefer}{assignment}"
     return {"handoffPacket": packet, "latencyMs": elapsed_ms(start)}
 
 
-SPANISH = r"\b(hola|llanta|milla|espanol|ayuda|emergencia|refrigerador|grua|cambiar|fuga|fuego)\b"
+SPANISH = r"\b(hola|llanta|milla|espanol|ayuda|emergencia|refrigerador|grua|cambiar|fuga|fuego|temperatura|grados|necesito|carga|alarma)\b"
 ISSUES = {
     "reefer": r"\b(reefer|compressor|refrigerador|refrigeracion|refrigeration)\b",
     "tire": r"\b(tires?|tyres?|flat|blowout|llantas?|neumatico)\b",
@@ -268,6 +358,13 @@ SPOKEN_DIGITS = (
 )
 DIGITS = {word: str(digit) for digit, names in enumerate(SPOKEN_DIGITS) for word in names.split()}
 DIGIT_PHRASE = re.compile(r"\b(" + "|".join(DIGITS) + r")\b")
+
+
+# A reefer reading needs its unit: "+42°F", "42 degrees", "menos 4 grados".
+TEMPERATURE = re.compile(
+    r"(?<![\w.])(?:(menos|minus|negative)\s+)?([+-]?[0-9]{1,3})\s*(?:°(?:\s*f\b)?|degrees?\b|grados?\b|fahrenheit\b)"
+)
+REEFER_TECH = r"\b(thermo[ -]?king|termo[ -]?king|reefer tech(?:nician)?|tecnico de refrigeracion)\b"
 
 
 def extract_pin(text, dtmf):
@@ -304,6 +401,8 @@ class TurnPlan:
     amendment: bool = False
     handoff_reason: str | None = None
     severity: str | None = None
+    reefer_temp: int | None = None
+    reefer_tech: bool = False
 
 
 def plan_turn(text, state, *, dtmf=None):
@@ -314,10 +413,12 @@ def plan_turn(text, state, *, dtmf=None):
     elif re.search(SPANISH, normalized):
         language = "es-US"
     unit_match = re.search(r"\b(?:unit|unidad)[ -]*(418|205)\b", normalized)
-    location_text = normalize(redact(text))
+    readings = [(-1 if word else 1) * int(value) for word, value in TEMPERATURE.findall(normalized)]
+    # Readings are removed first, so "150 degrees" is never taken for milepost 150.
+    location_text = TEMPERATURE.sub(" ", normalize(redact(text)))
     locations = list(re.finditer(r"\b(?:mile\s*(?:post|marker)?|milla|mp)\s*[-#:]?\s*([0-9]{1,3})\b", location_text))
     if not locations:
-        locations = list(re.finditer(r"\b(1[2-6][0-9]|170)\b", location_text))
+        locations = list(re.finditer(r"\b(1[2-9][0-9]|200)\b", location_text))
     milepost = int(locations[-1][1]) if locations else None
     directions = list(re.finditer(r"\b(east\s*bound|eb|este|west\s*bound|wb|oeste)\b", normalized))
     direction = None
@@ -325,8 +426,8 @@ def plan_turn(text, state, *, dtmf=None):
         direction = "EB" if directions[-1][0] in {"eastbound", "east bound", "eb", "este"} else "WB"
     found = {issue for issue, pattern in ISSUES.items() if re.search(pattern, normalized)}
     add_issue = re.search(r"\b(too|also|as well|tambien|ademas)\b|\b(?:and|y)\s+(?:the\s+|el\s+|la\s+)?(?:reefer|llanta|tire|refrigerador)\b", normalized)
-    vendor_matches = list(re.finditer(r"\b(miller|prairie|apex)\b", normalized))
-    vendor_id = f"VND-{vendor_matches[-1][0].upper()}" if vendor_matches else None
+    vendor_matches = list(re.finditer(r"\b(" + "|".join(VENDOR_NAMES) + r")\b", normalized))
+    vendor_id = VENDOR_NAMES[vendor_matches[-1][0]] if vendor_matches else None
     if vendor_matches:
         # A vendor's name can itself contain a capability, such as "Prairie Rapid Tire & Reefer".
         name = normalize(VENDORS[vendor_id]["name"])
@@ -342,10 +443,13 @@ def plan_turn(text, state, *, dtmf=None):
     if not reason and re.search(r"\b(supervisor|human|dispatcher|escalate|operador|persona)\b", normalized):
         severity, reason = "URGENT", "Requested a human dispatcher"
     return TurnPlan(
-        language=language, pin=extract_pin(text, dtmf), unit_hint=f"UNIT-{unit_match[1]}" if unit_match else None,
+        # Readings are dropped before the PIN search, so "38 42 grados" is never a PIN attempt.
+        language=language, pin=extract_pin(TEMPERATURE.sub(" ", normalized), dtmf), unit_hint=f"UNIT-{unit_match[1]}" if unit_match else None,
         milepost=milepost, direction=direction, issue=issue, additive_issue=bool(add_issue), vendor_id=vendor_id,
         faster=bool(re.search(r"\b(faster|fastest|quicker|rapido|rapida)\b", normalized)),
         switch_vendor=bool(re.search(r"\b(switch vendor|change vendor|another vendor|cambiar de proveedor)\b", normalized)),
         amendment=bool(re.search(r"\b(scratch that|actually|wait|change|switch vendor|cambiar|en realidad)\b", normalized)),
         handoff_reason=reason, severity=severity,
+        reefer_temp=readings[-1] if readings and -60 <= readings[-1] <= 150 else None,
+        reefer_tech=bool(re.search(REEFER_TECH, normalized)),
     )

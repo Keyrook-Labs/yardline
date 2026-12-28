@@ -1,0 +1,17 @@
+{
+  "digits": "7390",
+  "language": "es-US",
+  "report": {
+    "lang": "es-US",
+    "text": "Sonó la alarma del compresor del refrigerador. La temperatura está en 38 grados. Voy hacia el oeste en la milla 184, cerca de Gothenburg."
+  },
+  "bargeInAfter": "Sandhills Road & Tire,",
+  "correction": {
+    "lang": "es-US",
+    "text": "¡Espere! La temperatura ya subió a 42 grados. Mande un técnico de ThermoKing."
+  },
+  "escalation": {
+    "lang": "es-US",
+    "text": "La carga es perecedera y sigue en riesgo. Necesito un supervisor."
+  }
+}

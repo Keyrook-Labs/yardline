@@ -21,8 +21,8 @@ from starlette.datastructures import FormData
 from twilio.base.exceptions import TwilioException
 
 from .db import Database
-from .fleet import redact
-from .relay import Relay
+from .fleet import fleet_shifts, redact
+from .relay import GREETINGS, Relay
 from .twilio_security import (
     authorized_twilio, check_key, env_enabled, mint_voice_token, public_url, signature_required, twilio_client,
     valid_e164, valid_session_id,
@@ -68,7 +68,7 @@ def create_app(db_path=None):
         app.state.relay = Relay(Database(db_path))
         yield
 
-    app = FastAPI(title="YARDLINE", version="1.1.0", lifespan=lifespan)
+    app = FastAPI(title="YARDLINE", version="2.2.0", lifespan=lifespan)
     external = urlsplit(os.getenv("PUBLIC_BASE_URL", ""))
     origins = [f"{external.scheme}://{external.netloc}"] if external.netloc else []
     app.add_middleware(
@@ -125,18 +125,23 @@ def create_app(db_path=None):
         callback = public_url(request, path="/twiml/handoff") if external.netloc else "/twiml/handoff"
         connect = SubElement(root, "Connect", action=callback, method="POST")
         ws_url = urlsplit(public_url(request, websocket=True, path="/ws/relay"))
+        # ?lang=es-US starts a Spanish-speaking driver's call in Spanish.
+        requested = request.query_params.get("lang")
+        language = requested if requested in GREETINGS else "en-US"
         relay = SubElement(connect, "ConversationRelay", {
             "url": urlunsplit(ws_url._replace(scheme="wss")),
             "dtmfDetection": "true", "interruptible": "true",
             "reportInputDuringAgentSpeech": "any", "welcomeGreeting": "",
-            "language": "en-US", "ttsLanguage": "en-US", "transcriptionLanguage": "en-US",
+            "language": language, "ttsLanguage": language, "transcriptionLanguage": language,
         })
-        for language, voice_id in (("en-US", "en-US-Neural2-F"), ("es-US", "es-US-Neural2-A")):
-            SubElement(relay, "Language", code=language, ttsProvider="Google", voice=voice_id,
+        for code, voice_id in (("en-US", "en-US-Neural2-F"), ("es-US", "es-US-Neural2-A")):
+            SubElement(relay, "Language", code=code, ttsProvider="Google", voice=voice_id,
                        transcriptionProvider="Google", speechModel="telephony")
         session_id = request.query_params.get("sessionId") or form.get("sessionId") or form.get("SessionId")
         if valid_session_id(session_id):
             SubElement(relay, "Parameter", name="sessionId", value=session_id)
+        if requested in GREETINGS:
+            SubElement(relay, "Parameter", name="language", value=language)
         if str(form.get("Direction", "")).startswith("outbound"):
             SubElement(relay, "Parameter", name="outbound", value="true")
         return twiml(root)
@@ -191,6 +196,12 @@ def create_app(db_path=None):
             await ws.close(code=1008)
             return
         await app.state.relay.console(ws, session_id)
+
+    @app.get("/api/shifts")
+    async def shifts(request: Request):
+        if not console_access(request):
+            raise HTTPException(403, "Invalid console API key")
+        return {"shifts": fleet_shifts()}
 
     @app.get("/api/state/{session_id}")
     async def state(request: Request, session_id: str):

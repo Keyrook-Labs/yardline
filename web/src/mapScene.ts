@@ -4,7 +4,6 @@ import type { TicketRevision, Vendor } from './types';
 
 export const CORRIDOR_START_MP = 120;
 export const CORRIDOR_END_MP = 170;
-const SPAN = CORRIDOR_END_MP - CORRIDOR_START_MP;
 
 /** The floating dispatch dock: 390px wide, inset 16px from the viewport edge. */
 export const DOCK_INSET = 16;
@@ -31,10 +30,74 @@ export interface Rect {
   h: number;
 }
 
+export interface Interchange {
+  mp: number;
+  town: string;
+  route: string;
+}
+
+export const INTERCHANGES: readonly Interchange[] = [
+  { mp: 126, town: 'Ogallala', route: '61' },
+  { mp: 158, town: 'North Platte', route: '83' },
+  { mp: 167, town: 'Gothenburg', route: '47' },
+];
+
+/** One map window on I-80 with its own landmarks. The geography is stylized, not surveyed. */
+export interface Segment {
+  id: 'west' | 'east';
+  startMp: number;
+  endMp: number;
+  interchanges: readonly Interchange[];
+  countyLine: { mp: number; west: string; east: string };
+  shields: readonly number[];
+  lake: { name: string; mp: number; scale: number };
+  riverLabelMp: number;
+  yard: { name: string; mp: number } | null;
+}
+
+export const WEST_SEGMENT: Segment = {
+  id: 'west',
+  startMp: CORRIDOR_START_MP,
+  endMp: CORRIDOR_END_MP,
+  interchanges: INTERCHANGES,
+  countyLine: { mp: 137.5, west: 'Keith County', east: 'Lincoln County' },
+  shields: [121.8, 163.3],
+  lake: { name: 'Lake McConaughy', mp: 126, scale: 1 },
+  riverLabelMp: 147,
+  yard: { name: 'Bailey Yard', mp: 158 },
+};
+
+export const EAST_SEGMENT: Segment = {
+  id: 'east',
+  startMp: 170,
+  endMp: 200,
+  interchanges: [
+    { mp: 173, town: 'Brady', route: '92' },
+    { mp: 186, town: 'Gothenburg', route: '47' },
+    { mp: 196, town: 'Cozad', route: '21' },
+  ],
+  countyLine: { mp: 178, west: 'Lincoln County', east: 'Dawson County' },
+  shields: [171.8, 198],
+  lake: { name: 'Lake Helen', mp: 184, scale: 0.42 },
+  riverLabelMp: 188,
+  yard: null,
+};
+
+export function segmentFor(mp: number): Segment {
+  return mp > WEST_SEGMENT.endMp ? EAST_SEGMENT : WEST_SEGMENT;
+}
+
+/** The town whose interchange is within 4 miles, if any. */
+export function placeNear(mp: number): string | null {
+  const near = segmentFor(mp).interchanges.find((ix) => Math.abs(ix.mp - mp) <= 4);
+  return near ? `${near.town}, NE` : null;
+}
+
 export interface MapFrame {
+  segment: Segment;
   width: number;
   height: number;
-  /** x of MP 120 and MP 170. */
+  /** x of the segment's first and last mileposts. */
   x0: number;
   x1: number;
   cy: number;
@@ -46,16 +109,17 @@ export interface MapFrame {
   bottom: number;
 }
 
-export function mapFrame(width: number, height: number): MapFrame {
+export function mapFrame(width: number, height: number, segment: Segment = WEST_SEGMENT): MapFrame {
   const x0 = MAP_CLEAR_LEFT + 40;
   const x1 = Math.max(x0 + 240, width - 72);
   return {
+    segment,
     width,
     height,
     x0,
     x1,
     cy: Math.round(height * 0.5),
-    pxPerMile: (x1 - x0) / SPAN,
+    pxPerMile: (x1 - x0) / (segment.endMp - segment.startMp),
     left: MAP_CLEAR_LEFT,
     right: width - 16,
     top: TOP_CLEAR,
@@ -82,9 +146,10 @@ export function railY(x: number, f: Pick<MapFrame, 'cy'>): number {
   return roadY(x, f) - 116 + 6 * Math.sin(x / 200);
 }
 
-export function milepostX(mp: number, f: Pick<MapFrame, 'x0' | 'x1'>): number {
-  const clamped = Math.min(CORRIDOR_END_MP, Math.max(CORRIDOR_START_MP, mp));
-  return f.x0 + ((clamped - CORRIDOR_START_MP) / SPAN) * (f.x1 - f.x0);
+export function milepostX(mp: number, f: Pick<MapFrame, 'x0' | 'x1' | 'segment'>): number {
+  const { startMp, endMp } = f.segment;
+  const clamped = Math.min(endMp, Math.max(startMp, mp));
+  return f.x0 + ((clamped - startMp) / (endMp - startMp)) * (f.x1 - f.x0);
 }
 
 /** Projects a milepost onto the interstate centerline; clamps to the corridor. */
@@ -135,23 +200,11 @@ export function arrowHead(points: Pt[], size = 8): string {
 }
 
 /** Major ticks every 5 miles, minor every mile. */
-export function milepostTicks(): { mp: number; major: boolean }[] {
+export function milepostTicks(segment: Segment = WEST_SEGMENT): { mp: number; major: boolean }[] {
   const out: { mp: number; major: boolean }[] = [];
-  for (let mp = CORRIDOR_START_MP; mp <= CORRIDOR_END_MP; mp += 1) out.push({ mp, major: mp % 5 === 0 });
+  for (let mp = segment.startMp; mp <= segment.endMp; mp += 1) out.push({ mp, major: mp % 5 === 0 });
   return out;
 }
-
-export interface Interchange {
-  mp: number;
-  town: string;
-  route: string;
-}
-
-export const INTERCHANGES: readonly Interchange[] = [
-  { mp: 126, town: 'Ogallala', route: '61' },
-  { mp: 158, town: 'North Platte', route: '83' },
-  { mp: 167, town: 'Gothenburg', route: '47' },
-];
 
 /* ------------------------------------------------------------------ */
 /* Text metrics                                                        */
@@ -327,7 +380,7 @@ export interface ExitTab {
 }
 
 export function exitTabs(f: MapFrame): ExitTab[] {
-  return INTERCHANGES.map((ix) => {
+  return f.segment.interchanges.map((ix) => {
     const node = projectMilepost(ix.mp, f);
     const text = `Exit ${ix.mp}`;
     const w = exitTabWidth(text);
@@ -337,7 +390,7 @@ export function exitTabs(f: MapFrame): ExitTab[] {
 
 /** Label boxes for the major milepost numbers printed under the south shoulder. */
 export function tickLabels(f: MapFrame): { mp: number; at: Pt; rect: Rect }[] {
-  return milepostTicks()
+  return milepostTicks(f.segment)
     .filter((t) => t.major)
     .map(({ mp }) => {
       const p = projectMilepost(mp, f);
@@ -355,6 +408,7 @@ export interface SceneVendor {
 }
 
 export interface SceneInput {
+  segment?: Segment;
   width: number;
   height: number;
   unit: { mp: number; direction: string; title: string; chip: string; sub: string } | null;
@@ -401,7 +455,7 @@ export function sceneRects(scene: Scene): { id: string; rect: Rect }[] {
 }
 
 export function buildScene(input: SceneInput): Scene {
-  const f = mapFrame(input.width, input.height);
+  const f = mapFrame(input.width, input.height, input.segment);
   const exits = exitTabs(f);
   const ticks = tickLabels(f);
   const obstacles: Rect[] = [...exits.map((e) => e.rect), ...ticks.map((t) => t.rect)];

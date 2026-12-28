@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { Wrench } from 'lucide-react';
 import type { DispatchTicket, HandoffPacket, StateSnapshot, Vendor } from '../types';
+import { REEFER_LIMIT_F } from '../lib/workflow';
 import {
-  CORRIDOR_END_MP,
-  CORRIDOR_START_MP,
-  INTERCHANGES,
   arrowHead,
   buildScene,
   milepostTicks,
@@ -17,6 +15,7 @@ import {
   riverY,
   roadY,
   sampleCurve,
+  segmentFor,
   toPath,
   unitTitle,
   vendorLabel,
@@ -24,6 +23,7 @@ import {
   type MapFrame,
   type Pt,
   type Rect,
+  type Segment,
 } from '../mapScene';
 
 function useSize<T extends HTMLElement>(): [RefObject<T | null>, { w: number; h: number }] {
@@ -137,26 +137,28 @@ function Cartography({ f }: { f: MapFrame }) {
     for (let x = f.x0 - Math.ceil(f.x0 / grid) * grid; x <= w; x += grid) gridXs.push(x);
     const gridYs: number[] = [];
     for (let y = f.cy - Math.ceil(f.cy / grid) * grid; y <= h; y += grid) gridYs.push(y);
+    const { startMp, endMp, interchanges, countyLine, lake: water, yard } = f.segment;
     const countyXs: number[] = [];
-    for (let mp = CORRIDOR_START_MP - 18; mp <= CORRIDOR_END_MP + 12; mp += 6) {
-      if (!INTERCHANGES.some((ix) => Math.abs(ix.mp - mp) < 2)) countyXs.push(f.x0 + (mp - CORRIDOR_START_MP) * f.pxPerMile);
+    for (let mp = startMp - 18; mp <= endMp + 12; mp += 6) {
+      if (!interchanges.some((ix) => Math.abs(ix.mp - mp) < 2)) countyXs.push(f.x0 + (mp - startMp) * f.pxPerMile);
     }
     const north = [0, 1, 2, 3, 4].map((k) => (x: number) => road(x) - 168 - k * 30 + (10 + k * 2) * Math.sin(x / (150 + k * 20) + k * 1.7));
     const south = [0, 1, 2, 3, 4, 5].map((k) => (x: number) => road(x) + 112 + k * 32 + (9 + k * 2) * Math.sin(x / (170 + k * 15) + k * 1.1));
-    const ogX = milepostX(126, f);
-    const lake = { x: ogX + 18, y: rail(ogX) - 74 };
-    const countyLineX = milepostX(137.5, f);
-    const towns = INTERCHANGES.map((ix, i) => {
+    const lakeAnchor = milepostX(water.mp, f);
+    const lake = { x: lakeAnchor + 18 * water.scale, y: rail(lakeAnchor) - 74 * Math.max(0.8, water.scale) };
+    const countyLineX = milepostX(countyLine.mp, f);
+    const towns = interchanges.map((ix, i) => {
       const x = milepostX(ix.mp, f);
       const big = ix.town === 'North Platte';
       const cy = rail(x) - (big ? 14 : 8);
       return { ...ix, x, cy, rx: big ? 52 : 26, ry: big ? 30 : 16, blocks: townBlocks(x, cy, big ? 52 : 26, big ? 30 : 16, i * 7.3) };
     });
-    const npX = milepostX(158, f);
-    const yardFrom = npX - f.pxPerMile * 7.5;
-    const yardTo = npX - f.pxPerMile * 1.5;
+    // A rail yard is drawn 112 px wide on the west map, wherever that map puts it.
+    const yardX = yard ? milepostX(yard.mp, f) : 0;
+    const yardFrom = yardX - f.pxPerMile * 7.5;
+    const yardTo = yardX - f.pxPerMile * 1.5;
     const yardBase = sampleCurve(rail, yardFrom, yardTo, 6);
-    const riverLabelFrom = milepostX(147, f);
+    const riverLabelFrom = milepostX(f.segment.riverLabelMp, f);
     const riverLabel = sampleCurve(river, riverLabelFrom, riverLabelFrom + 130, 6);
 
     return (
@@ -192,15 +194,19 @@ function Cartography({ f }: { f: MapFrame }) {
         </g>
         <path d={`M${countyLineX} 0V${h}`} className="county-line" />
         <text x={countyLineX - 12} y={f.bottom - 28} textAnchor="end" className="county-label">
-          Keith County
+          {countyLine.west}
         </text>
         <text x={countyLineX + 12} y={f.bottom - 28} className="county-label">
-          Lincoln County
+          {countyLine.east}
         </text>
 
-        <path d={lakePath(lake.x, lake.y)} className="lake" />
-        <text x={ogX + 12} y={lake.y - 34} className="water-label">
-          Lake McConaughy
+        <path
+          d={lakePath(lake.x, lake.y)}
+          className="lake"
+          transform={`translate(${lake.x} ${lake.y}) scale(${water.scale}) translate(${-lake.x} ${-lake.y})`}
+        />
+        <text x={lakeAnchor + 12 * water.scale} y={lake.y - 34 * Math.max(0.6, water.scale)} className="water-label">
+          {water.name}
         </text>
 
         <path d={toPath(braid)} className="river braid" />
@@ -219,17 +225,17 @@ function Cartography({ f }: { f: MapFrame }) {
         ))}
 
         <g className="rail-yard">
-          {[-6, -3, 3, 6].map((d) => (
-            <path key={d} d={toPath(offsetCurve(yardBase, d))} />
-          ))}
+          {yard && [-6, -3, 3, 6].map((d) => <path key={d} d={toPath(offsetCurve(yardBase, d))} />)}
         </g>
         <path d={toPath(railPts)} className="rail-ties" />
         <path d={toPath(railPts)} className="rail" />
         <path d={toPath(us30)} className="us-road casing" />
         <path d={toPath(us30)} className="us-road" />
-        <text x={(yardFrom + yardTo) / 2} y={rail((yardFrom + yardTo) / 2) + 17} textAnchor="middle" className="poi-label">
-          Bailey Yard
-        </text>
+        {yard && (
+          <text x={(yardFrom + yardTo) / 2} y={rail((yardFrom + yardTo) / 2) + 17} textAnchor="middle" className="poi-label">
+            {yard.name}
+          </text>
+        )}
 
         {towns.map((t) => {
           const x = t.x;
@@ -270,46 +276,71 @@ function Cartography({ f }: { f: MapFrame }) {
         ))}
 
         <g className="ticks">
-          {milepostTicks().map(({ mp, major }) => {
+          {milepostTicks(f.segment).map(({ mp, major }) => {
             const p = projectMilepost(mp, f);
             return <line key={mp} x1={p.x} x2={p.x} y1={p.y + 7} y2={p.y + (major ? 12 : 9.5)} className={major ? 'major' : undefined} />;
           })}
         </g>
 
-        <InterstateShield x={milepostX(121.8, f)} y={road(milepostX(121.8, f))} />
-        <InterstateShield x={milepostX(163.3, f)} y={road(milepostX(163.3, f))} />
+        {f.segment.shields.map((mp) => (
+          <InterstateShield key={mp} x={milepostX(mp, f)} y={road(milepostX(mp, f))} />
+        ))}
       </g>
     );
-    // The frame is fully determined by the viewport size.
-  }, [f.width, f.height]);
+    // The frame is fully determined by the viewport size and the segment.
+  }, [f.width, f.height, f.segment]);
 }
 
 /* ------------------------------------------------------------------ */
 /* Map                                                                 */
 /* ------------------------------------------------------------------ */
 
+type Preview = { milepost: number; vendors: Vendor[] } | null;
+
+/** True once the call itself says where the truck is. */
+function isLocated(snapshot: StateSnapshot | null): boolean {
+  return Boolean(snapshot?.state.verified || snapshot?.activeTicket || snapshot?.state.locationReported);
+}
+
+/** A call that knows its location pins the map there; otherwise the selected shift decides the stretch shown. */
+export function viewSegment(snapshot: StateSnapshot | null, preview: Preview): Segment {
+  if (!isLocated(snapshot) && preview) return segmentFor(preview.milepost);
+  return segmentFor(snapshot?.activeTicket?.milepost ?? snapshot?.state.milepost ?? 142);
+}
+
 interface Props {
   snapshot: StateSnapshot | null;
   handoff: HandoffPacket | null;
+  /** The selected shift's vendors and milepost, shown until a call verifies a unit. */
+  preview?: Preview;
 }
 
-export function CorridorMap({ snapshot, handoff }: Props) {
+export function CorridorMap({ snapshot, handoff, preview = null }: Props) {
   const [ref, size] = useSize<HTMLDivElement>();
   const ticket = snapshot?.activeTicket ?? null;
   const unit = snapshot?.unit ?? null;
   const state = snapshot?.state;
-  const vendors = snapshot?.vendors ?? [];
+  const segment = viewSegment(snapshot, preview);
+  const live = Boolean(state?.verified || snapshot?.activeTicket);
+  // Before a call verifies, the server still ranks from the default milepost, so show the shift's own vendors.
+  const vendors = (!live && preview && segmentFor(preview.milepost) === segment ? preview.vendors : snapshot?.vendors) ?? [];
 
   const hasIncident = Boolean(ticket || state?.issueType);
   const showUnit = Boolean(unit || state?.unitId || hasIncident);
-  const unitMp = ticket?.milepost ?? state?.milepost ?? unit?.milepost ?? 142;
+  const unitMp = ticket?.milepost ?? (isLocated(snapshot) ? state?.milepost : preview?.milepost) ?? state?.milepost ?? 142;
   const direction = (ticket?.direction ?? state?.direction ?? unit?.direction ?? 'EB').toUpperCase();
   const handoffActive = Boolean(handoff || state?.handoffTriggered);
-  const reefer = unit?.reeferTempF ?? null;
+  const reading = state?.reeferTempF ?? null;
+  const reefer = reading ?? unit?.reeferTempF ?? null;
+  const breach = reading !== null && reading >= REEFER_LIMIT_F;
   const issue = issueShort(ticket?.issueType ?? state?.issueType);
+  // A reefer-only fault with a live reading reads better as one phrase than "Reefer · Reefer +42°F".
+  const alarm = reading !== null && (issue === null || issue === 'Reefer');
   const sub = handoffActive
     ? 'Supervisor handoff in progress'
-    : [issue, reefer !== null ? REEFER(reefer) : null].filter(Boolean).join(' · ') || 'Location reported';
+    : (alarm
+        ? REEFER(reading).replace('Reefer', 'Reefer alarm')
+        : [issue, reefer !== null ? REEFER(reefer) : null].filter(Boolean).join(' · ')) || 'Location reported';
 
   const assigned = vendors.find((v) => isAssigned(v, ticket)) ?? null;
   const etaMin = ticket?.etaMin ?? (assigned ? assigned.liveEtaMin : null);
@@ -318,6 +349,7 @@ export function CorridorMap({ snapshot, handoff }: Props) {
   const scene = useMemo(
     () =>
       buildScene({
+        segment,
         width: size.w,
         height: size.h,
         unit: showUnit
@@ -333,16 +365,19 @@ export function CorridorMap({ snapshot, handoff }: Props) {
         })),
         etaText: ticket && etaMin !== null ? `${etaMin} min` : null,
       }),
-    [size.w, size.h, showUnit, unitMp, direction, unit?.unitId, state?.unitId, sub, ghostMp, vendors, ticket, etaMin],
+    [segment, size.w, size.h, showUnit, unitMp, direction, unit?.unitId, state?.unitId, sub, ghostMp, vendors, ticket, etaMin],
   );
 
   const f = scene.frame;
   const routeD = scene.route ? toPath(scene.route) : '';
 
   return (
-    <div className="map" ref={ref} aria-label={`I-80 Nebraska corridor map, milepost ${CORRIDOR_START_MP} to ${CORRIDOR_END_MP}`}>
+    <div className="map" ref={ref} aria-label={`I-80 Nebraska corridor map, milepost ${segment.startMp} to ${segment.endMp}`}>
       <svg className="map-svg" width={f.width} height={f.height} viewBox={`0 0 ${f.width} ${f.height}`} role="img" aria-hidden="true">
-        <Cartography f={f} />
+        {/* Keyed by segment, so a shift change slides the new stretch of highway into place. */}
+        <g key={segment.id} className="pan-in">
+          <Cartography f={f} />
+        </g>
 
         {scene.vendors.map((v) => {
           const lx = Math.min(v.plate.x + v.plate.w - 12, Math.max(v.plate.x + 12, v.pin.x));
@@ -448,7 +483,7 @@ export function CorridorMap({ snapshot, handoff }: Props) {
               <span className="beacon-core" />
             </div>
             <div
-              className={`unit-callout${handoffActive ? ' alert' : ''}`}
+              className={`unit-callout${handoffActive ? ' alert' : breach ? ' breach' : ''}`}
               style={
                 {
                   ...box(scene.unit.callout),

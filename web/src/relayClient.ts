@@ -8,6 +8,7 @@ import type {
   RelayInterruptFrame,
   RelayPromptFrame,
   RelaySetupFrame,
+  ShiftInfo,
   StateSnapshot,
   TwilioTokenResponse,
 } from './types';
@@ -34,7 +35,7 @@ export function createSessionId(): string {
 }
 
 /** Returns a sessionId that survives reloads; falls back to an ephemeral id if storage is blocked. */
-export function getStableSessionId(store?: KeyValueStore | null): string {
+export function getStableSessionId(store?: KeyValueStore | null, storageKey = SESSION_STORAGE_KEY): string {
   let storage: KeyValueStore | null = store ?? null;
   if (store === undefined) {
     try {
@@ -44,10 +45,10 @@ export function getStableSessionId(store?: KeyValueStore | null): string {
     }
   }
   try {
-    const existing = storage?.getItem(SESSION_STORAGE_KEY);
+    const existing = storage?.getItem(storageKey);
     if (existing && SESSION_PATTERN.test(existing)) return existing;
     const fresh = createSessionId();
-    storage?.setItem(SESSION_STORAGE_KEY, fresh);
+    storage?.setItem(storageKey, fresh);
     return fresh;
   } catch {
     return createSessionId();
@@ -116,8 +117,8 @@ export function createSimCallSid(): string {
 /* ConversationRelay frame assembly and parsing                        */
 /* ------------------------------------------------------------------ */
 
-export function buildSetupFrame(sessionId: string, callSid = createSimCallSid()): RelaySetupFrame {
-  return { type: 'setup', callSid, customParameters: { sessionId } };
+export function buildSetupFrame(sessionId: string, callSid = createSimCallSid(), language?: LanguageCode): RelaySetupFrame {
+  return { type: 'setup', callSid, customParameters: { sessionId, ...(language ? { language } : {}) } };
 }
 
 export function buildPromptFrame(voicePrompt: string, lang: LanguageCode): RelayPromptFrame {
@@ -179,6 +180,7 @@ export function parseHandoffData(raw: unknown): HandoffPacket | null {
     reason: str(inner.reason) ?? str(data.reasonCode) ?? 'supervisor-handoff',
     summary: str(inner.summary) ?? '',
     toolCount: num(inner.toolCount) ?? 0,
+    reeferTempF: num(inner.reeferTempF),
   };
 }
 
@@ -225,7 +227,54 @@ export function normalizeTicket(t: Record<string, unknown>): NonNullable<StateSn
     etaMin: num(t.etaMin) ?? 0,
     priority: String(t.priority ?? 'STANDARD'),
     status: str(t.status) ?? 'DISPATCHED',
+    poNumber: str(t.poNumber),
+    slaMinutes: num(t.slaMinutes),
+    openedAt: num(t.openedAt),
+    dispatchedAt: num(t.dispatchedAt),
+    reeferTempF: num(t.reeferTempF),
   };
+}
+
+function normalizeUnit(u: Record<string, unknown>): NonNullable<StateSnapshot['unit']> {
+  return {
+    unitId: String(u.unitId ?? ''),
+    truckModel: String(u.truckModel ?? u.vehicle ?? ''),
+    driverName: String(u.driverName ?? ''),
+    cargo: String(u.cargo ?? ''),
+    reeferTempF: num(u.reeferTempF),
+    reeferAlarm: u.reeferAlarm === true,
+    slaPriority: u.slaPriority === 'CRITICAL' ? 'CRITICAL' : 'STANDARD',
+    corridor: String(u.corridor ?? 'I-80'),
+    milepost: num(u.milepost) ?? 142,
+    direction: String(u.direction ?? 'EB'),
+  };
+}
+
+function normalizeVendor(item: unknown, assignedId: string | undefined): StateSnapshot['vendors'][number] {
+  const v = (isRecord(item) ? item : {}) as Record<string, unknown>;
+  const id = String(v.id ?? v.vendorId ?? '');
+  const name = String(v.name ?? '');
+  return {
+    id,
+    name,
+    shortName: str(v.shortName) ?? name.split(/\s+/).slice(0, 2).join(' '),
+    milepost: num(v.milepost) ?? 140,
+    services: Array.isArray(v.services) ? v.services.map(String) : [],
+    baseEtaMin: num(v.baseEtaMin) ?? 20,
+    distanceMiles: num(v.distanceMiles) ?? 0,
+    liveEtaMin: num(v.liveEtaMin) ?? 20,
+    rating: num(v.rating) ?? 4.5,
+    phone: String(v.phone ?? ''),
+    selected: Boolean(v.selected) || assignedId === id,
+  };
+}
+
+export function normalizeShifts(raw: unknown): ShiftInfo[] {
+  const list = isRecord(raw) && Array.isArray(raw.shifts) ? raw.shifts : [];
+  return list.filter(isRecord).map((item) => ({
+    unit: normalizeUnit(item),
+    vendors: (Array.isArray(item.vendors) ? item.vendors : []).map((v) => normalizeVendor(v, undefined)),
+  }));
 }
 
 export function normalizeSnapshot(raw: unknown): StateSnapshot {
@@ -300,38 +349,13 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
       pinBuffer: typeof rawState.pinBuffer === 'string' ? rawState.pinBuffer : undefined,
       pinAttemptsRemaining: num(rawState.pinAttemptsRemaining) ?? 5,
       pinLockedUntil: num(rawState.pinLockedUntil),
+      pinMethod: rawState.pinMethod === 'keypad' || rawState.pinMethod === 'voice' ? rawState.pinMethod : null,
+      verifiedAt: num(rawState.verifiedAt),
+      locationReported: rawState.locationReported === true,
+      reeferTempF: num(rawState.reeferTempF),
     },
-    unit: rawUnit
-      ? {
-          unitId: String(rawUnit.unitId ?? ''),
-          truckModel: String(rawUnit.truckModel ?? rawUnit.vehicle ?? ''),
-          driverName: String(rawUnit.driverName ?? ''),
-          cargo: String(rawUnit.cargo ?? ''),
-          reeferTempF: num(rawUnit.reeferTempF),
-          slaPriority: rawUnit.slaPriority === 'CRITICAL' ? 'CRITICAL' : 'STANDARD',
-          corridor: String(rawUnit.corridor ?? 'I-80'),
-          milepost: num(rawUnit.milepost) ?? 142,
-          direction: String(rawUnit.direction ?? 'EB'),
-        }
-      : null,
-    vendors: rawVendors.map((item) => {
-      const v = (isRecord(item) ? item : {}) as Record<string, unknown>;
-      const id = String(v.id ?? v.vendorId ?? '');
-      const name = String(v.name ?? '');
-      return {
-        id,
-        name,
-        shortName: str(v.shortName) ?? name.split(/\s+/).slice(0, 2).join(' '),
-        milepost: num(v.milepost) ?? 140,
-        services: Array.isArray(v.services) ? v.services.map(String) : [],
-        baseEtaMin: num(v.baseEtaMin) ?? 20,
-        distanceMiles: num(v.distanceMiles) ?? 0,
-        liveEtaMin: num(v.liveEtaMin) ?? 20,
-        rating: num(v.rating) ?? 4.5,
-        phone: String(v.phone ?? ''),
-        selected: Boolean(v.selected) || (activeTicket?.vendorId === id),
-      };
-    }),
+    unit: rawUnit ? normalizeUnit(rawUnit) : null,
+    vendors: rawVendors.map((item) => normalizeVendor(item, activeTicket?.vendorId)),
     activeTicket,
     revisions: rawRevs.map((item, idx) => {
       const r = (isRecord(item) ? item : {}) as Record<string, unknown>;
@@ -341,6 +365,7 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
         rev: num(r.rev) ?? idx + 1,
         changes: Array.isArray(r.changes) ? r.changes.map(String) : [],
         createdAt: String(r.createdAt ?? r.created_at ?? ''),
+        snapshot: isRecord(r.snapshot) ? normalizeTicket(r.snapshot) : null,
       };
     }),
     smsLog: rawSms.map((item, idx) => {
@@ -428,6 +453,7 @@ export const api = {
     getJson<unknown>(`/api/session/${enc(sessionId)}/reset`, { method: 'POST', headers: consoleHeaders() }).then(
       normalizeSnapshot,
     ),
+  shifts: () => getJson<unknown>('/api/shifts', { headers: consoleHeaders() }).then(normalizeShifts),
   twilioToken: () => getJson<TwilioTokenResponse>('/api/twilio/token', { headers: consoleHeaders() }),
   outbound: (to: string, key?: string) =>
     getJson<Record<string, unknown>>('/api/call/outbound', {
@@ -456,6 +482,8 @@ export class RelayClient {
   constructor(
     private readonly sessionId: string,
     private readonly handlers: RelayHandlers,
+    /** The driver's language, sent in the setup frame so the greeting uses it. */
+    private readonly language?: LanguageCode,
   ) {}
 
   get isOpen(): boolean {
@@ -468,7 +496,7 @@ export class RelayClient {
     const ws = new WebSocket(wsUrl('/ws/relay'));
     this.ws = ws;
     ws.onopen = () => {
-      this.send(buildSetupFrame(this.sessionId, this.callSid));
+      this.send(buildSetupFrame(this.sessionId, this.callSid, this.language));
       this.handlers.onStatus('open');
     };
     ws.onmessage = (ev: MessageEvent) => {
@@ -568,7 +596,9 @@ export class ConsoleLiveClient {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     const ws = this.ws;
     this.ws = null;
-    ws?.close();
+    // Closing a socket that is still connecting logs a browser warning, so let it open first.
+    if (ws && ws.readyState === WebSocket.CONNECTING) ws.onopen = () => ws.close();
+    else ws?.close();
   }
 }
 

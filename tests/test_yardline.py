@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -62,6 +63,11 @@ def sign(url, params=None):
     return base64.b64encode(hmac.digest(SECRET.encode(), message.encode(), hashlib.sha1)).decode()
 
 
+def without_clocks(text):
+    """Epoch timestamps can contain any four digits, so PIN-leak checks look past them."""
+    return re.sub(r'(openedAt|dispatchedAt|verifiedAt)\\?":\s*[0-9]+', "", text)
+
+
 def speech(ws):
     parts = []
     while True:
@@ -104,7 +110,7 @@ def dispatch(ws, text="My tire blew out at milepost 142 eastbound"):
 def test_health_and_default_snapshot(client):
     assert client.get("/api/health").json() == {
         "status": "ok",
-        "version": "1.1.0",
+        "version": "2.2.0",
         "llmProvider": "mock",
         "twilioConfigured": False,
         "voiceSdkConfigured": False,
@@ -225,7 +231,7 @@ def test_handoff_twiml_dials_only_with_packet(client, monkeypatch):
 
 
 @pytest.mark.parametrize(("pin", "unit", "name"), [
-    ("4812", "UNIT-418", "Marco Ruiz"), ("7390", "UNIT-205", "Hannah Cho"),
+    ("4812", "UNIT-418", "Marco Ruiz"), ("7390", "UNIT-205", "Elena Morales"),
 ])
 def test_pin_and_telemetry(pin, unit, name):
     result = verify_driver(pin)
@@ -233,8 +239,9 @@ def test_pin_and_telemetry(pin, unit, name):
     assert result["unitId"] == unit and result["driverName"] == name
     assert not verify_driver(pin, "UNIT-000")["verified"]
     telemetry = lookup_unit_telemetry(unit)
-    assert bool(telemetry["slaAlert"]) == (unit == "UNIT-418")
-    assert telemetry["reeferTempF"] == (-4 if unit == "UNIT-418" else None)
+    assert "SLA" in telemetry["slaAlert"] and telemetry["slaPriority"] == "CRITICAL"
+    assert telemetry["reeferTempF"] == (-4 if unit == "UNIT-418" else 38)
+    assert telemetry["slaMinutes"] == (60 if unit == "UNIT-418" else 45)
 
 
 def test_dtmf_clear_and_verification(client):
@@ -248,7 +255,7 @@ def test_dtmf_clear_and_verification(client):
         assert snap["unit"]["driverName"] == "Marco Ruiz"
         assert [item["name"] for item in snap["toolCalls"]] == ["verify_driver", "lookup_unit_telemetry"]
         assert snap["toolCalls"][0]["args"]["pin"] == "[redacted]"
-        assert "4812" not in json.dumps(snap)
+        assert "4812" not in without_clocks(json.dumps(snap))
 
 
 def test_dtmf_hash_submits_partial_invalid_pin(client):
@@ -432,7 +439,7 @@ def test_returning_caller_persistence_across_instances(db_path):
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert conn.execute("SELECT COUNT(*) FROM callers").fetchone()[0] == 1
         assert PHONE not in "\n".join(conn.iterdump())
-        assert "4812" not in "\n".join(conn.iterdump())
+        assert "4812" not in without_clocks("\n".join(conn.iterdump()))
 
 
 def test_console_live_fanout_and_reset(client):
@@ -898,3 +905,217 @@ def test_hmac_verified_only_for_a_signed_upgrade(monkeypatch, db_path):
     monkeypatch.setenv("ENFORCE_TWILIO_SIGNATURE", "false")
     with TestClient(create_app(db_path)) as client, call(client, sid="CA-unsigned", headers=signature):
         assert state(client)["hmacVerified"] is False
+
+
+# UNIT-205: Spanish-first cold-chain reefer scenario on I-80 MP 184.
+
+REEFER_DEMO = json.loads(
+    (Path(__file__).resolve().parents[1] / "web" / "src" / "lib" / "demoScript205.json").read_text()
+)
+
+
+@contextmanager
+def reefer_call(client, session="reefer", sid="SIM-REEFER", language="es-US"):
+    """The browser's setup frame for the Unit 205 shift: it names the driver's language."""
+    with client.websocket_connect("/ws/relay") as ws:
+        custom = {"sessionId": session, "language": language}
+        ws.send_json({"type": "setup", "callSid": sid, "customParameters": custom})
+        if language != "en-US":
+            assert ws.receive_json() == {"type": "language", "ttsLanguage": language, "transcriptionLanguage": language}
+        assert "Yardline" in speech(ws)
+        yield ws
+
+
+def keypad(ws, pin):
+    for digit in pin:
+        ws.send_json({"type": "dtmf", "digit": digit})
+
+
+def test_unit_205_telemetry_raises_the_reefer_alarm():
+    telemetry = lookup_unit_telemetry("UNIT-205")
+    assert (telemetry["driverName"], telemetry["milepost"], telemetry["direction"]) == ("Elena Morales", 184, "WB")
+    assert telemetry["reeferAlarm"] and telemetry["language"] == "es-US"
+    assert telemetry["slaAlert"] == (
+        "Reefer compressor alarm at +38°F. Perishable cargo, 45-minute cold-chain SLA."
+    )
+    assert not lookup_unit_telemetry("UNIT-418")["reeferAlarm"]
+
+
+def test_shift_roster_lists_both_scenarios_without_pins(client, monkeypatch):
+    shifts = client.get("/api/shifts").json()["shifts"]
+    assert [(s["unitId"], s["driverName"], s["milepost"], s["slaMinutes"]) for s in shifts] == [
+        ("UNIT-418", "Marco Ruiz", 142, 60), ("UNIT-205", "Elena Morales", 184, 45),
+    ]
+    assert {v["vendorId"] for v in shifts[0]["vendors"]} == {"VND-MILLER", "VND-PRAIRIE", "VND-APEX"}
+    assert {v["vendorId"] for v in shifts[1]["vendors"]} == {"VND-SANDHILLS", "VND-OVERLAND", "VND-THERMOKING"}
+    assert "4812" not in json.dumps(shifts) and "7390" not in json.dumps(shifts)
+    monkeypatch.setenv("CONSOLE_API_KEY", "test-console")
+    assert client.get("/api/shifts").status_code == 403
+    assert client.get("/api/shifts", headers={"X-Console-Api-Key": "test-console"}).status_code == 200
+
+
+def test_vendors_are_scoped_to_their_corridor_segment():
+    def ids(milepost, issue=None):
+        return {v["vendorId"] for v in find_nearest_vendors(milepost, issue)["vendors"]}
+
+    assert ids(170) == ids(120) == {"VND-MILLER", "VND-PRAIRIE", "VND-APEX"}
+    assert ids(171) == ids(200) == {"VND-SANDHILLS", "VND-OVERLAND", "VND-THERMOKING"}
+    ranked = find_nearest_vendors(184, "reefer")["vendors"]
+    assert [(v["vendorId"], v["liveEtaMin"]) for v in ranked] == [("VND-SANDHILLS", 23), ("VND-THERMOKING", 31)]
+
+
+@pytest.mark.parametrize(("text", "temperature", "milepost"), [
+    ("La temperatura está en 38 grados, voy en la milla 184", 38, 184),
+    ("The reefer reads +42°F", 42, None),
+    ("Subió de 38 a 42 grados", 42, None),
+    ("It is minus 4 degrees in the box", -4, None),
+    ("Engine temp is 150 degrees", 150, None),
+    ("I am at milepost 184", None, 184),
+])
+def test_planner_reads_reefer_temperatures(text, temperature, milepost):
+    plan = plan_turn(text, DispatchState())
+    assert (plan.reefer_temp, plan.milepost, plan.pin) == (temperature, milepost, None)
+
+
+def test_reefer_demo_replay_escalates_to_a_thermoking_technician(client, db_path):
+    demo = REEFER_DEMO
+    with reefer_call(client) as ws:
+        keypad(ws, demo["digits"])
+        assert speech(ws) == (
+            "Unidad 205 verificada. La telemetría marca una alarma del refrigerador a 38 grados. "
+            "¿Qué pasó y en qué milla está?"
+        )
+        rev1 = dispatch(ws, demo["report"]["text"])
+        first = state(client, "reefer")
+        opened = first["activeTicket"]
+        assert (opened["rev"], opened["vendorId"], opened["etaMin"], opened["reeferTempF"]) == (
+            1, "VND-SANDHILLS", 23, 38,
+        )
+        assert (opened["milepost"], opened["direction"], opened["priority"], opened["slaMinutes"]) == (
+            184, "WB", "CRITICAL", 45,
+        )
+        assert opened["poNumber"] == "PO-8421-1" and first["state"]["language"] == "es-US"
+        assert first["state"]["pinMethod"] == "keypad"
+
+        heard = rev1[:rev1.index(demo["bargeInAfter"]) + len(demo["bargeInAfter"])]
+        ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": heard, "durationUntilInterruptMs": 3000})
+        rev2 = dispatch(ws, demo["correction"]["text"])
+        assert rev2.startswith("Me interrumpió. Ajusto el reporte. La carga llegó a 42 grados y el límite es 40.")
+        assert "Platte Valley ThermoKing Mobile" in rev2 and "revisión 2" in rev2
+        second = state(client, "reefer")
+        ticket = second["activeTicket"]
+        assert second["revisions"][-1]["changes"] == [
+            "vendor: Sandhills -> ThermoKing", "reeferTemp: +38°F -> +42°F",
+        ]
+        assert (ticket["vendorId"], ticket["etaMin"], ticket["poNumber"]) == ("VND-THERMOKING", 31, "PO-8421-2")
+        assert ticket["openedAt"] == opened["openedAt"] and ticket["dispatchedAt"] >= opened["dispatchedAt"]
+        assert ticket["etaMin"] < ticket["slaMinutes"]
+        assert [sms["body"] for sms in second["smsLog"]][-1] == (
+            "YARDLINE DSP-8421 Rev 2 | UNIT-205 | I-80 MP 184 WB | reefer (cargo +42F) | "
+            "Platte Valley ThermoKing Mobile | ETA 31 min | CRITICAL"
+        )
+
+        packet = handoff_packet(ws, demo["escalation"]["text"])
+    assert (packet["severity"], packet["unitId"], packet["rev"], packet["reeferTempF"]) == (
+        "URGENT", "UNIT-205", 2, 42,
+    )
+    assert "Reefer at +42°F (cold-chain limit 40°F)." in packet["summary"]
+    frames = [event["type"] for event in state(client, "reefer")["protocolEvents"]]
+    assert frames[:3] == ["setup", "language", "text"] and frames.count("dtmf") == 4
+    assert frames.count("prompt") == 3 and {"interrupt", "rollback", "end"} <= set(frames)
+    with Database(db_path).connection() as conn:
+        rows = conn.execute(
+            "SELECT text FROM transcripts UNION ALL SELECT args_json || result_json FROM tool_calls"
+            " UNION ALL SELECT data_json FROM protocol_events"
+        ).fetchall()
+    assert demo["digits"] not in without_clocks(" ".join(row[0] for row in rows))
+
+
+def test_first_report_above_the_limit_goes_straight_to_a_certified_technician(client):
+    with call(client) as ws:
+        assert verify(ws, "My PIN is 7390") == (
+            "Unit 205 verified. Telemetry shows a reefer alarm at 38 degrees. What happened, and at which milepost?"
+        )
+        reply = dispatch(ws, "The reefer quit and it's reading 41 degrees at milepost 184")
+        assert reply.startswith("Cargo is at 41 degrees and the limit is 40. Sending a certified technician.")
+        assert state(client)["activeTicket"]["vendorId"] == "VND-THERMOKING"
+        refused = dispatch(ws, "Switch to Sandhills")
+        assert refused == "With cargo at 40 degrees or more I only send a certified reefer technician."
+        assert state(client)["activeTicket"]["rev"] == 1
+
+
+def test_telemetry_greeting_quotes_telematics_and_keeps_the_spoken_reading(client):
+    with call(client) as ws:
+        assert verify(ws, "My PIN is 7390 and it reads 44 degrees").startswith(
+            "Unit 205 verified. Telemetry shows a reefer alarm at 38 degrees."
+        )
+        assert state(client)["state"]["reeferTempF"] == 44
+        dispatch(ws, "Reefer is down at milepost 184")
+        assert state(client)["activeTicket"]["reeferTempF"] == 44
+
+
+def test_keypad_pin_applies_the_driver_language_until_the_caller_speaks(client):
+    with call(client) as ws:
+        keypad(ws, "7390")
+        assert ws.receive_json()["ttsLanguage"] == "es-US"
+        assert speech(ws).startswith("Unidad 205 verificada.")
+    with call(client, sid="CA-spoke", session="spoke", number=OTHER) as ws:
+        prompt(ws, "This is unit 205, my reefer is warm")
+        speech(ws)
+        keypad(ws, "7390")
+        assert speech(ws).startswith("Dispatch DSP-")
+        assert state(client, "spoke")["state"]["language"] == "en-US"
+
+
+def test_twiml_can_start_a_call_in_spanish(client):
+    def relay(query):
+        xml = ElementTree.fromstring(client.post(f"/twiml/voice{query}", data={"From": PHONE}).text)
+        element = xml.find("Connect/ConversationRelay")
+        parameters = {p.get("name"): p.get("value") for p in element.findall("Parameter")}
+        return element.get("ttsLanguage"), element.get("transcriptionLanguage"), parameters.get("language")
+
+    assert relay("?lang=es-US") == ("es-US", "es-US", "es-US")
+    assert relay("") == ("en-US", "en-US", None)
+    assert relay("?lang=fr-FR") == ("en-US", "en-US", None)
+
+
+def test_sla_clock_holds_and_purchase_orders_follow_the_vendor(db_path):
+    db = Database(db_path)
+    caller = db.caller_hash(PHONE)
+
+    def book(milepost, vendor, **kwargs):
+        return create_or_update_dispatch(
+            db, caller, "UNIT-205", milepost, "WB", "reefer", vendor, "CRITICAL", **kwargs
+        )
+
+    first = book(184, "VND-SANDHILLS", reefer_temp=38)
+    moved = book(185, "VND-SANDHILLS")
+    swapped = book(185, "VND-THERMOKING", reefer_temp=42)
+    assert [t["poNumber"] for t in (first, moved, swapped)] == ["PO-8421-1", "PO-8421-1", "PO-8421-2"]
+    assert moved["reeferTempF"] == 38 and moved["changes"] == ["milepost: 184 -> 185"]
+    assert first["openedAt"] == moved["openedAt"] == swapped["openedAt"]
+    assert book(185, "VND-THERMOKING")["changed"] is False
+
+
+def test_temperature_readings_never_count_as_pin_attempts():
+    for text in ("Subió 38 42 grados", "it went 38 42 degrees"):
+        assert plan_turn(text, DispatchState()).pin is None
+    assert plan_turn("My PIN is 7390 and it's 42 degrees", DispatchState()).pin == "7390"
+
+
+@pytest.mark.parametrize("language", [{}, [], 7, "fr-FR"])
+def test_relay_ignores_malformed_language_values(client, language):
+    with client.websocket_connect("/ws/relay") as ws:
+        ws.send_json({"type": "setup", "callSid": "SIM-ODD", "customParameters": {"language": language}})
+        assert speech(ws).startswith("Yardline fleet dispatch.")
+        ws.send_json({"type": "prompt", "voicePrompt": "hello", "lang": language, "last": True})
+        assert "four-digit" in speech(ws)
+
+
+def test_unit_418_ticket_stays_free_of_temperature_readings(client):
+    with call(client) as ws:
+        verify(ws)
+        dispatch(ws)
+        snap = state(client)
+    assert "reeferTempF" not in snap["activeTicket"] and snap["state"]["reeferTempF"] is None
+    assert "cargo" not in snap["smsLog"][0]["body"] and snap["activeTicket"]["slaMinutes"] == 60

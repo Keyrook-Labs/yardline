@@ -4,6 +4,7 @@ import {
   RelayClient,
   TwilioVoiceLine,
   api,
+  createSessionId,
   getConsoleKey,
   getStableSessionId,
   setConsoleKey as storeConsoleKey,
@@ -20,12 +21,15 @@ import type {
   ProtocolEvent,
   RelayInboundFrame,
   RollbackNotice,
+  ShiftInfo,
   StateSnapshot,
   ToolCall,
+  Vendor,
 } from './types';
 import { SpeechEngine } from './voice';
 import { Foley, installGestureUnlock } from './lib/foley';
-import { createDemoSessionId, runDemo, type DemoHost } from './lib/demo';
+import { DEMOS, REEFER_DEMO_SCRIPT, createDemoSessionId, requestedDemo, runDemo, type DemoHost } from './lib/demo';
+import { DEFAULT_SHIFT, SHIFTS, shiftOnLine, shiftStorageKey, type ShiftId } from './lib/shifts';
 import { commitKeys } from './lib/telemetry';
 
 /* ------------------------------------------------------------------ */
@@ -60,6 +64,18 @@ export const SCENARIO_CUES: readonly ScenarioCue[] = [
     text: "I've got smoke coming off the reefer compressor, could be hazmat. Get me a supervisor now.",
     lang: 'en-US',
   },
+];
+
+/** The Unit 205 cues speak the replay's own lines, so a manual run matches the scripted one. */
+export const REEFER_CUES: readonly ScenarioCue[] = [
+  {
+    step: 1,
+    label: 'Dial PIN 7390, report the reefer alarm at MP 184',
+    digits: REEFER_DEMO_SCRIPT.digits,
+    ...REEFER_DEMO_SCRIPT.report,
+  },
+  { step: 2, label: 'Barge-in: cargo at 42°F, send a ThermoKing technician', ...REEFER_DEMO_SCRIPT.correction },
+  { step: 3, label: 'Perishable load at risk: get a supervisor', ...REEFER_DEMO_SCRIPT.escalation },
 ];
 
 export const SPANISH_CORRECTION_CUE: ScenarioCue = {
@@ -122,6 +138,7 @@ export interface DemoState {
   status: 'idle' | 'running' | 'done';
   /** 1-4 while running or done, 0 when idle. */
   step: number;
+  shift: ShiftId;
 }
 
 function mergeById<T extends { id: string | number }>(base: T[], extra: T[], limit: number): T[] {
@@ -132,8 +149,15 @@ function mergeById<T extends { id: string | number }>(base: T[], extra: T[], lim
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+function initialShift(): ShiftId {
+  return (typeof window !== 'undefined' && requestedDemo(window.location.search)) || DEFAULT_SHIFT;
+}
+
 export function useDispatch() {
-  const [sessionId, setSessionId] = useState(() => getStableSessionId());
+  const [shift, setShift] = useState<ShiftId>(initialShift);
+  const shiftRef = useRef(shift);
+  const [roster, setRoster] = useState<ShiftInfo[]>([]);
+  const [sessionId, setSessionId] = useState(() => getStableSessionId(undefined, shiftStorageKey(shiftRef.current)));
   // Read at call time, so callbacks stay correct across a session switch.
   const sessionRef = useRef(sessionId);
 
@@ -142,7 +166,7 @@ export function useDispatch() {
   const [consoleStatus, setConsoleStatus] = useState<LinkStatus>('idle');
   const [relayStatus, setRelayStatus] = useState<LinkStatus>('idle');
   const [twilioStatus, setTwilioStatus] = useState<TwilioLineStatus>('unavailable');
-  const [language, setLanguage] = useState<LanguageCode>('en-US');
+  const [language, setLanguage] = useState<LanguageCode>(() => SHIFTS[shiftRef.current].language);
   const [streaming, setStreaming] = useState<StreamingTurn | null>(null);
   const [extraTools, setExtraTools] = useState<ToolCall[]>([]);
   const [extraFrames, setExtraFrames] = useState<ProtocolEvent[]>([]);
@@ -159,13 +183,13 @@ export function useDispatch() {
   const [cueIndex, setCueIndex] = useState(0);
   const [consoleKey, setConsoleKeyState] = useState(() => getConsoleKey());
   const [tab, setTab] = useState<DockTab>('dispatch');
-  const [demo, setDemo] = useState<DemoState>({ status: 'idle', step: 0 });
+  const [demo, setDemo] = useState<DemoState>(() => ({ status: 'idle', step: 0, shift: shiftRef.current }));
   const [ringing, setRinging] = useState(false);
   const [lineSounds, setLineSoundsState] = useState(true);
 
   const relayRef = useRef<RelayClient | null>(null);
   const openRef = useRef<Promise<RelayClient | null> | null>(null);
-  const languageRef = useRef<LanguageCode>('en-US');
+  const languageRef = useRef<LanguageCode>(SHIFTS[shiftRef.current].language);
   const streamingRef = useRef<StreamingTurn | null>(null);
   const suppressRef = useRef(false);
   const promptSentAtRef = useRef<number | null>(null);
@@ -230,7 +254,8 @@ export function useDispatch() {
       setExtraTools((prev) => prev.filter((t) => !toolIds.has(String(t.id))));
       const frameIds = new Set(snap.protocolEvents.map((e) => String(e.id)));
       setExtraFrames((prev) => prev.filter((e) => !frameIds.has(String(e.id))));
-      if (snap.state.language) applyLanguage(snap.state.language);
+      // An untouched session reports the default language, which must not override the shift's.
+      if (snap.active || snap.transcripts.length) applyLanguage(snap.state.language);
       if (snap.state.verified) setPinDigits('');
 
       // The live bubble stays until the reply is voiced, or until the server has rolled it back.
@@ -289,6 +314,10 @@ export function useDispatch() {
     api
       .state(sessionId)
       .then((s) => !cancelled && applySnapshot(s))
+      .catch(() => undefined);
+    api
+      .shifts()
+      .then((list) => !cancelled && setRoster(list))
       .catch(() => undefined);
     const live = new ConsoleLiveClient(sessionId, { onMessage: onConsoleMessage, onStatus: setConsoleStatus });
     live.start();
@@ -388,6 +417,7 @@ export function useDispatch() {
     if (relayRef.current?.isOpen) return Promise.resolve(relayRef.current);
     if (openRef.current) return openRef.current;
     const p = new Promise<RelayClient | null>((resolve) => {
+      const spoken = SHIFTS[shiftRef.current].language;
       const client = new RelayClient(sessionRef.current, {
         onFrame: onRelayFrame,
         onStatus: (status) => {
@@ -402,7 +432,7 @@ export function useDispatch() {
             setAwaiting(false);
           }
         },
-      });
+      }, spoken === 'en-US' ? undefined : spoken);
       relayRef.current = client;
       client.connect();
     });
@@ -417,7 +447,7 @@ export function useDispatch() {
   /** Any manual action on the line takes over from a running demo, and clears a finished one. */
   const takeover = useCallback(() => {
     demoRef.current?.abort();
-    setDemo((d) => (d.status === 'done' ? { status: 'idle', step: 0 } : d));
+    setDemo((d) => (d.status === 'done' ? { ...d, status: 'idle', step: 0 } : d));
   }, []);
 
   const answer = useCallback(() => {
@@ -610,13 +640,26 @@ export function useDispatch() {
     setLastRollback(null);
     setPinDigits('');
     setCueIndex(0);
-    applyLanguage('en-US');
+    applyLanguage(SHIFTS[shiftRef.current].language);
   }, [applyLanguage]);
+
+  /** Leaves the current call behind and shows `id` as a clean console. */
+  const openSession = useCallback(
+    (id: string) => {
+      dropLine();
+      sessionRef.current = id;
+      snapshotRef.current = null;
+      setSnapshot(null);
+      clearView();
+      setSessionId(id);
+    },
+    [clearView, dropLine],
+  );
 
   const reset = useCallback(async () => {
     hangup();
     clearView();
-    setDemo({ status: 'idle', step: 0 });
+    setDemo((d) => ({ ...d, status: 'idle', step: 0 }));
     try {
       applySnapshot(await api.reset(sessionRef.current));
       flash('Session reset. Corridor cleared.');
@@ -625,7 +668,7 @@ export function useDispatch() {
     }
   }, [applySnapshot, clearView, flash, hangup]);
 
-  const startDemo = useCallback(async () => {
+  const startDemo = useCallback(async (target: ShiftId = shiftRef.current) => {
     if (twilioRef.current?.isLive) {
       flash('Hang up the live call before starting the demo.');
       return;
@@ -633,24 +676,20 @@ export function useDispatch() {
     demoRef.current?.abort();
     const run = new AbortController();
     demoRef.current = run;
-    setDemo({ status: 'running', step: 1 });
+    shiftRef.current = target;
+    setShift(target);
+    setDemo({ status: 'running', step: 1, shift: target });
     const server = await api.health().catch(() => null);
     if (run.signal.aborted || demoRef.current !== run) return;
     if (!server || server.signatureEnforced) {
       demoRef.current = null;
-      setDemo({ status: 'idle', step: 0 });
+      setDemo({ status: 'idle', step: 0, shift: target });
       flash(server ? 'The demo replay needs the local simulator. This server only takes signed Twilio calls.' : 'Dispatch server unreachable.');
       return;
     }
 
     // A fresh, unsaved session: the operator's own session and ticket are left alone.
-    const session = createDemoSessionId();
-    dropLine();
-    sessionRef.current = session;
-    snapshotRef.current = null;
-    setSnapshot(null);
-    clearView();
-    setSessionId(session);
+    openSession(createDemoSessionId());
 
     const host: DemoHost = {
       ring: () => {
@@ -673,23 +712,45 @@ export function useDispatch() {
       ticketRev: () => snapshotRef.current?.activeTicket?.rev ?? 0,
       handedOff: () => Boolean(snapshotRef.current?.handoffPacket),
       show: setTab,
-      step: (step) => setDemo({ status: 'running', step }),
+      step: (step) => setDemo({ status: 'running', step, shift: target }),
     };
-    const outcome = await runDemo(host, { signal: run.signal });
+    const outcome = await runDemo(host, { signal: run.signal, script: DEMOS[target].script });
     if (demoRef.current !== run) return;
     demoRef.current = null;
-    setDemo(outcome === 'done' ? { status: 'done', step: 4 } : { status: 'idle', step: 0 });
+    setDemo(outcome === 'done' ? { status: 'done', step: 4, shift: target } : { status: 'idle', step: 0, shift: target });
     if (outcome === 'failed') flash('The demo replay could not finish. Press Demo Call to run it again.');
-  }, [clearView, cut, dropLine, engine, ensureLine, flash, foley, sendDigit, sendPrompt]);
+  }, [cut, engine, ensureLine, flash, foley, openSession, sendDigit, sendPrompt]);
 
   /** The Stop button: ends the script and hangs up the demo call. */
   const stopDemo = useCallback(() => {
     if (!demoRef.current) return;
     demoRef.current.abort();
     demoRef.current = null;
-    setDemo({ status: 'idle', step: 0 });
+    setDemo((d) => ({ ...d, status: 'idle', step: 0 }));
     dropLine();
   }, [dropLine]);
+
+  // A real phone call from the other unit moves the switcher and the map with it.
+  const activeShift = shiftOnLine(shift, snapshot?.state);
+
+  const selectShift = useCallback(
+    (next: ShiftId) => {
+      if (next === activeShift) return;
+      if (twilioRef.current?.isLive) {
+        flash('Hang up the live call before switching shifts.');
+        return;
+      }
+      demoRef.current?.abort();
+      demoRef.current = null;
+      shiftRef.current = next;
+      setShift(next);
+      setDemo({ status: 'idle', step: 0, shift: next });
+      const stable = getStableSessionId(undefined, shiftStorageKey(next));
+      // Already on that session means another unit called in on it: start clean.
+      openSession(stable === sessionRef.current ? createSessionId() : stable);
+    },
+    [activeShift, flash, openSession],
+  );
 
   const setLineSounds = useCallback(
     (on: boolean) => {
@@ -746,10 +807,17 @@ export function useDispatch() {
           ? 'thinking'
           : 'idle';
   const lineLive = relayStatus === 'open' || twilioStatus === 'live';
+  const preview = useMemo((): { milepost: number; vendors: Vendor[] } | null => {
+    const info = roster.find((r) => r.unit.unitId === activeShift);
+    if (info) return { milepost: info.unit.milepost, vendors: info.vendors };
+    return activeShift === DEFAULT_SHIFT ? null : { milepost: SHIFTS[activeShift].milepost, vendors: [] };
+  }, [activeShift, roster]);
   const canBargeIn = speaking || (streaming !== null && !streaming.done);
 
   return {
     sessionId,
+    shift: activeShift,
+    preview,
     snapshot,
     health,
     consoleStatus,
@@ -776,6 +844,7 @@ export function useDispatch() {
     demo,
     lineSounds,
     actions: {
+      selectShift,
       setTab,
       startDemo,
       stopDemo,

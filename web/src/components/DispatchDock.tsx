@@ -1,12 +1,13 @@
 import { useState, type FormEvent } from 'react';
 import { ArrowUp, Check } from 'lucide-react';
 import type { DispatchController, ScenarioCue } from '../useDispatch';
-import { SCENARIO_CUES, SPANISH_CORRECTION_CUE } from '../useDispatch';
+import { REEFER_CUES, SCENARIO_CUES, SPANISH_CORRECTION_CUE } from '../useDispatch';
 import { RadioHeader } from './RadioHeader';
 import { DispatchBoard } from './DispatchBoard';
 import { CallTranscript } from './CallTranscript';
 import { ToolAudit } from './ToolAudit';
-import { DEMO_STEPS } from '../lib/demo';
+import { DEMOS } from '../lib/demo';
+import type { ShiftId } from '../lib/shifts';
 import { countRollbacks } from '../lib/telemetry';
 import type { DockTab } from '../types';
 
@@ -36,6 +37,14 @@ export const CUE_STEPS: readonly CueStep[] = [
   { label: 'Compressor smoke handoff', detail: 'Possible hazmat, asks for a supervisor', cue: SCENARIO_CUES[2] },
 ];
 
+export const REEFER_CUE_STEPS: readonly CueStep[] = [
+  { label: 'Verify PIN 7390', detail: 'En español: reefer alarm, +38°F, MP 184 westbound', cue: REEFER_CUES[0] },
+  { label: '+42°F barge-in', detail: '“¡Espere! Ya subió a 42 grados”, ThermoKing technician', cue: REEFER_CUES[1] },
+  { label: 'Cold-chain handoff', detail: 'Perishable load at risk, asks for a supervisor', cue: REEFER_CUES[2] },
+];
+
+const CUES_BY_SHIFT: Record<ShiftId, readonly CueStep[]> = { 'UNIT-418': CUE_STEPS, 'UNIT-205': REEFER_CUE_STEPS };
+
 function Cues({ ctl }: { ctl: DispatchController }) {
   const [busy, setBusy] = useState(false);
   const snap = ctl.snapshot;
@@ -52,7 +61,8 @@ function Cues({ ctl }: { ctl: DispatchController }) {
       setBusy(false);
     }
   };
-  if (next >= CUE_STEPS.length) {
+  const cues = CUES_BY_SHIFT[ctl.shift];
+  if (next >= cues.length) {
     return (
       <div className="cues-done">
         <span className="cue-num">
@@ -64,7 +74,7 @@ function Cues({ ctl }: { ctl: DispatchController }) {
   }
   return (
     <ol className="cues" aria-label="Demo call cues">
-      {CUE_STEPS.map((s, i) => {
+      {cues.map((s, i) => {
         const state = i < next ? 'done' : i === next ? 'now' : 'later';
         return (
           <li key={s.label} className={`cue cue-${state}`}>
@@ -88,22 +98,23 @@ function Cues({ ctl }: { ctl: DispatchController }) {
 }
 
 function Replay({ ctl }: { ctl: DispatchController }) {
-  const { status, step } = ctl.demo;
+  const { status, step, shift } = ctl.demo;
   const done = status === 'done';
+  const steps = DEMOS[shift].steps;
   return (
     <div className={`replay${done ? ' done' : ''}`} role="status">
       <div className="replay-line">
         <span className="replay-dot" />
         <span className="replay-title">{done ? 'Guided replay complete' : 'Guided replay'}</span>
         <span className="mono replay-count">
-          {step} / {DEMO_STEPS.length}
+          {step} / {steps.length}
         </span>
       </div>
       {!done && (
         <>
-          <span className="replay-caption">{DEMO_STEPS[step - 1]}</span>
+          <span className="replay-caption">{steps[step - 1]}</span>
           <div className="replay-bar" aria-hidden="true">
-            {DEMO_STEPS.map((label, i) => (
+            {steps.map((label, i) => (
               <span key={label} className={i < step ? 'on' : undefined} />
             ))}
           </div>

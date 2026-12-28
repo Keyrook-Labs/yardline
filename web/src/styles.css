@@ -2525,6 +2525,582 @@ p {
 }
 
 /* ------------------------------------------------------------------ */
+/* Shift ribbon: switcher, dispatch steps and SLA clock                */
+/* ------------------------------------------------------------------ */
+
+.stage {
+  display: contents;
+}
+
+/* A new stretch of highway slides into place when the shift changes. */
+.pan-in {
+  animation: pan-in 520ms cubic-bezier(0.3, 0.7, 0.2, 1) both;
+}
+
+@keyframes pan-in {
+  from {
+    opacity: 0.3;
+    transform: translateX(36px);
+  }
+}
+
+.unit-callout.breach .callout-sub {
+  color: var(--crimson);
+  font-weight: 600;
+}
+
+.ribbon {
+  position: absolute;
+  top: 68px;
+  right: 16px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 40px;
+  padding: 0 14px 0 4px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(12px) saturate(1.4);
+  -webkit-backdrop-filter: blur(12px) saturate(1.4);
+  box-shadow: var(--shadow-float);
+  font: 600 12.5px var(--sans);
+  white-space: nowrap;
+}
+
+.shift-switch {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--surface-3);
+}
+
+.shift-switch button {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font: 600 12.5px var(--sans);
+  color: #5b6270;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.shift-switch button.on {
+  background: var(--obsidian);
+  color: #ffffff;
+  box-shadow: var(--shadow-tab);
+}
+
+.flow {
+  display: flex;
+  align-items: center;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.flow li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.flow li + li::before {
+  content: '';
+  width: 14px;
+  height: 2px;
+  margin: 0 2px 0 8px;
+  border-radius: 1px;
+  background: rgba(15, 23, 42, 0.12);
+}
+
+.flow li.flow-done + li::before {
+  background: #86c79a;
+}
+
+.flow li.flow-done {
+  color: var(--ink-2);
+}
+
+.flow li.flow-now {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.flow-num {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--surface-3);
+  color: #5b6270;
+  font: 600 11px var(--sans);
+}
+
+.flow-now .flow-num {
+  background: var(--orange);
+  color: #ffffff;
+}
+
+.flow-done .flow-num {
+  background: var(--emerald-wash);
+  color: var(--emerald);
+}
+
+.sla {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-2);
+}
+
+.sla::before {
+  content: '';
+  width: 1px;
+  height: 18px;
+  margin-right: 4px;
+  background: rgba(15, 23, 42, 0.12);
+}
+
+.sla-clock {
+  min-width: 46px;
+  font: 600 13.5px var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.sla-waiting .sla-clock {
+  color: var(--faint);
+}
+
+.sla-at-risk,
+.sla-at-risk .sla-clock {
+  color: var(--amber);
+}
+
+.sla-breached,
+.sla-breached .sla-clock {
+  color: var(--crimson);
+}
+
+.topbar.crowded .topbar-session,
+.topbar.crowded .topbar-session + .topbar-sep {
+  display: none;
+}
+
+/* Below the 1280 px target, only the current step keeps its label, so the strips stay clear of the dock. */
+@media (max-width: 1279px) {
+  .topbar-session,
+  .topbar-session + .topbar-sep {
+    display: none;
+  }
+
+  .flow li:not(.flow-now) .flow-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Printable work order                                                */
+/* ------------------------------------------------------------------ */
+
+.sheet-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+}
+
+.sheet-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(19, 23, 32, 0.64);
+  animation: fade-in 180ms ease-out both;
+}
+
+/* A4 proportions, sized to the viewport height. */
+.paper {
+  position: relative;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  width: 552px;
+  height: min(780px, calc(100vh - 20px));
+  overflow: auto;
+  padding: 20px 26px 14px;
+  border-top: 6px solid var(--obsidian);
+  border-radius: 3px;
+  background: #fffdf8;
+  box-shadow: 0 24px 60px rgba(8, 10, 16, 0.34), 0 2px 8px rgba(8, 10, 16, 0.2);
+  color: var(--ink);
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+  animation: rise 260ms ease-out both;
+}
+
+.paper > * {
+  flex: none;
+}
+
+.paper h3 {
+  margin: 0 0 3px;
+  padding-bottom: 2px;
+  border-bottom: 1px solid rgba(22, 27, 38, 0.24);
+  font: 700 10.5px var(--sans);
+}
+
+.paper-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 12px;
+  padding-bottom: 8px;
+  border-bottom: 2px solid var(--ink);
+}
+
+.paper-brand {
+  font: 600 11px var(--sans);
+  color: var(--orange-deep);
+}
+
+.paper-head h2 {
+  margin-top: 2px;
+  font: 700 17px/21px var(--sans);
+  letter-spacing: -0.01em;
+}
+
+.paper-id {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  white-space: nowrap;
+}
+
+.paper-number {
+  font: 600 20px/24px var(--mono);
+}
+
+.paper-rev {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.boxes {
+  display: grid;
+  grid-template-columns: 1.1fr 1.2fr 1fr;
+  margin-top: -9px;
+}
+
+.box {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 5px 8px 5px 0;
+  border-bottom: 1px solid rgba(22, 27, 38, 0.16);
+}
+
+.box-wide {
+  grid-column: span 2;
+}
+
+.box-label {
+  font: 500 9.5px var(--sans);
+  color: var(--muted);
+}
+
+.box-value {
+  font: 600 12.5px/16px var(--sans);
+}
+
+.box-value .mono {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.box-note {
+  display: block;
+  font: 500 10px/13px var(--sans);
+  color: var(--muted);
+}
+
+.over {
+  color: var(--crimson);
+}
+
+.stamp-cell {
+  display: grid;
+  place-items: center;
+  border-bottom: 1px solid rgba(22, 27, 38, 0.16);
+}
+
+.stamp {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 2px 12px 3px;
+  border: 3px double var(--emerald);
+  border-radius: 7px;
+  color: var(--emerald);
+  transform: rotate(-6deg);
+}
+
+.stamp-word {
+  font: 700 13.5px/17px var(--sans);
+  letter-spacing: 0.02em;
+}
+
+.stamp .mono {
+  font-size: 9px;
+}
+
+.paper-cargo {
+  margin-top: -4px;
+  font: 500 10.5px var(--sans);
+}
+
+.paper-cargo .box-label {
+  margin-right: 4px;
+}
+
+.paper-vendor {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 2px 18px;
+  padding: 7px 10px 8px;
+  border: 1.5px solid var(--ink);
+  border-radius: 5px;
+}
+
+.paper-vendor-main,
+.paper-figure {
+  display: flex;
+  flex-direction: column;
+}
+
+.paper-vendor-name {
+  font: 700 13.5px var(--sans);
+}
+
+.paper-vendor-meta {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.paper-figure-value {
+  font: 700 17px/22px var(--sans);
+  color: var(--orange-deep);
+}
+
+.paper-po {
+  font: 600 13px/22px var(--mono);
+}
+
+.paper-released {
+  grid-column: 1 / -1;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(22, 27, 38, 0.24);
+  font: 500 10px var(--sans);
+  color: var(--crimson-deep);
+}
+
+.paper-sla {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 5px 10px;
+  border-radius: 5px;
+  background: #f4f0e4;
+}
+
+.paper-sla > div {
+  display: flex;
+  flex-direction: column;
+}
+
+.paper-sla .mono {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.paper-sla-status {
+  margin-left: auto;
+  font: 700 11.5px var(--sans);
+}
+
+.paper-sla-status.sla-on-track {
+  color: var(--emerald);
+}
+
+.paper-sla-status.sla-at-risk {
+  color: var(--amber);
+}
+
+.paper-sla-status.sla-breached {
+  color: var(--crimson);
+}
+
+.paper-log table {
+  width: 100%;
+  border-collapse: collapse;
+  font: 500 10px/13px var(--sans);
+}
+
+.paper-log th,
+.paper-log td {
+  padding: 1px 8px 1px 0;
+  text-align: left;
+  vertical-align: top;
+}
+
+.paper-log th,
+.paper-log td:nth-child(2) {
+  width: 1%;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.paper-summary {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
+.paper-summary p {
+  font: 400 10.5px/14.5px var(--sans);
+}
+
+.paper > .paper-notes {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.paper-ruled {
+  flex: 1;
+  background: repeating-linear-gradient(transparent 0 21px, rgba(22, 27, 38, 0.14) 21px 22px);
+}
+
+.paper-sign {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+  margin-top: auto;
+}
+
+.paper-line {
+  display: flex;
+  align-items: flex-end;
+  height: 22px;
+  border-bottom: 1px solid var(--ink);
+  font: 600 10.5px var(--sans);
+}
+
+.paper-fine {
+  font: 400 9px var(--sans);
+  text-align: center;
+  color: var(--muted);
+}
+
+.sheet-actions {
+  position: relative;
+  align-self: flex-start;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 206px;
+  /* Starts under the top bar and ribbon, so neither is cut in half behind the panel. */
+  margin-top: 108px;
+  padding: 10px;
+  border-radius: 16px;
+  background: var(--obsidian);
+  box-shadow: var(--shadow-float);
+}
+
+.sheet-btn {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 11px;
+  background: var(--surface);
+  box-shadow: var(--shadow-float);
+  font: 600 13px var(--sans);
+  color: var(--ink);
+}
+
+.sheet-btn:hover {
+  background: var(--surface-2);
+}
+
+.sheet-btn.primary {
+  background: linear-gradient(180deg, #f36b20 0%, var(--orange) 100%);
+  color: #ffffff;
+}
+
+.sheet-hint {
+  padding: 2px 4px;
+  font: 500 12px/1.4 var(--sans);
+  color: rgba(255, 255, 255, 0.72);
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm;
+  }
+
+  .app:has(.sheet-overlay) {
+    width: auto;
+    height: auto;
+    overflow: visible;
+  }
+
+  body:has(.sheet-overlay),
+  html:has(.sheet-overlay) {
+    height: auto;
+    overflow: visible;
+    background: #ffffff;
+  }
+
+  .app:has(.sheet-overlay) .stage,
+  .sheet-scrim,
+  .sheet-actions {
+    display: none;
+  }
+
+  .sheet-overlay {
+    position: static;
+    display: block;
+  }
+
+  /* The on-screen sheet, enlarged to fill one A4 page inside 10 mm margins. */
+  .paper {
+    height: 776px;
+    overflow: hidden;
+    margin: 0 auto;
+    box-shadow: none;
+    animation: none;
+    zoom: 1.29;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Motion                                                              */
 /* ------------------------------------------------------------------ */
 

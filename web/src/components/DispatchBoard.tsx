@@ -41,6 +41,8 @@ export function describeChange(change: string): ChangeChip {
       return { label: 'Priority', from: d.from && sentence(d.from), to: sentence(d.to) };
     case 'direction':
       return { label: 'Direction', from: d.from, to: d.to };
+    case 'reeferTemp':
+      return { label: 'Reefer', from: d.from, to: d.to };
     default:
       return { label: d.field ? sentence(d.field) : null, from: d.from, to: d.to };
   }
@@ -92,7 +94,10 @@ function WorkOrder({ ticket, diff }: { ticket: DispatchTicket; diff?: ReactNode 
         </div>
         <div>
           <dt>Fault</dt>
-          <dd>{sentence(ticket.issueType)}</dd>
+          <dd>
+            {sentence(ticket.issueType)}
+            {ticket.reeferTempF !== null && ` · ${ticket.reeferTempF > 0 ? '+' : ''}${ticket.reeferTempF}°F`}
+          </dd>
         </div>
         <div>
           <dt>Priority</dt>
