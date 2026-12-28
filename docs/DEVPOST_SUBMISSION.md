@@ -38,7 +38,7 @@ Call Yardline and enter a PIN. It identifies the truck and cargo, takes the prob
 
 ### Accomplishments we're proud of
 
-One phone call covers verification, dispatch, a bilingual correction and a briefed handoff. 102 automated tests (58 pytest, 44 Vitest) cover signatures, barge-in, redaction, revisions and handoff.
+One phone call covers verification, dispatch, a bilingual correction and a briefed handoff. 135 automated tests (58 pytest, 77 Vitest) cover signatures, barge-in, redaction, revisions and handoff.
 
 ### What we learned
 
