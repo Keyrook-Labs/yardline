@@ -6,6 +6,8 @@ Hands-free fleet and roadside dispatch over the phone, built on Twilio Conversat
 
 A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a roadside vendor, opens a ticket and texts a dispatch card. The driver can interrupt with a correction in English or Spanish, and an emergency goes to a supervisor who hears a private briefing first.
 
+![Yardline I-80 Nebraska live roadside dispatch console with bilingual barge-in and vendor dispatch card](docs/screenshot-console.png)
+
 ![Yardline Architecture](docs/architecture.svg)
 
 ## Quickstart (no keys)
@@ -49,7 +51,7 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 
 ## Tests
 
-78 tests: 49 pytest and 29 Vitest.
+135 tests: 58 pytest and 77 Vitest.
 
 ```sh
 .venv/bin/pytest -q
