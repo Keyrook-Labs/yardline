@@ -206,8 +206,11 @@ def create_app(db_path=None):
             packet = None
         root = Element("Response")
         if not isinstance(packet, dict) or not packet:
-            if form.get("SessionStatus") == "failed":
-                SubElement(root, "Say").text = "The dispatch connection ended unexpectedly. Please call back."
+            if form.get("SessionStatus") in {"failed", "error"} or form.get("ErrorCode") or form.get("ErrorMessage"):
+                SubElement(root, "Say").text = (
+                    "The dispatch connection ended unexpectedly. If anyone is in immediate danger, hang up and call 911 now, "
+                    "or call back."
+                )
             return twiml(root)
         briefing = whisper_briefing(packet.get("summary") or packet.get("reason") or "A supervisor was requested.")
         number = os.getenv("SUPERVISOR_TRANSFER_NUMBER")
@@ -240,7 +243,7 @@ def create_app(db_path=None):
         """Twilio's <Dial action>: what became of the supervisor leg."""
         form = await twilio_form(request)
         root = Element("Response")
-        if form.get("DialCallStatus") in {"completed", "answered"}:
+        if form.get("DialCallStatus") in {"completed", "answered"} and form.get("DialBridged") != "false":
             app.state.relay.set_handoff_status(form.get("CallSid"), "completed")
             return twiml(root)
         call = app.state.relay.set_handoff_status(form.get("CallSid"), "unavailable")

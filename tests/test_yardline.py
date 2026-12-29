@@ -2371,3 +2371,11 @@ def test_watch_live_calls_needs_the_console_key_when_set(client, monkeypatch):
         pytest.fail("Live feed opened without the key")
     with client.websocket_connect("/ws/live", subprotocols=["yardline", "auth.test-console"]) as watcher:
         assert watcher.receive_json()["snapshot"] is None
+
+
+def test_dial_bridged_false_and_relay_error_code_play_emergency_fallback(client):
+    res = client.post("/twilio/dial-status", data={"CallSid": CALL_SID, "DialCallStatus": "completed", "DialBridged": "false"})
+    assert res.status_code == 200 and "911" in res.text and "<Hangup" in res.text
+
+    err = client.post("/twiml/handoff", data={"CallSid": CALL_SID, "ErrorCode": "64001"})
+    assert err.status_code == 200 and "911" in err.text and "<Say" in err.text
