@@ -69,7 +69,7 @@ def create_app(db_path=None):
         app.state.relay = Relay(Database(db_path))
         yield
 
-    app = FastAPI(title="YARDLINE", version="2.4.0", lifespan=lifespan)
+    app = FastAPI(title="YARDLINE", version="2.5.0", lifespan=lifespan)
     external = urlsplit(os.getenv("PUBLIC_BASE_URL", ""))
     origins = [f"{external.scheme}://{external.netloc}"] if external.netloc else []
     app.add_middleware(

@@ -4,7 +4,9 @@ import hashlib
 import hmac
 import json
 import re
+import sys
 import threading
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -21,7 +23,7 @@ from starlette.websockets import WebSocketDisconnect
 from twilio.base.exceptions import TwilioRestException
 
 from server.app import create_app
-from server.audit import redact_text, redact_value, wire_record
+from server.audit import INVISIBLE, redact_text, redact_value, wire_record
 from server.db import Database
 from server.fleet import (
     DispatchState, create_or_update_dispatch, find_nearest_vendors, lookup_unit_telemetry,
@@ -113,7 +115,7 @@ def dispatch(ws, text="My tire blew out at milepost 142 eastbound"):
 def test_health_and_default_snapshot(client):
     assert client.get("/api/health").json() == {
         "status": "ok",
-        "version": "2.4.0",
+        "version": "2.5.0",
         "llmProvider": "mock",
         "twilioConfigured": False,
         "voiceSdkConfigured": False,
@@ -1257,7 +1259,7 @@ def test_audit_export_of_the_unit_418_replay(client, monkeypatch):
     assert response.headers["Content-Type"] == "application/json"
     assert response.headers["Cache-Control"] == "no-store"
     doc = response.json()
-    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.4.0"
+    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.5.0"
     assert doc["session"]["pinMethod"] == "keypad" and doc["session"]["unitId"] == "UNIT-418"
 
     frames = doc["frames"]
@@ -1365,6 +1367,88 @@ def test_audit_reports_frames_dropped_past_the_limit(client, monkeypatch):
         verify(ws)
     doc = audit(client)
     assert len(doc["frames"]) == 5 and doc["droppedFrames"] == doc["frames"][0]["seq"] - 1 > 0
+
+
+# v2.5: an invisible character cannot carry a number or key past redaction.
+
+ZWSP = "\u200b"
+SPANISH_TEXT = "¡Espere! Soy la señora Muñoz; el camión está aquí en México, rápido, según último aviso."
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    (ZWSP.join(["+1", "402", "555", "0123"]), "•••• 0123"),
+    ("\ufeff308\u00ad-555\u00ad-0123", "•••• 0123"),
+    ("(4\u200d02) 55\u20605-01\u202e23", "•••• 0123"),
+    ("+1\x004025550123\U000e0041", "•••• 0123"),
+    # A no-break space is not invisible, but it reads as a space, so it separates digits like one.
+    ("+1\u00a0402\u202f555\u20070123", "•••• 0123"),
+    ("AC" + ZWSP + "0123456789abcdef" * 2, "AC••••"),
+    (TWILIO_KEY[:9] + "\u00ad" + TWILIO_KEY[9:], "SK••••"),
+    ("sk" + ZWSP + LLM_KEY[2:], "sk-••••"),
+    ("AI\u2060za" + "Ab3d" * 8, "AIza••••"),
+    ("Bear\ufeffer abcdefgh\u200b12345678", "Bearer [redacted]"),
+    (JWT.replace(".", "\u200c."), "[redacted token]"),
+    ("4\u200b8\u200b1\u200b2", "••••"),
+    ("fo\u200bur eight o\u00adne two", "••••"),
+])
+def test_audit_redacts_across_invisible_characters(text, expected):
+    for speech_text in (True, False):
+        assert redact_text(f"dato: {text}, fin", speech=speech_text) == f"dato: {expected}, fin"
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    # Dropping the invisible character must not weld the number or key onto a neighbor and let it through.
+    ("Marco\u200b+14025550123", "Marco•••• 0123"),
+    ("al\u200b4025550123", "al•••• 0123"),
+    ("4025550123\u200bext", "•••• 0123ext"),
+    ("4025550123\u200b4025550144", "•••• 0144"),
+    ("x\u200b" + TWILIO_ACCOUNT, "xAC••••"),
+    ("x\u200bBearer abcdefgh12345678", "xBearer [redacted]"),
+    ("pin\u200b1111", "pin••••"),
+    # A license mention still drops everything after it, split or welded.
+    ("my C\u200bDL is NE1234567", "my [redacted]"),
+    ("my\u200bCDL is NE1234567", "my[redacted]"),
+    # Nor may a split number pass for one of the server's ticket IDs.
+    ("DSP-4025\u200b550123", "DSP-•••• 0123"),
+])
+def test_audit_invisible_characters_cannot_weld_a_number_out_of_reach(text, expected):
+    assert redact_text(text) == expected
+    assert redact_text(expected) == expected
+
+
+def test_audit_redaction_keeps_spanish_driver_text_and_dispatch_facts():
+    said = f"{SPANISH_TEXT} Mi número es +1{ZWSP}402{ZWSP}555{ZWSP}0123."
+    assert redact_text(said, speech=True) == f"{SPANISH_TEXT} Mi número es •••• 0123."
+    # A decomposed accent (n followed by U+0303) is part of a letter, not an invisible character.
+    decomposed = unicodedata.normalize("NFD", SPANISH_TEXT)
+    assert redact_text(decomposed, speech=True) == decomposed != SPANISH_TEXT
+    assert redact_text(f"DSP-8421 {ZWSP} PO-8421-2{ZWSP}, ETA 19 min") == "DSP-8421  PO-8421-2, ETA 19 min"
+    assert redact_text("2026-12-28T21:55:00Z\ufeff") == "2026-12-28T21:55:00Z"
+
+
+def test_audit_masks_a_split_secret_and_a_split_partial_transcript(monkeypatch):
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "9f8e7d6c5b4a39281706f5e4d3c2b1a0")
+    assert redact_text("auth 9f8e7d6c5b4a3928\u200b1706f5e4d3c2b1a0") == "auth [redacted secret]"
+    partial = wire_record(1, 0, "in", {"type": "prompt", "voicePrompt": "mi pin es cua\u200btro och\u00ado", "last": False})
+    assert partial["data"]["voicePrompt"] == "mi pin es • •"
+
+
+def test_audit_invisible_class_covers_every_unicode_format_character():
+    formats = (chr(code) for code in range(sys.maxunicode + 1) if unicodedata.category(chr(code)) == "Cf")
+    assert [hex(ord(char)) for char in formats if not INVISIBLE.match(char)] == []
+
+
+def test_audit_export_redacts_split_numbers_and_keys_from_a_live_call(client):
+    number = ZWSP.join(["+1", "402", "555", "0199"])
+    spoken = f"{SPANISH_TEXT} Llame al {number}, clave AC{ZWSP}{TWILIO_ACCOUNT[2:]}"
+    with demo_call(client, "SIM-split-test", "SIM-SPLIT") as ws:
+        prompt(ws, spoken)
+        speech(ws)
+    doc = audit(client, "SIM-split-test")
+    said = next(f["data"]["voicePrompt"] for f in doc["frames"] if f["type"] == "prompt")
+    assert said == f"{SPANISH_TEXT} Llame al •••• 0199, clave AC••••"
+    assert ZWSP not in json.dumps(doc, ensure_ascii=False)
+    assert leaked(doc, "402555", TWILIO_ACCOUNT[2:]) == []
 
 
 # v2.4: the browser simulator's own socket, walled off from phone and WebRTC calls.
@@ -1566,7 +1650,7 @@ def test_shift_summary_of_a_quiet_shift(client):
     response = client.get("/api/shift/summary")
     assert response.headers["Cache-Control"] == "no-store"
     summary = response.json()
-    assert summary["schema"] == "yardline.shift/v1" and summary["server"] == {"version": "2.4.0"}
+    assert summary["schema"] == "yardline.shift/v1" and summary["server"] == {"version": "2.5.0"}
     assert summary["window"] == {"hours": 12} and summary["assumptions"]
     assert set(summary["totals"].values()) == {0}
     assert [(i["unitId"], i["status"], i["dispatch"], i["loadValueUsd"]) for i in summary["incidents"]] == [
@@ -1650,7 +1734,7 @@ def test_shift_summary_redacts_every_string():
         }}],
     }
     caller = SimpleNamespace(caller_hash="h1", active=False, state=DispatchState(), caller=OTHER, simulated=False)
-    summary = build_shift_summary(records, [caller], version="2.4.0", now=datetime(2027, 1, 15, 9, tzinfo=timezone.utc))
+    summary = build_shift_summary(records, [caller], version="2.5.0", now=datetime(2027, 1, 15, 9, tzinfo=timezone.utc))
     tire = incident(summary, "UNIT-418")
     assert tire["dispatch"]["vendorName"] == "Call •••• 0199 key sk-••••"
     assert tire["escalation"]["reason"] == "Bearer [redacted] SK•••• •••• 0124"

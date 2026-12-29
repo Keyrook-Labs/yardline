@@ -108,21 +108,65 @@ export function marginText(marginMin: number, slaMinutes: number): string {
 }
 
 /* The same patterns as server/audit.py, so nothing shaped like a number or key survives the export. */
-const CREDENTIAL =
-  /(?<![A-Za-z0-9])(?:(AC|SK)(?=[A-Za-z]*[0-9])[A-Za-z0-9]{16,}|(sk-)[A-Za-z0-9_-]{8,}|(AIza)[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{4,1024})/g;
-const BEARER = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
-const PHONE =
-  /(?<![A-Za-z0-9+])(?:\+[0-9](?:[ ().-]{0,2}[0-9]){6,14}|(?:1[ .-])?\(?[0-9]{3}\)?[ .-]{0,2}[0-9]{3}[ .-]?[0-9]{4}|[0-9]{10,15}|[0-9]{3}-[0-9]{4})(?![A-Za-z0-9])/g;
 
-/** Masks Twilio and LLM credentials, and keeps only the last four digits of a phone number. */
+/* Code points that render as nothing: controls other than tabs and line breaks, Unicode format characters
+   (zero-width space, soft hyphen, byte order mark, bidi marks, tags) and the other default-ignorables. */
+const INVISIBLE = /(?![\t\n\v\f\r])[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+/* No-break, thin and ideographic spaces read as a space, so they must separate digits like one. */
+const ODD_SPACE = /[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g;
+/* Each SPLIT_ pattern is used on text with its invisible characters taken out. That can glue a word, or a
+   second number, onto a match, so none of them lets a neighboring letter excuse it. */
+const CREDENTIAL_SHAPES = String.raw`(?:(AC|SK)(?=[A-Za-z]{0,64}[0-9])[A-Za-z0-9]{16,}|(sk-)[A-Za-z0-9_-]{8,}|(AIza)[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{4,1024})`;
+const SPLIT_CREDENTIAL = new RegExp(CREDENTIAL_SHAPES, 'g');
+const CREDENTIAL = new RegExp(`(?<![A-Za-z0-9])${CREDENTIAL_SHAPES}`, 'g');
+const SPLIT_BEARER = /(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const BEARER = new RegExp(String.raw`\b${SPLIT_BEARER.source}`, 'gi');
+const PHONE_SHAPES = String.raw`\+[0-9](?:[ ().-]{0,2}[0-9]){6,14}|(?:1[ .-])?\(?[0-9]{3}\)?[ .-]{0,2}[0-9]{3}[ .-]?[0-9]{4}|[0-9]{10,15}|[0-9]{3}-[0-9]{4}`;
+const SPLIT_PHONE = new RegExp(String.raw`(?<![0-9])(?:${PHONE_SHAPES}|\+?[0-9]{10,})(?![0-9])`, 'g');
+const PHONE = new RegExp(`(?<![A-Za-z0-9+])(?:${PHONE_SHAPES})(?![A-Za-z0-9])`, 'g');
+
+type Replacer = (match: string, ...groups: (string | undefined)[]) => string;
+
+/** `replace` as if `text` had no invisible characters. Those outside a match stay where they are. */
+function across(text: string, pattern: RegExp, replace: Replacer): string {
+  if (text.search(INVISIBLE) < 0) return text;
+  let joined = '';
+  const at: number[] = []; // Where each UTF-16 unit of `joined` sits in `text`.
+  let index = 0;
+  for (const char of text) {
+    if (char.search(INVISIBLE) < 0) {
+      joined += char;
+      for (let unit = 0; unit < char.length; unit++) at.push(index + unit);
+    }
+    index += char.length;
+  }
+  let out = '';
+  let done = 0;
+  for (const match of joined.matchAll(pattern)) {
+    out += text.slice(done, at[match.index]) + replace(match[0], ...match.slice(1));
+    done = at[match.index + match[0].length - 1] + 1;
+  }
+  return out + text.slice(done);
+}
+
+/** One rule, across invisible characters and then as usual, so one can neither hide a match nor cost one. */
+function mask(text: string, pattern: RegExp, split: RegExp, replace: Replacer): string {
+  return across(text, split, replace).replace(pattern, replace);
+}
+
+/**
+ * Masks Twilio and LLM credentials, and keeps only the last four digits of a phone number.
+ * An invisible character hides neither: both rules also match across it, and it is dropped afterwards.
+ */
 export function redact(text: string): string {
-  return text
-    .replace(CREDENTIAL, (_match, twilio?: string, openai?: string, google?: string) => {
-      const prefix = twilio ?? openai ?? google;
-      return prefix ? `${prefix}••••` : '[redacted token]';
-    })
-    .replace(BEARER, '$1 [redacted]')
-    .replace(PHONE, (match) => `•••• ${match.replace(/[^0-9]/g, '').slice(-4)}`);
+  let out = text.replace(ODD_SPACE, ' ');
+  out = mask(out, CREDENTIAL, SPLIT_CREDENTIAL, (_match, twilio, openai, google) => {
+    const prefix = twilio ?? openai ?? google;
+    return prefix ? `${prefix}••••` : '[redacted token]';
+  });
+  out = mask(out, BEARER, SPLIT_BEARER, (_match, scheme) => `${scheme} [redacted]`);
+  out = mask(out, PHONE, SPLIT_PHONE, (match) => `•••• ${match.replace(/[^0-9]/g, '').slice(-4)}`);
+  return out.replace(INVISIBLE, '');
 }
 
 /** One line of literal text: a recorded value can never open a table cell, link, tag or emphasis. */

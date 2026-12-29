@@ -14,6 +14,11 @@ A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a
 
 ![Yardline Architecture](docs/architecture.svg)
 
+## New in v2.5
+
+- **Redaction reads through invisible characters.** A phone number or key split by zero-width spaces, soft hyphens, byte order marks or bidi marks is masked in the audit export and the shift brief. The server does this, and the browser checks the brief again. No-break and thin spaces count as spaces. Removing an invisible character cannot glue a word onto a number and let it through, and Spanish accents stay as typed.
+- **One demo script for the whole story.** [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md) runs both breakdowns, the shift brief, the audit export and the A4 work order in 2:50, with a browser-only fallback.
+
 ## New in v2.4
 
 - **Shift brief.** The **Shift brief** button rolls up the last 12 hours, one row per unit: SLA status, supervisor escalation, ticket, vendor, ETA, SLA margin and load. The totals are load value protected, SLA minutes saved against manual dispatch, dispatches resolved, EN↔ES mid-call handoffs and detention avoided. **Export Shift Brief (.md)** saves it as a morning handoff for the fleet VP, with phone numbers and keys redacted. The data comes from `GET /api/shift/summary`, which answers `401` without the key when `CONSOLE_API_KEY` is set.
@@ -78,7 +83,7 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 
 ## Tests
 
-331 tests: 166 pytest and 165 Vitest.
+371 tests: 193 pytest and 178 Vitest.
 
 ```sh
 .venv/bin/pytest -q
@@ -92,7 +97,7 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 - With `CONSOLE_API_KEY` unset, session state and the audit log are readable by anyone who knows the session ID, and the shift brief by anyone who can reach the server. Set it and enter it under **Protocol → Operator console key**.
 - With signature checks off, `/ws/relay` still accepts any client. Keep them on for anything public.
 - The audit log covers the session's latest call, plus that caller's ticket revisions and SMS cards. Wire frames are held in memory (up to 5,000 per call), so a restart clears them.
-- Audit redaction is pattern-based. It masks digits and spoken single digits in English and Spanish, but not a PIN said as compound numbers ("forty-eight twelve", "double one"), which the dispatcher does not accept as a PIN either.
+- Audit redaction is pattern-based. It masks digits and spoken single digits in English and Spanish, but not a PIN said as compound numbers ("forty-eight twelve", "double one"), which the dispatcher does not accept as a PIN either. It can also miss a number written with full-width digits or typographic dashes, or run into an extension (`555-0123x45`).
 - The impact and shift figures come from demo vendor ETAs, demo load manifests and an assumed manual baseline. They are not measured savings.
 - The shift brief counts one incident per unit, its latest ticket. It does not track whether the roadside repair was completed.
 

@@ -49,24 +49,43 @@ DIFF_FIELDS = (
 TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?")
 # Ticket and PO numbers issued by the server, which would otherwise read as four-digit PINs.
 SERVER_ID = re.compile(r"(?<![A-Za-z0-9])(?:DSP-[0-9]{1,6}|PO-[0-9]{1,6}-[0-9]{1,3})(?![A-Za-z0-9])")
-CREDENTIAL = re.compile(
-    r"(?<![A-Za-z0-9])(?:"
-    r"(AC|SK)(?=[A-Za-z]*[0-9])[A-Za-z0-9]{16,}"  # Twilio account and API key SIDs
+# Code points that render as nothing: controls other than tabs and line breaks, Unicode format characters
+# (zero-width space, soft hyphen, byte order mark, bidi marks, tags) and the other default-ignorables.
+INVISIBLE = re.compile(
+    r"[\x00-\x08\x0e-\x1f\x7f-\x9f\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160"
+    r"\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0"
+    r"\ufff0-\ufffb\U000110bd\U000110cd\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
+    r"\U000e0000-\U000e0fff]"
+)
+# More of the same token, hidden behind invisible characters.
+HIDDEN_TAIL = re.compile(f"(?:{INVISIBLE.pattern})+[A-Za-z0-9]")
+# No-break, thin and ideographic spaces read as a space, so they must separate digits like one.
+ODD_SPACE = re.compile(r"[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]")
+# Each SPLIT_ pattern is used on text with its invisible characters taken out. That can glue a word, or a
+# second number, onto a match, so none of them lets a neighboring letter excuse it.
+CREDENTIAL_SHAPES = (
+    r"(?:"
+    r"(AC|SK)(?=[A-Za-z]{0,64}[0-9])[A-Za-z0-9]{16,}"  # Twilio account and API key SIDs
     r"|(sk-)[A-Za-z0-9_-]{8,}"  # OpenAI and Anthropic keys
     r"|(AIza)[A-Za-z0-9_-]{20,}"  # Google API keys
     # JWTs such as Voice SDK tokens. Bounded segments keep hostile input from going quadratic.
     r"|eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{4,1024}"
     r")"
 )
-BEARER = re.compile(r"\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}", re.I)
-PHONE = re.compile(
-    r"(?<![A-Za-z0-9+])(?:"
+SPLIT_CREDENTIAL = re.compile(CREDENTIAL_SHAPES)
+CREDENTIAL = re.compile(r"(?<![A-Za-z0-9])" + CREDENTIAL_SHAPES)
+SPLIT_BEARER = re.compile(r"(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}", re.I)
+BEARER = re.compile(r"\b" + SPLIT_BEARER.pattern, re.I)
+PHONE_SHAPES = (
     r"\+[0-9](?:[ ().-]{0,2}[0-9]){6,14}"
     r"|(?:1[ .-])?\(?[0-9]{3}\)?[ .-]{0,2}[0-9]{3}[ .-]?[0-9]{4}"
     r"|[0-9]{10,15}"
     r"|[0-9]{3}-[0-9]{4}"
-    r")(?![A-Za-z0-9])"
 )
+SPLIT_PHONE = re.compile(rf"(?<![0-9])(?:{PHONE_SHAPES}|\+?[0-9]{{10,}})(?![0-9])")
+PHONE = re.compile(rf"(?<![A-Za-z0-9+])(?:{PHONE_SHAPES})(?![A-Za-z0-9])")
+# A license or CDL mention drops the rest of the string.
+LICENSE_TAIL = re.compile(f"(?:{LICENSE_FIELD.pattern}).*", re.I | re.S)
 MASKED_TAIL = re.compile(PIN_MASK + r" [0-9]{4}")
 # The kept tail of a masked phone number must survive a second pass.
 UNMASKED = rf"(?<!{PIN_MASK} )(?<![A-Za-z0-9])"
@@ -79,18 +98,40 @@ FOUR_DIGITS = re.compile(UNMASKED + r"[0-9]{4}(?![A-Za-z0-9])")
 KNOWN_PIN = re.compile("|".join(PINS.values()))
 
 
+def visible(text):
+    """`text` as a reader sees it."""
+    return ODD_SPACE.sub(" ", INVISIBLE.sub("", text))
+
+
+def _across(pattern, replace, text):
+    """pattern.sub() as if `text` had no invisible characters. Those outside a match stay where they are."""
+    if not INVISIBLE.search(text):
+        return text
+    at = [index for index, char in enumerate(text) if not INVISIBLE.match(char)]
+    pieces, done = [], 0
+    for match in pattern.finditer("".join(text[index] for index in at)):
+        pieces += text[done:at[match.start()]], replace(match)
+        done = at[match.end() - 1] + 1
+    return "".join(pieces) + text[done:]
+
+
+def _mask(pattern, replace, text, *, split=None):
+    """One rule, across invisible characters and then as usual, so one can neither hide a match nor cost one."""
+    return pattern.sub(replace, _across(split or pattern, replace, text))
+
+
 def mask_credentials(text):
     for name in SECRET_VARS:
-        secret = os.getenv(name, "")
+        secret = visible(os.getenv(name, ""))
         if len(secret) >= 8:
-            text = text.replace(secret, "[redacted secret]")
-    text = BEARER.sub(r"\1 [redacted]", text)
+            text = _mask(re.compile(re.escape(secret)), lambda _: "[redacted secret]", text)
+    text = _mask(BEARER, lambda match: f"{match[1]} [redacted]", text, split=SPLIT_BEARER)
 
     def mask(match):
         prefix = match[1] or match[2] or match[3]
         return prefix + PIN_MASK if prefix else "[redacted token]"
 
-    return CREDENTIAL.sub(mask, text)
+    return _mask(CREDENTIAL, mask, text, split=SPLIT_CREDENTIAL)
 
 
 def _mask_phone(match):
@@ -103,26 +144,29 @@ def _mask_group(match):
 
 
 def redact_text(text, *, speech=False):
-    """Masks credentials, phone numbers and PINs in one string. Safe to apply twice."""
-    if TIMESTAMP.fullmatch(text):
-        return text
-    parts = LICENSE_FIELD.split(mask_credentials(text), maxsplit=1)
-    text = parts[0] + ("[redacted]" if len(parts) > 1 else "")
+    """Masks credentials, phone numbers and PINs in one string. Safe to apply twice.
+
+    An invisible character hides nothing: every rule also matches across it, and it is dropped afterwards.
+    """
+    if TIMESTAMP.fullmatch(visible(text)):
+        return visible(text)
+    text = _mask(LICENSE_TAIL, lambda _: "[redacted]", mask_credentials(ODD_SPACE.sub(" ", text)))
     kept = []
 
     def keep(match):
-        if KNOWN_PIN.search(match[0]):
+        # Digits or letters hiding behind an invisible character make this something other than an ID.
+        if KNOWN_PIN.search(match[0]) or HIDDEN_TAIL.match(match.string, match.end()):
             return match[0]
         kept.append(match[0])
         return chr(0xE000 + len(kept) - 1)
 
     if not speech:
         text = SERVER_ID.sub(keep, text)
-    text = PHONE.sub(_mask_phone, text)
-    text = KNOWN_PIN.sub(PIN_MASK, text)
-    text = SPOKEN_PIN.sub(PIN_MASK, text)
-    text = FOUR_DIGITS.sub(PIN_MASK, text)
-    text = DIGIT_GROUP.sub(_mask_group, text)
+    text = _mask(PHONE, _mask_phone, text, split=SPLIT_PHONE)
+    text = _mask(KNOWN_PIN, lambda _: PIN_MASK, text)
+    text = _mask(SPOKEN_PIN, lambda _: PIN_MASK, text)
+    text = _mask(FOUR_DIGITS, lambda _: PIN_MASK, text)
+    text = INVISIBLE.sub("", _mask(DIGIT_GROUP, _mask_group, text))
     # Whatever the dispatcher's own parser would still read as a PIN never leaves in caller speech.
     if speech and extract_pin(TEMPERATURE.sub(" ", normalize(MASKED_TAIL.sub(" ", text))), None):
         text = "[redacted]"
@@ -176,7 +220,7 @@ def wire_record(seq, elapsed_seconds, direction, frame):
         data = {"truncated": True}
     # A partial transcript can hold part of a PIN, too short for the patterns, so every digit goes.
     if frame.get("type") == "prompt" and frame.get("last", True) is not True:
-        data["voicePrompt"] = re.sub(ATOM, "•", str(data.get("voicePrompt", "")), flags=re.I)
+        data["voicePrompt"] = re.sub(ATOM, "•", visible(str(data.get("voicePrompt", ""))), flags=re.I)
     return {
         "seq": seq, "offsetMs": round(elapsed_seconds * 1000), "direction": direction,
         "type": redact_text(str(frame.get("type", "")))[:40], "data": redact_value(data),

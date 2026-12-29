@@ -22,6 +22,11 @@ A driver on the shoulder of an interstate has their hands full and can't fill in
 
 Call Yardline and enter a PIN. It identifies the truck and cargo, takes the problem and milepost, ranks roadside vendors by capability and ETA, opens a ticket and texts a dispatch card. Interrupt it with a correction, in English or Spanish, and it amends the same ticket to revision 2, records what changed, and texts the new card. Say there is smoke and it transfers you to a supervisor, who hears a private briefing before the two of you are connected. A web console shows the map, ticket diffs, transcript and tool audit live, and a shift brief rolls the incidents up for the fleet VP.
 
+New in v2.5:
+
+- **Redaction that reads through invisible characters.** A zero-width space, soft hyphen or byte order mark inside a phone number or API key no longer hides it from the audit export or the shift brief. Spanish driver text comes through unchanged.
+- **The whole story in one take.** The demo script runs both breakdowns, the $308,000 shift brief, the audit export and the A4 work order in under 3 minutes.
+
 New in v2.4:
 
 - **Shift operations and ROI brief.** One screen and one Markdown export for the morning handoff: each unit's SLA status and escalations, dispatches resolved, EN↔ES mid-call handoffs, SLA minutes saved and cargo value protected. In the demo's synthetic model, the two calls protect $308,000 of declared load value ($240,000 pharma, $68,000 dairy and produce) and save 38 minutes against an assumed 15-minute manual booking (plus 5 minutes of interpreter hold). Phone numbers keep their last four digits and keys are masked.
@@ -49,12 +54,13 @@ New in v2.3:
 - A correction must amend the ticket without duplicating it or its SMS. Revisions are written atomically, and SMS is unique per revision.
 - A model should not invent an ETA or a vendor. We kept tool choice and dispatch facts out of its hands.
 - A supervisor needs context that the caller shouldn't have to hear. The briefing plays on the supervisor's leg only.
+- A zero-width space inside a phone number or key slipped it past the redaction patterns. Just stripping such characters would have opened a second hole by welding numbers onto neighboring words, so each rule reads the text both ways.
 - A browser test client must never touch a real call. We gave the simulator its own socket and a namespace Twilio never issues.
 - An ROI number is only useful if it can be checked. Every figure in the shift brief comes with the rule that produced it.
 
 ### Accomplishments we're proud of
 
-One phone call covers verification, dispatch, a bilingual correction, a printable A4 bilingual work order, and a briefed handoff across two distinct I-80 Nebraska breakdown scenarios (`UNIT-418` tire/reefer & `UNIT-205` cold-chain ThermoKing escalation). 331 automated tests (166 pytest, 165 Vitest) cover signatures, barge-in, redaction, the audit export, revisions, cold-chain vendor certification and SLA math, handoff, work order sheets, both guided replays, the shift rollup and its Markdown, and simulator isolation.
+One phone call covers verification, dispatch, a bilingual correction, a printable A4 bilingual work order, and a briefed handoff across two distinct I-80 Nebraska breakdown scenarios (`UNIT-418` tire/reefer & `UNIT-205` cold-chain ThermoKing escalation). 371 automated tests (193 pytest, 178 Vitest) cover signatures, barge-in, redaction, the audit export, revisions, cold-chain vendor certification and SLA math, handoff, work order sheets, both guided replays, the shift rollup and its Markdown, and simulator isolation.
 
 ### What we learned
 
@@ -80,7 +86,7 @@ The fleet, PINs, vendors and load manifests are demo data, and the manual dispat
 | Code repository | `https://github.com/Keyrook-Labs/yardline` (MIT license, `LICENSE` at root) |
 | Demo video | `<public YouTube URL, under 3 minutes>` |
 | Phone number for judges | `<+1 number>` |
-| Testing instructions | Call `<+1 number>` (or run locally and open `http://localhost:8092/?demo=1` for UNIT-418 and `/?demo=2` for UNIT-205). Press `4812` (UNIT-418, Marco Ruiz, I-80 MP 142 EB) or `7390` (UNIT-205, Elena Morales, Spanish-first I-80 MP 184 WB reefer alarm `+38°F -> +42°F`). Interrupt mid-sentence to amend to Rev 2, click **Work order** for the A4 bilingual dispatch sheet, say "Get me a supervisor" to test the whisper handoff, then use **Protocol → Export Audit Log (.json)** in the console and **Shift brief → Export Shift Brief (.md)**. All data is synthetic. |
+| Testing instructions | Call `<+1 number>` (or run locally and open `http://localhost:8092/?demo=1` for UNIT-418 and `/?demo=2` for UNIT-205). Press `4812` (UNIT-418, Marco Ruiz, I-80 MP 142 EB) or `7390` (UNIT-205, Elena Morales, Spanish-first I-80 MP 184 WB reefer alarm `+38°F -> +42°F`). Interrupt mid-sentence to amend to Rev 2, click **Work order** for the A4 bilingual dispatch sheet, say "Get me a supervisor" to test the whisper handoff, then use **Protocol → Export Audit Log (.json)** in the console and **Shift brief → Export Shift Brief (.md)**. To see both units in the brief, call about each from a different number. All data is synthetic. |
 | Text description | Yardline is a voice dispatcher for fleet drivers with a roadside breakdown. Drivers call, verify by PIN, and get a vendor, ETA, ticket and SMS card. They can interrupt, correct in English or Spanish, and escalate to a briefed supervisor. It uses Twilio ConversationRelay, TwiML handoff, Programmable Messaging and request signature validation. |
 | Architecture diagram / write-up | Upload `docs/architecture.svg` (export PNG if SVG is refused) and link `docs/ARCHITECTURE.md` |
 | Twilio products used | Programmable Voice, ConversationRelay, Programmable Messaging; Voice JavaScript SDK (browser WebRTC calls from the console; same-origin, rate-limited tokens) |
@@ -90,5 +96,5 @@ The fleet, PINs, vendors and load manifests are demo data, and the manual dispat
 
 - [ ] The judge number answers, and the SMS arrives on a phone that is not yours.
 - [ ] Decide what a judge's supervisor request should dial. `SUPERVISOR_TRANSFER_NUMBER` must be a phone you are willing to have ring.
-- [ ] A judge calling twice from one number continues the same ticket. This is expected; mention it if asked.
+- [ ] A judge calling twice from one number continues the same ticket. With the other unit's PIN, the call takes the ticket over and the shift brief drops the first unit. Mention this if asked.
 - [ ] Review the first-person story and edit it to match your own experience.

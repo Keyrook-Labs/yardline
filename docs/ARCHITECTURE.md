@@ -56,6 +56,8 @@ Fleet data is a fixed demo catalog: two units with declared load manifests, six 
 - Text after a license or CDL keyword is dropped, and it is never read as a PIN.
 - Caller numbers are stored as salted SHA-256 hashes. The plain number stays in memory during the call for SMS.
 - The audit export keeps its own record of wire frames in memory, redacted as each frame arrives or leaves. `server/audit.py` redacts the finished document again.
+- `server/audit.py` matches its rules across invisible code points (controls, format characters and other default-ignorables), then drops them, so a zero-width space cannot split a number or key past a pattern. No-break and other odd spaces become plain spaces. Removing a character can weld a number onto a word, so each rule reads the text both with and without it. `web/src/lib/shiftBrief.ts` does the same for its key and phone rules.
+- The console's live transcript and event log go through a separate filter, `protect_transcript`, which does not read through invisible characters. Neither export uses its output.
 
 Limits: the database does hold driver names, unit data, redacted transcripts and handoff summaries. Redaction is pattern-based and does not catch every kind of personal data. Twilio and the speech providers process the audio. PINs are static demo values in source code. Five consecutive wrong PINs lock PIN entry for 60 seconds per caller hash, held in memory. A production system needs per-driver secrets and a persistent, shared throttle.
 
@@ -133,7 +135,14 @@ Live call state and console subscriptions are in process memory. Run one machine
 
 ## Tests
 
-v2.4 has 331 tests: 166 pytest (`tests/test_yardline.py`) and 165 Vitest (`web/src/**/*.test.ts`). The v2.4 additions cover:
+v2.5 has 371 tests: 193 pytest (`tests/test_yardline.py`) and 178 Vitest (`web/src/**/*.test.ts`). The v2.5 additions cover:
+
+- Phone numbers, keys, PINs and license numbers split by invisible characters, on the server and (keys and phones) in the browser.
+- Numbers welded onto words or each other once those characters are removed.
+- Spanish text, composed and decomposed, coming through unchanged.
+- A split number and key sent over the simulator socket and checked in the downloaded audit log.
+
+The v2.4 additions cover:
 
 - `/ws/sim` closing with `1008` on non-`SIM-` IDs without writing state, and a simulator failing to take a live phone or WebRTC call.
 - The shift rollup across both units, one incident per unit, the value and SLA rules, caller masking, redaction and the console key.

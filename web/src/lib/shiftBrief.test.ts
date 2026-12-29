@@ -51,7 +51,7 @@ const elena: ShiftIncident = {
 const summary: ShiftSummary = {
   schema: 'yardline.shift/v1',
   generatedAt: '2026-12-29T13:05:09Z',
-  server: { version: '2.4.0' },
+  server: { version: '2.5.0' },
   window: { hours: 12 },
   assumptions: ['Fleet, vendors and manifest values are synthetic demo data.'],
   totals: {
@@ -66,7 +66,7 @@ describe('shift brief Markdown', () => {
     const text = formatShiftBrief(summary);
     for (const line of [
       '# Yardline shift operations & ROI brief',
-      'I-80 Nebraska fleet dispatch · last 12 hours · generated 2026-12-29 13:05 UTC · Yardline 2.4.0',
+      'I-80 Nebraska fleet dispatch · last 12 hours · generated 2026-12-29 13:05 UTC · Yardline 2.5.0',
       '| Dispatches resolved (vendor booked) | 2 |',
       '| Cargo / cold-chain load value protected | $240,000 |',
       '| Load value at risk | $68,000 |',
@@ -137,6 +137,61 @@ describe('shift brief Markdown', () => {
     const text = formatShiftBrief({ ...summary, incidents: [leaky] });
     expect(text).not.toMatch(/13085550123|SKfedc/);
     expect(text).toContain('Marco •••• 0123');
+  });
+});
+
+/* v2.5: an invisible character cannot carry a number or key past redaction. Keys are built here in code. */
+describe('redaction across invisible characters', () => {
+  const zwsp = '\u200b';
+  const hex = '0123456789abcdef'.repeat(2);
+  const phone = ['+1', '402', '555', '0123'].join(zwsp);
+  const spanish = '¡Espere! Soy la señora Muñoz; el camión está aquí en México, rápido, según último aviso.';
+
+  it.each([
+    ['a zero-width space split', phone, '•••• 0123'],
+    ['a byte order mark and soft hyphens', '\ufeff308\u00ad-555\u00ad-0123', '•••• 0123'],
+    ['joiners, a bidi mark and a control', '(4\u200d02) 55\u20605-01\u202e2\u00003', '•••• 0123'],
+    ['no-break and figure spaces', '+1\u00a0402\u202f555\u20070123', '•••• 0123'],
+    ['a split account SID', ['AC', hex].join(zwsp), 'AC••••'],
+    ['a split API key SID', `SK${hex.slice(0, 7)}\u00ad${hex.slice(7)}`, 'SK••••'],
+    ['a split model key', ['sk', '-proj-Ab12Cd34Ef56'].join(zwsp), 'sk-••••'],
+    ['a split Google key', `AI\u2060za${'Ab3d'.repeat(8)}`, 'AIza••••'],
+    ['a split bearer token', 'Bear\ufeffer abcdefgh\u200b12345678', 'Bearer [redacted]'],
+    ['a split JWT', 'eyJhbGciOiJIUzI1NiJ9\u200c.eyJpc3MiOiJTSzEyMyJ9\u200c.c2lnbmF0dXJl', '[redacted token]'],
+  ])('masks a value hidden by %s', (_how, hidden, masked) => {
+    expect(redact(`dato: ${hidden}, fin`)).toBe(`dato: ${masked}, fin`);
+  });
+
+  it('does not let dropping a character weld a number or key onto a neighbor', () => {
+    expect(redact('Marco\u200b+14025550123')).toBe('Marco•••• 0123');
+    expect(redact('4025550123\u200bext')).toBe('•••• 0123ext');
+    expect(redact('4025550123\u200b4025550144')).toBe('•••• 0144');
+    expect(redact(`x\u200bAC${hex}`)).toBe('xAC••••');
+    expect(redact('x\u200bBearer abcdefgh12345678')).toBe('xBearer [redacted]');
+  });
+
+  it('keeps Spanish driver text, composed or decomposed, and the dispatch facts', () => {
+    expect(redact(`${spanish} Mi número es ${phone}.`)).toBe(`${spanish} Mi número es •••• 0123.`);
+    // A decomposed accent (n followed by U+0303) is part of a letter, not an invisible character.
+    const decomposed = spanish.normalize('NFD');
+    expect(decomposed).not.toBe(spanish);
+    expect(redact(decomposed)).toBe(decomposed);
+    expect(redact('DSP-8421\u200b · PO-8421-2 · MP 146 · $240,000\ufeff')).toBe('DSP-8421 · PO-8421-2 · MP 146 · $240,000');
+  });
+
+  it('writes no split number or key into the exported brief', () => {
+    // Markdown escaping turns U+FEFF into a space, which would show a number that redaction had missed.
+    const hostile = {
+      ...marco,
+      driverName: `Marco Muñoz ${phone}`,
+      caller: ['AC', hex].join(zwsp),
+      escalation: { severity: 'URGENT', reason: `Llámeme al +1\ufeff402\ufeff555\ufeff0144, está aquí` },
+    };
+    const text = formatShiftBrief({ ...summary, incidents: [hostile] });
+    expect(text).toContain('Marco Muñoz •••• 0123');
+    expect(text).toContain('- Caller: AC••••');
+    expect(text).toContain('Llámeme al •••• 0144, está aquí');
+    expect(text).not.toMatch(/402[\s\u200b]*555|0123456789abcdef|[\u200b\ufeff]/);
   });
 });
 
