@@ -2832,18 +2832,25 @@ p {
   color: var(--crimson);
 }
 
-.topbar.crowded .topbar-session,
-.topbar.crowded .topbar-session + .topbar-sep {
-  display: none;
+/* With the Twilio button showing, the shift brief keeps only its icon. */
+.topbar.crowded .tbtn-brief .tbtn-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
 }
 
-/* Below the 1280 px target, only the current step keeps its label, so the strips stay clear of the dock. */
-@media (max-width: 1279px) {
+/* At the 1280 px target the shift brief takes the room of the session ID, which the Protocol Inspector shows. */
+@media (max-width: 1439px) {
   .topbar-session,
   .topbar-session + .topbar-sep {
     display: none;
   }
+}
 
+/* Below the 1280 px target, only the current step keeps its label, so the strips stay clear of the dock. */
+@media (max-width: 1279px) {
   .flow li:not(.flow-now) .flow-label {
     position: absolute;
     width: 1px;
@@ -2851,6 +2858,194 @@ p {
     overflow: hidden;
     clip: rect(0 0 0 0);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Shift brief: the operations ledger drawer                           */
+/* ------------------------------------------------------------------ */
+
+.brief {
+  overflow: hidden;
+}
+
+/* The ledger scrolls; the export stays in reach. */
+.brief-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 20px 6px;
+  scrollbar-width: thin;
+}
+
+.brief-foot {
+  flex: none;
+  padding: 12px 20px 14px;
+  box-shadow: 0 -1px 0 var(--hair);
+}
+
+.ledger-hero {
+  display: flex;
+  flex-direction: column;
+  padding: 11px 14px 12px;
+  border-radius: 12px;
+  background: var(--obsidian);
+  color: #f5f6f8;
+}
+
+.ledger-hero-label,
+.ledger-hero-note {
+  font: 500 11.5px var(--sans);
+  color: rgba(255, 255, 255, 0.64);
+}
+
+.ledger-hero-value {
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 38px;
+}
+
+.ledger-figures {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin: 8px 0 0;
+}
+
+.ledger-figures div {
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.ledger-figures dt,
+.ledger-note {
+  font: 500 11px var(--sans);
+  color: var(--muted);
+}
+
+.ledger-figures dd {
+  margin: 0;
+}
+
+.ledger-figures dd.mono {
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 26px;
+}
+
+.ledger-alert {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--crimson-wash);
+  color: var(--crimson-deep);
+  font: 600 12px var(--sans);
+}
+
+.ledger {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ledger-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 0 10px;
+  box-shadow: 0 -1px 0 var(--hair);
+}
+
+.ledger-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.ledger-unit {
+  font: 650 14px var(--sans);
+}
+
+.ledger-driver {
+  margin-right: auto;
+  font: 500 12px var(--sans);
+  color: var(--muted);
+}
+
+.ledger-head .status {
+  margin-left: 0;
+}
+
+.status.risk {
+  background: #fef3c7;
+  color: var(--amber);
+}
+
+.status.idle {
+  background: var(--surface-3);
+  color: var(--ink-2);
+}
+
+.ledger-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ledger-line {
+  font: 500 12px/17px var(--sans);
+  color: var(--ink-2);
+}
+
+.ledger-line.muted {
+  color: var(--muted);
+}
+
+.ledger-load {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 7px;
+  font: 500 12px/17px var(--sans);
+  color: var(--ink-2);
+}
+
+.ledger-load .mono {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ledger-safe,
+.ledger-risk {
+  margin-left: auto;
+  font-weight: 650;
+  color: var(--emerald);
+}
+
+.ledger-risk {
+  color: var(--crimson);
+}
+
+.ledger-method {
+  padding: 8px 0 4px;
+  box-shadow: 0 -1px 0 var(--hair);
+  font: 500 11.5px/16px var(--sans);
+  color: var(--muted);
+}
+
+.ledger-method summary {
+  cursor: pointer;
+  font-weight: 650;
+  color: var(--ink-2);
+}
+
+.ledger-method ul {
+  margin: 6px 0 0;
+  padding-left: 16px;
+}
+
+.brief .empty {
+  margin: 8px 0;
 }
 
 /* ------------------------------------------------------------------ */

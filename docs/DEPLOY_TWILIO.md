@@ -11,7 +11,7 @@
 | `ENFORCE_TWILIO_SIGNATURE` | `auto` (default), `true` or `false`. Use `true` in production |
 | `OUTBOUND_CALL_ENABLED` | `false` by default |
 | `OUTBOUND_API_KEY`, `OUTBOUND_RATE_LIMIT_PER_HOUR` | Outbound protection; limit defaults to 3 |
-| `CONSOLE_API_KEY` | Protects console and state APIs and Voice SDK tokens (see Console access) |
+| `CONSOLE_API_KEY` | Protects console, state and shift summary APIs and Voice SDK tokens (see Console access) |
 | `VOICE_TOKEN_RATE_LIMIT_PER_HOUR` | Voice SDK tokens per client IP per hour. Default `10` |
 | `LLM_PROVIDER` | `auto`, `openai`, `anthropic`, `gemini` or `mock` |
 | `OPENAI_API_KEY`, `OPENAI_MODEL` | Default model `gpt-4o-mini` |
@@ -90,7 +90,7 @@ Set `SUPERVISOR_TRANSFER_NUMBER` to a phone other than the caller's. Without it,
 
 1. Create an API key and a TwiML App whose Voice URL is `POST https://<host>/twiml/voice`.
 2. Set `TWILIO_API_KEY_SID`, `TWILIO_API_KEY_SECRET` and `TWILIO_TWIML_APP_SID`.
-3. Click **Twilio** in the console. It fetches a 15-minute token from `GET /api/twilio/token` and calls the TwiML App with the console's `sessionId`.
+3. Click **Via Twilio** in the console. It fetches a 15-minute token from `GET /api/twilio/token` and calls the TwiML App with the console's `sessionId`. A console on a simulator (`SIM-`) session first switches to a fresh `YL-CALL-` one.
 
 Token rules:
 
@@ -119,8 +119,8 @@ Call only people who have agreed to receive the call. Behind a platform proxy, t
 
 | Setting | Effect |
 | --- | --- |
-| Unset (demo) | The console works. Anyone who knows a session ID can read its state and reset it |
-| Set | State APIs, the console socket and Voice SDK tokens need the key. Enter it under **Protocol → Operator console key**. It is kept in `sessionStorage` for that tab, sent as `X-Console-Api-Key` on REST calls and as an `auth.<key>` WebSocket subprotocol on `/ws/console` |
+| Unset (demo) | The console works. Anyone who knows a session ID can read its state and reset it, and anyone who can reach the server can read the shift summary |
+| Set | State APIs, the shift summary, the console and simulator sockets and Voice SDK tokens need the key. Enter it under **Protocol → Operator console key**. It is kept in `sessionStorage` for that tab, sent as `X-Console-Api-Key` on REST calls and as an `auth.<key>` WebSocket subprotocol on `/ws/console` and `/ws/sim` |
 
 Keys must use token-safe characters (letters, digits, `-._~` and similar), because browsers reject other characters in a subprotocol.
 
@@ -132,4 +132,6 @@ Every PSTN call without a `sessionId` is also visible under `demo`. Use the unse
 
 ## Simulator in production
 
-The browser simulator connects to `/ws/relay` without a Twilio signature, so a deployment that enforces signatures rejects it. Run the simulator locally (see the README). Do not disable signatures on a public deployment to use it.
+The browser simulator has its own socket, `/ws/sim`. It sends no Twilio signature, so a deployment that enforces signatures refuses it. Run the simulator locally (see the README). Do not disable signatures on a public deployment to use it: `/ws/relay` would then accept unsigned clients.
+
+`/ws/sim` takes only `SIM-` IDs (or none, and then makes one), closes with `1008` otherwise, ignores caller numbers and never takes a session a phone or WebRTC call holds. It also accepts only the console's origin.

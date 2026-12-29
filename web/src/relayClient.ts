@@ -19,6 +19,8 @@ import type {
 
 export const SESSION_STORAGE_KEY = 'yardline.sessionId';
 const SESSION_PATTERN = /^[A-Za-z0-9_-]{6,64}$/;
+/** The simulator's namespace: /ws/sim refuses any other ID, and Twilio never issues one. */
+const SIM_PREFIX = 'SIM-';
 
 type KeyValueStore = Pick<Storage, 'getItem' | 'setItem'>;
 
@@ -31,7 +33,16 @@ function randomToken(length: number): string {
 }
 
 export function createSessionId(): string {
-  return `YL-${randomToken(8)}`;
+  return `${SIM_PREFIX}${randomToken(8)}`;
+}
+
+export function isSimSessionId(id: string): boolean {
+  return id.startsWith(SIM_PREFIX);
+}
+
+/** A Twilio WebRTC call is a real call, so the console watches it outside the simulator's namespace. */
+export function createCallSessionId(): string {
+  return `YL-CALL-${randomToken(8)}`;
 }
 
 /** Returns a sessionId that survives reloads; falls back to an ephemeral id if storage is blocked. */
@@ -110,7 +121,7 @@ export function consoleSubprotocols(key = getConsoleKey()): string[] {
 }
 
 export function createSimCallSid(): string {
-  return `SIM-${randomToken(10)}`;
+  return `${SIM_PREFIX}${randomToken(10)}`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -466,7 +477,7 @@ export const api = {
 export const E164_PATTERN = /^\+1\d{10}$/;
 
 /* ------------------------------------------------------------------ */
-/* ConversationRelay simulator socket (/ws/relay)                      */
+/* ConversationRelay simulator socket (/ws/sim)                        */
 /* ------------------------------------------------------------------ */
 
 export interface RelayHandlers {
@@ -493,7 +504,9 @@ export class RelayClient {
   connect(): void {
     if (this.ws) return;
     this.handlers.onStatus('connecting');
-    const ws = new WebSocket(wsUrl('/ws/relay'));
+    const url = wsUrl('/ws/sim');
+    const protocols = consoleSubprotocols();
+    const ws = protocols.length ? new WebSocket(url, protocols) : new WebSocket(url);
     this.ws = ws;
     ws.onopen = () => {
       this.send(buildSetupFrame(this.sessionId, this.callSid, this.language));

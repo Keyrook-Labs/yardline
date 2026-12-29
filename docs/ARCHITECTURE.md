@@ -2,7 +2,7 @@
 
 ![Yardline Architecture](architecture.svg)
 
-Yardline is one FastAPI process (`server/app.py`) that serves the web console, the Twilio webhooks and two WebSockets. Call logic is in `server/relay.py`, dispatch rules and tools in `server/fleet.py`, and SQLite access in `server/db.py`.
+Yardline is one FastAPI process (`server/app.py`) that serves the web console, the Twilio webhooks and three WebSockets. Call logic is in `server/relay.py`, dispatch rules and tools in `server/fleet.py`, the shift rollup in `server/shift_summary.py`, redaction in `server/audit.py`, and SQLite access in `server/db.py`.
 
 ## Routes
 
@@ -10,12 +10,14 @@ Yardline is one FastAPI process (`server/app.py`) that serves the web console, t
 | --- | --- | --- |
 | `POST /twiml/voice` | Returns `<Connect action="/twiml/handoff"><ConversationRelay>` | Twilio signature |
 | `WSS /ws/relay` | ConversationRelay session | Twilio signature |
+| `WSS /ws/sim` | The browser simulator's ConversationRelay session | `SIM-` IDs only; off when signatures are enforced; origin check; `CONSOLE_API_KEY` if set |
 | `POST /twiml/handoff` | Runs after the relay session ends; dials the supervisor | Twilio signature |
 | `POST /twiml/handoff/briefing/{reference}` | Supervisor-only briefing | Twilio signature and a random reference that expires in 5 minutes |
 | `WSS /ws/console/{sessionId}` | Live snapshots for the web console | Origin check; `CONSOLE_API_KEY` if set |
 | `GET /api/state/{sessionId}` | One snapshot | `CONSOLE_API_KEY` if set |
 | `POST /api/session/{sessionId}/reset` | Deletes that caller's data | `CONSOLE_API_KEY` if set |
 | `GET /api/session/{sessionId}/audit` | Redacted `yardline.audit/v1` JSON download (`server/audit.py`) | `CONSOLE_API_KEY` if set; `401` without it |
+| `GET /api/shift/summary` | Redacted `yardline.shift/v1` rollup of the last 12 hours (`server/shift_summary.py`) | `CONSOLE_API_KEY` if set; `401` without it |
 | `GET /api/twilio/token` | Voice SDK access token (15 minutes) | Same-origin, per-IP hourly limit; `CONSOLE_API_KEY` if set |
 | `POST /api/call/outbound` | Places a call | Off by default; `OUTBOUND_API_KEY`; rate limit |
 | `GET /api/health` | Readiness flags | Public |
@@ -44,7 +46,7 @@ Python code chooses every tool. The LLM does no function calling.
 
 Replies that carry dispatch facts, PIN failures, handoffs, the greeting and barge-in acknowledgements are streamed verbatim (`deterministic=True`). Other short prompts may be rephrased by the configured LLM. The model receives only server-written text, never the caller's words. It is instructed to keep every fact, but the server does not verify its wording. A provider error or the 8-second timeout falls back to the server text.
 
-Fleet data is a fixed demo catalog: two units, three vendors, and the I-80 corridor from milepost 120 to 170. ETA is `baseEtaMin + round(miles × 1.4)`.
+Fleet data is a fixed demo catalog: two units with declared load manifests, six vendors, and the I-80 corridor from milepost 120 to 200. ETA is `baseEtaMin + round(miles × 1.4)`.
 
 ## PIN verification and redaction
 
@@ -56,6 +58,33 @@ Fleet data is a fixed demo catalog: two units, three vendors, and the I-80 corri
 - The audit export keeps its own record of wire frames in memory, redacted as each frame arrives or leaves. `server/audit.py` redacts the finished document again.
 
 Limits: the database does hold driver names, unit data, redacted transcripts and handoff summaries. Redaction is pattern-based and does not catch every kind of personal data. Twilio and the speech providers process the audio. PINs are static demo values in source code. Five consecutive wrong PINs lock PIN entry for 60 seconds per caller hash, held in memory. A production system needs per-driver secrets and a persistent, shared throttle.
+
+## Simulator isolation
+
+The console's simulator used to share `/ws/relay` with Twilio. It now has `/ws/sim`, and the two cannot reach each other's calls:
+
+- Every ID in a simulator `setup` frame (`callSid`, `sessionId`, `customParameters.sessionId`) is empty or matches `SIM-[A-Za-z0-9_-]{1,60}`. Anything else closes the socket with `1008` before any state is written. With no ID, the server makes a `SIM-` one.
+- The server rebuilds the frame from those IDs and the language. `from`, `to`, `direction` and `outbound` are dropped, so a simulator cannot act as a phone caller or send them an SMS.
+- A simulator never takes a session or call that a phone or WebRTC call holds, live or ended, even if that call's session starts with `SIM-`.
+- The socket is off when Twilio signatures are enforced. It takes the console's origin only, and the console key when one is set.
+
+The web console generates `SIM-` session IDs. Before a WebRTC call it switches to a `YL-CALL-` session.
+
+## Shift operations rollup
+
+`GET /api/shift/summary` rolls up tickets touched in the last 12 hours, one incident per fleet unit (the latest ticket; earlier ones are counted as superseded, not added). It reads tickets, revisions, protocol events, transcript languages and escalation tool calls, and uses no model.
+
+| Figure | Rule |
+| --- | --- |
+| Dispatches resolved | Units with a vendor booked. Repair completion is not tracked |
+| EN↔ES mid-call handoffs | `language` events after the caller had spoken or keyed on that call |
+| SLA minutes saved | 15-minute manual booking, plus 5 minutes of interpreter hold if Spanish was needed, minus answer-to-booking time rounded up |
+| Load value protected | Declared manifest value of a spoil-risk load whose vendor is due inside the SLA, certified for reefers if cargo is at 40°F or more |
+| Detention avoided | Minutes saved at the manifest's hourly detention rate |
+
+A load is a spoil risk when the fault involves the reefer, the cargo is over the limit, or telematics raised a reefer alarm. A tire fault on a cold load counts detention only. The 15- and 5-minute baselines and the manifest values are assumptions for the demo, and every response states them.
+
+The response carries no session ID, call SID or caller hash. Every string passes the audit redaction rules, and a phone caller appears as `•••• 0123`. The console's **Export Shift Brief (.md)** button writes the same data as Markdown after redacting and escaping it again (`web/src/lib/shiftBrief.ts`).
 
 ## Ticket amendments
 
@@ -92,6 +121,7 @@ Fire, smoke, leak, hazmat, injury and emergency words are `EMERGENCY`. Asking fo
 - Vendors come from a fixed catalog and must cover every reported service. Out-of-corridor mileposts are rejected.
 - SMS goes only to the number on the call.
 - Twilio HMAC-SHA1 verification on webhooks and the relay WebSocket.
+- The browser simulator lives in its own `SIM-` namespace on its own socket (see Simulator isolation).
 - Outbound calling is disabled by default, needs its own key, and is limited to `OUTBOUND_RATE_LIMIT_PER_HOUR` per client IP and per destination.
 - Webhook bodies are capped at 64 KiB and utterances at 8,192 characters.
 
@@ -100,3 +130,12 @@ Unverified callers can still trigger a supervisor handoff, and caller ID can be 
 ## Deployment constraint
 
 Live call state and console subscriptions are in process memory. Run one machine with one worker. SQLite on a persistent volume keeps tickets across restarts; calls in progress are lost on restart.
+
+## Tests
+
+v2.4 has 331 tests: 166 pytest (`tests/test_yardline.py`) and 165 Vitest (`web/src/**/*.test.ts`). The v2.4 additions cover:
+
+- `/ws/sim` closing with `1008` on non-`SIM-` IDs without writing state, and a simulator failing to take a live phone or WebRTC call.
+- The shift rollup across both units, one incident per unit, the value and SLA rules, caller masking, redaction and the console key.
+- The Markdown brief's formatting, escaping, redaction and export.
+

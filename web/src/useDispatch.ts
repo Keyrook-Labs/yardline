@@ -4,9 +4,11 @@ import {
   RelayClient,
   TwilioVoiceLine,
   api,
+  createCallSessionId,
   createSessionId,
   getConsoleKey,
   getStableSessionId,
+  isSimSessionId,
   setConsoleKey as storeConsoleKey,
   type TwilioLineStatus,
 } from './relayClient';
@@ -413,9 +415,30 @@ export function useDispatch() {
     [applyLanguage, engine, refresh, updateStreaming],
   );
 
+  /** Points the console at `id` without touching the line. */
+  const showSession = useCallback((id: string) => {
+    sessionRef.current = id;
+    snapshotRef.current = null;
+    setSnapshot(null);
+    setExtraTools([]);
+    setExtraFrames([]);
+    setEndHandoff(null);
+    setLastRollback(null);
+    setSessionId(id);
+  }, []);
+
   const ensureLine = useCallback((): Promise<RelayClient | null> => {
     if (relayRef.current?.isOpen) return Promise.resolve(relayRef.current);
     if (openRef.current) return openRef.current;
+    if (twilioRef.current?.isLive) {
+      flash('Hang up the live call before using the simulator.');
+      return Promise.resolve(null);
+    }
+    // A console watching a real call's session never lends it to the simulator.
+    if (!isSimSessionId(sessionRef.current)) {
+      showSession(createSessionId());
+      flash('Simulator calls run in their own SIM- session.');
+    }
     const p = new Promise<RelayClient | null>((resolve) => {
       const spoken = SHIFTS[shiftRef.current].language;
       const client = new RelayClient(sessionRef.current, {
@@ -439,10 +462,10 @@ export function useDispatch() {
     openRef.current = p;
     void p.then((c) => {
       if (openRef.current === p) openRef.current = null;
-      if (!c) flash('Relay line could not connect to /ws/relay');
+      if (!c) flash('Relay line could not connect to /ws/sim');
     });
     return p;
-  }, [flash, onRelayFrame]);
+  }, [flash, onRelayFrame, showSession]);
 
   /** Any manual action on the line takes over from a running demo, and clears a finished one. */
   const takeover = useCallback(() => {
@@ -471,11 +494,6 @@ export function useDispatch() {
     takeover();
     dropLine();
   }, [dropLine, takeover]);
-
-  const callTwilio = useCallback(() => {
-    takeover();
-    void twilioRef.current?.connect(sessionRef.current);
-  }, [takeover]);
 
   /* ---------------- caller actions ---------------- */
 
@@ -647,14 +665,18 @@ export function useDispatch() {
   const openSession = useCallback(
     (id: string) => {
       dropLine();
-      sessionRef.current = id;
-      snapshotRef.current = null;
-      setSnapshot(null);
       clearView();
-      setSessionId(id);
+      showSession(id);
     },
-    [clearView, dropLine],
+    [clearView, dropLine, showSession],
   );
+
+  const callTwilio = useCallback(() => {
+    takeover();
+    // A real call is never watched under a SIM- ID, which the simulator could otherwise name.
+    if (isSimSessionId(sessionRef.current)) openSession(createCallSessionId());
+    void twilioRef.current?.connect(sessionRef.current);
+  }, [openSession, takeover]);
 
   const reset = useCallback(async () => {
     hangup();

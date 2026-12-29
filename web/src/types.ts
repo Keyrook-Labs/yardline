@@ -14,7 +14,7 @@ export interface HealthResponse {
   llmProvider: string;
   activeCalls: number;
   version: string;
-  /** True when /ws/relay demands a signed Twilio upgrade, which rules out the browser simulator. */
+  /** True when Twilio upgrades must be signed; the server then refuses the simulator on /ws/sim. */
   signatureEnforced?: boolean;
 }
 

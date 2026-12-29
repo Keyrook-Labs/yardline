@@ -41,7 +41,7 @@ describe('?demo=1 gating', () => {
     const setItem = vi.fn();
     vi.stubGlobal('localStorage', { getItem: () => 'YL-OPERATOR', setItem });
     const runs = Array.from({ length: 20 }, createDemoSessionId);
-    for (const id of runs) expect(id).toMatch(/^YL-DEMO-[A-Z0-9]{8}$/);
+    for (const id of runs) expect(id).toMatch(/^SIM-DEMO-[A-Z0-9]{8}$/);
     expect(new Set(runs).size).toBe(runs.length);
     expect(setItem).not.toHaveBeenCalledWith(SESSION_STORAGE_KEY, expect.anything());
     expect(setItem).not.toHaveBeenCalled();
@@ -201,7 +201,7 @@ describe('guided replay', () => {
     ]);
   });
 
-  it('sends the exact frame sequence to /ws/relay in about half a minute', async () => {
+  it('sends the exact frame sequence to /ws/sim in about half a minute', async () => {
     const sleep = fakeClock();
     const { host, session, sent, urls } = rig([]);
     const started = Date.now();
@@ -210,7 +210,7 @@ describe('guided replay', () => {
     expect(seconds).toBeGreaterThanOrEqual(25);
     expect(seconds).toBeLessThanOrEqual(30);
 
-    expect(urls).toEqual(['ws://localhost:8092/ws/relay']);
+    expect(urls).toEqual(['ws://localhost:8092/ws/sim']);
     const prompt = (line: { text: string; lang: string }) => ({ type: 'prompt', voicePrompt: line.text, lang: line.lang, last: true });
     expect(sent).toEqual([
       { type: 'setup', callSid: expect.stringMatching(/^SIM-/), customParameters: { sessionId: session } },

@@ -119,7 +119,8 @@ type GestureTarget = Pick<EventTarget, 'addEventListener' | 'removeEventListener
 export function installGestureUnlock(foley: Pick<Foley, 'unlock'>, target: GestureTarget): () => void {
   const events = ['pointerdown', 'keydown', 'touchend'];
   const onGesture = (e: Event) => {
-    if (e.isTrusted) foley.unlock();
+    // Escape is not a user activation: audio opened on it is refused with a console warning.
+    if (e.isTrusted && (e as KeyboardEvent).key !== 'Escape') foley.unlock();
   };
   events.forEach((type) => target.addEventListener(type, onGesture, true));
   return () => events.forEach((type) => target.removeEventListener(type, onGesture, true));

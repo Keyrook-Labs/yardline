@@ -207,7 +207,7 @@ export function ProtocolInspector(props: Props) {
               <div className="mono dim">
                 {signed
                   ? 'Webhook and relay upgrade requests are validated against the account auth token.'
-                  : 'Signature checks are off. /ws/relay accepts simulator setup frames from this console.'}
+                  : 'Signature checks are off. /ws/sim takes simulator calls under SIM- IDs only.'}
               </div>
             </div>
           </div>

@@ -7,6 +7,7 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY as ANY_IDENTITY
@@ -27,6 +28,7 @@ from server.fleet import (
     plan_turn, send_sms_dispatch_card, verify_driver,
 )
 from server.llm import PROVIDERS, StreamingLLM, select_provider
+from server.shift_summary import build_shift_summary
 from server.twilio_security import valid_e164
 
 PHONE = "+13085550123"
@@ -111,7 +113,7 @@ def dispatch(ws, text="My tire blew out at milepost 142 eastbound"):
 def test_health_and_default_snapshot(client):
     assert client.get("/api/health").json() == {
         "status": "ok",
-        "version": "2.3.0",
+        "version": "2.4.0",
         "llmProvider": "mock",
         "twilioConfigured": False,
         "voiceSdkConfigured": False,
@@ -823,7 +825,7 @@ DEMO = json.loads((Path(__file__).resolve().parents[1] / "web" / "src" / "lib" /
 @contextmanager
 def demo_call(client, session, sid):
     """The browser replay's setup frame: a fresh session ID and no caller number."""
-    with client.websocket_connect("/ws/relay") as ws:
+    with client.websocket_connect("/ws/sim") as ws:
         ws.send_json({"type": "setup", "callSid": sid, "customParameters": {"sessionId": session}})
         assert "Yardline" in speech(ws)
         yield ws
@@ -871,10 +873,10 @@ def play_demo(client, session, sid):
 
 
 def test_demo_replay_sequence_on_relay_uses_clean_sessions(client):
-    first = play_demo(client, "YL-DEMO-AAAAAAAA", "SIM-DEMOAAAAAA")
-    second = play_demo(client, "YL-DEMO-BBBBBBBB", "SIM-DEMOBBBBBB")
+    first = play_demo(client, "SIM-DEMO-AAAAAAAA", "SIM-DEMOAAAAAA")
+    second = play_demo(client, "SIM-DEMO-BBBBBBBB", "SIM-DEMOBBBBBB")
     assert first != second
-    assert state(client, "YL-DEMO-AAAAAAAA")["activeTicket"]["ticketId"] == first
+    assert state(client, "SIM-DEMO-AAAAAAAA")["activeTicket"]["ticketId"] == first
 
 
 @pytest.mark.parametrize(("mode", "token", "enforced"), [
@@ -885,14 +887,15 @@ def test_demo_simulator_is_gated_by_signature_enforcement(client, monkeypatch, m
     monkeypatch.setenv("TWILIO_AUTH_TOKEN", token)
     assert client.get("/api/health").json()["signatureEnforced"] is enforced
     if enforced:
-        # The unsigned browser replay is refused before any session state exists.
-        with pytest.raises(WebSocketDisconnect) as failure, client.websocket_connect("/ws/relay"):
-            pytest.fail("Unsigned demo connection accepted")
-        assert failure.value.code == 1008
-        assert not state(client, "YL-DEMO-AAAAAAAA")["active"]
+        # The unsigned browser replay is refused before any session state exists, on either socket.
+        for path in ("/ws/sim", "/ws/relay"):
+            with pytest.raises(WebSocketDisconnect) as failure, client.websocket_connect(path):
+                pytest.fail("Unsigned demo connection accepted")
+            assert failure.value.code == 1008
+        assert not state(client, "SIM-DEMO-AAAAAAAA")["active"]
     else:
-        with demo_call(client, "YL-DEMO-AAAAAAAA", "SIM-DEMOAAAAAA"):
-            assert state(client, "YL-DEMO-AAAAAAAA")["active"]
+        with demo_call(client, "SIM-DEMO-AAAAAAAA", "SIM-DEMOAAAAAA"):
+            assert state(client, "SIM-DEMO-AAAAAAAA")["active"]
 
 
 def test_hmac_verified_only_for_a_signed_upgrade(monkeypatch, db_path):
@@ -916,9 +919,9 @@ REEFER_DEMO = json.loads(
 
 
 @contextmanager
-def reefer_call(client, session="reefer", sid="SIM-REEFER", language="es-US"):
+def reefer_call(client, session="SIM-reefer", sid="SIM-REEFER", language="es-US"):
     """The browser's setup frame for the Unit 205 shift: it names the driver's language."""
-    with client.websocket_connect("/ws/relay") as ws:
+    with client.websocket_connect("/ws/sim") as ws:
         custom = {"sessionId": session, "language": language}
         ws.send_json({"type": "setup", "callSid": sid, "customParameters": custom})
         if language != "en-US":
@@ -987,7 +990,7 @@ def test_reefer_demo_replay_escalates_to_a_thermoking_technician(client, db_path
             "¿Qué pasó y en qué milla está?"
         )
         rev1 = dispatch(ws, demo["report"]["text"])
-        first = state(client, "reefer")
+        first = state(client, "SIM-reefer")
         opened = first["activeTicket"]
         assert (opened["rev"], opened["vendorId"], opened["etaMin"], opened["reeferTempF"]) == (
             1, "VND-SANDHILLS", 23, 38,
@@ -1003,7 +1006,7 @@ def test_reefer_demo_replay_escalates_to_a_thermoking_technician(client, db_path
         rev2 = dispatch(ws, demo["correction"]["text"])
         assert rev2.startswith("Me interrumpió. Ajusto el reporte. La carga llegó a 42 grados y el límite es 40.")
         assert "Platte Valley ThermoKing Mobile" in rev2 and "revisión 2" in rev2
-        second = state(client, "reefer")
+        second = state(client, "SIM-reefer")
         ticket = second["activeTicket"]
         assert second["revisions"][-1]["changes"] == [
             "vendor: Sandhills -> ThermoKing", "reeferTemp: +38°F -> +42°F",
@@ -1021,7 +1024,7 @@ def test_reefer_demo_replay_escalates_to_a_thermoking_technician(client, db_path
         "URGENT", "UNIT-205", 2, 42,
     )
     assert "Reefer at +42°F (cold-chain limit 40°F)." in packet["summary"]
-    frames = [event["type"] for event in state(client, "reefer")["protocolEvents"]]
+    frames = [event["type"] for event in state(client, "SIM-reefer")["protocolEvents"]]
     assert frames[:3] == ["setup", "language", "text"] and frames.count("dtmf") == 4
     assert frames.count("prompt") == 3 and {"interrupt", "rollback", "end"} <= set(frames)
     with Database(db_path).connection() as conn:
@@ -1247,14 +1250,14 @@ def test_audit_wire_records_withhold_partial_and_oversized_frames():
 
 
 def test_audit_export_of_the_unit_418_replay(client, monkeypatch):
-    play_demo(client, "YL-DEMO-AAAAAAAA", "SIM-DEMOAAAAAA")
-    response = client.get("/api/session/YL-DEMO-AAAAAAAA/audit")
+    play_demo(client, "SIM-DEMO-AAAAAAAA", "SIM-DEMOAAAAAA")
+    response = client.get("/api/session/SIM-DEMO-AAAAAAAA/audit")
     assert response.status_code == 200
     assert response.headers["Content-Disposition"] == 'attachment; filename="yardline-audit-DSP-8421.json"'
     assert response.headers["Content-Type"] == "application/json"
     assert response.headers["Cache-Control"] == "no-store"
     doc = response.json()
-    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.3.0"
+    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.4.0"
     assert doc["session"]["pinMethod"] == "keypad" and doc["session"]["unitId"] == "UNIT-418"
 
     frames = doc["frames"]
@@ -1269,7 +1272,7 @@ def test_audit_export_of_the_unit_418_replay(client, monkeypatch):
     assert [f["data"]["digit"] for f in frames if f["type"] == "dtmf"] == ["•"] * 4
     # Every outbound token is there, not a per-reply summary.
     tokens = [f["data"]["token"] for f in frames if f["type"] == "text"]
-    events = state(client, "YL-DEMO-AAAAAAAA")["protocolEvents"]
+    events = state(client, "SIM-DEMO-AAAAAAAA")["protocolEvents"]
     assert len(tokens) == sum(e["data"]["frames"] for e in events if e["type"] == "text")
     assert "Dispatch DSP-8421, revision 1. Miller Heavy Wrecker," in "".join(tokens)
 
@@ -1362,3 +1365,380 @@ def test_audit_reports_frames_dropped_past_the_limit(client, monkeypatch):
         verify(ws)
     doc = audit(client)
     assert len(doc["frames"]) == 5 and doc["droppedFrames"] == doc["frames"][0]["seq"] - 1 > 0
+
+
+# v2.4: the browser simulator's own socket, walled off from phone and WebRTC calls.
+
+CALL_SID = "CA" + "a" * 32
+
+
+def sim_refused(client, frame, **kwargs):
+    """Sends one setup frame to /ws/sim and checks that the server closes with 1008."""
+    with pytest.raises(WebSocketDisconnect) as failure, client.websocket_connect("/ws/sim", **kwargs) as ws:
+        ws.send_json(frame)
+        ws.receive_json()
+    assert failure.value.code == 1008
+
+
+def relay_footprint(client):
+    """Everything a setup frame could have claimed or written."""
+    relay = client.app.state.relay
+    with relay.db.connection() as conn:
+        events = conn.execute("SELECT COUNT(*) FROM protocol_events").fetchone()[0]
+    return (
+        {alias: id(call) for alias, call in relay.hub.sessions.items()},
+        {sid: id(call) for sid, call in relay.connections.items()},
+        events,
+    )
+
+
+@pytest.mark.parametrize("frame", [
+    {"type": "setup"},
+    {"type": "setup", "callSid": "", "sessionId": "", "customParameters": {"sessionId": ""}},
+    {"type": "setup", "callSid": None, "customParameters": "not-an-object"},
+])
+def test_sim_socket_generates_sim_ids_when_none_are_given(client, frame):
+    with client.websocket_connect("/ws/sim") as ws:
+        ws.send_json(frame)
+        assert speech(ws).startswith("Yardline fleet dispatch.")
+        relay = client.app.state.relay
+        (call_sid,) = relay.connections
+        assert re.fullmatch(r"SIM-[0-9a-f]{32}", call_sid)
+        # No "demo" alias: that one belongs to phone calls that name no session.
+        assert set(relay.hub.sessions) == {call_sid}
+
+
+@pytest.mark.parametrize(("frame", "session"), [
+    ({"callSid": "SIM-abc", "customParameters": {"sessionId": "SIM-console"}}, "SIM-console"),
+    ({"callSid": "SIM-abc", "sessionId": "SIM-top_level"}, "SIM-top_level"),
+    ({"customParameters": {"sessionId": "SIM-only-session"}}, "SIM-only-session"),
+])
+def test_sim_socket_accepts_sim_ids(client, frame, session):
+    with client.websocket_connect("/ws/sim") as ws:
+        ws.send_json({"type": "setup", **frame})
+        speech(ws)
+        snap = state(client, session)
+        assert snap["active"] and not snap["hmacVerified"]
+        assert snap["protocolEvents"][0]["data"]["sessionId"] == session
+        assert all(alias.startswith("SIM-") for alias in client.app.state.relay.hub.sessions)
+
+
+@pytest.mark.parametrize("frame", [
+    {"callSid": CALL_SID},
+    {"callSid": "sim-lowercase"},
+    {"callSid": "SIM-"},
+    {"callSid": "SIM-has space"},
+    {"callSid": "SIM-" + "x" * 61},
+    {"callSid": 4},
+    {"sessionId": "VX" + "b" * 32},
+    {"customParameters": {"sessionId": "demo"}},
+    {"customParameters": {"sessionId": "YL-DEMO01"}},
+    {"customParameters": {"sessionId": CALL_SID}},
+    {"customParameters": {"sessionId": {"nested": "SIM-x"}}},
+    {"callSid": "SIM-fine", "customParameters": {"sessionId": "demo"}},
+    {"callSid": CALL_SID, "customParameters": {"sessionId": "SIM-fine"}},
+])
+def test_sim_socket_refuses_ids_outside_its_namespace(client, frame):
+    sim_refused(client, {"type": "setup", **frame})
+    assert relay_footprint(client) == ({}, {}, 0)
+
+
+def test_sim_socket_must_open_with_a_setup_frame(client):
+    sim_refused(client, {"type": "prompt", "voicePrompt": "My PIN is 4812", "last": True})
+    assert relay_footprint(client) == ({}, {}, 0)
+
+
+@pytest.mark.parametrize("session", ["demo", "YL-DEMO01"])
+def test_sim_socket_cannot_claim_or_hijack_a_live_phone_call(client, session):
+    custom = {} if session == "demo" else {"sessionId": session}
+    with client.websocket_connect("/ws/relay") as phone:
+        phone.send_json({"type": "setup", "callSid": CALL_SID, "from": PHONE, "customParameters": custom})
+        speech(phone)
+        verify(phone)
+        dispatch(phone)
+        before_state, before = state(client, session), relay_footprint(client)
+        assert before_state["active"] and before_state["activeTicket"]["rev"] == 1
+
+        for frame in (
+            {"callSid": CALL_SID},
+            {"callSid": CALL_SID, "from": PHONE},
+            {"callSid": "SIM-attacker", "customParameters": {"sessionId": session}},
+            {"callSid": "SIM-attacker", "customParameters": {"sessionId": CALL_SID}},
+            {"sessionId": session},
+        ):
+            sim_refused(client, {"type": "setup", **frame})
+
+        assert relay_footprint(client) == before and state(client, session) == before_state
+        # The driver's socket still owns the call.
+        assert "revision 2" in dispatch(phone, "Actually I'm at milepost 146")
+        assert state(client, session)["activeTicket"]["milepost"] == 146
+
+
+def test_sim_socket_cannot_take_a_session_a_webrtc_call_holds(client):
+    """A real call may be watched under any ID, even a SIM- one. It still is not the simulator's."""
+    with client.websocket_connect("/ws/relay") as browser:
+        browser.send_json({
+            "type": "setup", "callSid": CALL_SID, "from": "client:yardline-abc",
+            "customParameters": {"sessionId": "SIM-SHARED01"},
+        })
+        speech(browser)
+        before = relay_footprint(client)
+        sim_refused(client, {"type": "setup", "customParameters": {"sessionId": "SIM-SHARED01"}})
+        assert relay_footprint(client) == before
+    # Still held after the call ends, so its record cannot be replaced.
+    before = relay_footprint(client)
+    sim_refused(client, {"type": "setup", "customParameters": {"sessionId": "SIM-SHARED01"}})
+    assert relay_footprint(client) == before
+
+
+def test_sim_caller_fields_are_ignored(client, monkeypatch):
+    """A simulator naming a real driver's number gets neither their ticket nor an SMS to them."""
+    with call(client, sid=CALL_SID) as ws:
+        verify(ws)
+        dispatch(ws)
+    monkeypatch.setenv("ENFORCE_TWILIO_SIGNATURE", "false")
+    sent = []
+    fake = SimpleNamespace(messages=SimpleNamespace(create=lambda **message: sent.append(message)))
+    monkeypatch.setattr("server.fleet.twilio_client", lambda: (fake, "+13085550100"))
+    with client.websocket_connect("/ws/sim") as ws:
+        ws.send_json({
+            "type": "setup", "callSid": "SIM-poser", "from": PHONE, "to": PHONE, "direction": "outbound-api",
+            "customParameters": {"sessionId": "SIM-poser", "outbound": "true"},
+        })
+        speech(ws)
+        assert verify(ws) == "Unit 418 verified. What happened on the road?"
+        assert "The dispatch card is in the console." in dispatch(ws)
+        poser = client.app.state.relay.connections["SIM-poser"]
+        assert poser.number is None and poser.caller is None and poser.simulated
+    assert sent == []
+    assert [sms["status"] for sms in state(client, "SIM-poser")["smsLog"]] == ["simulated_sms"]
+
+
+def test_sim_socket_follows_the_console_rules(client, monkeypatch):
+    sim_setup = {"type": "setup"}
+    with pytest.raises(WebSocketDisconnect) as failure, client.websocket_connect(
+        "/ws/sim", headers={"origin": "https://evil.example"},
+    ):
+        pytest.fail("A foreign page opened the simulator")
+    assert failure.value.code == 1008
+    monkeypatch.setenv("CONSOLE_API_KEY", "test-console")
+    for offered in ([], ["yardline"], ["yardline", "auth.wrong"]):
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect("/ws/sim", subprotocols=offered):
+            pytest.fail("Simulator opened without the console key")
+    with client.websocket_connect("/ws/sim", subprotocols=["yardline", "auth.test-console"]) as ws:
+        assert ws.accepted_subprotocol == "yardline"
+        ws.send_json(sim_setup)
+        speech(ws)
+
+
+# v2.4: the shift operations and ROI rollup.
+
+
+def shift(client, headers=None):
+    response = client.get("/api/shift/summary", headers=headers or {})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def incident(summary, unit):
+    return next(item for item in summary["incidents"] if item["unitId"] == unit)
+
+
+def sla_margin(ticket):
+    """Whole minutes between the promised arrival and the SLA deadline, as the console computes them."""
+    due = ticket["openedAt"] + ticket["slaMinutes"] * 60
+    return (due - ticket["dispatchedAt"] - ticket["etaMin"] * 60) // 60
+
+
+def play_reefer_demo(client, session="SIM-DEMO-REEFER", sid="SIM-DEMOREEFER"):
+    """The frames of the Unit 205 guided replay, in order."""
+    with reefer_call(client, session=session, sid=sid) as ws:
+        keypad(ws, REEFER_DEMO["digits"])
+        speech(ws)
+        rev1 = dispatch(ws, REEFER_DEMO["report"]["text"])
+        heard = rev1[:rev1.index(REEFER_DEMO["bargeInAfter"]) + len(REEFER_DEMO["bargeInAfter"])]
+        ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": heard, "durationUntilInterruptMs": 3000})
+        dispatch(ws, REEFER_DEMO["correction"]["text"])
+        handoff_packet(ws, REEFER_DEMO["escalation"]["text"])
+
+
+def test_shift_summary_of_a_quiet_shift(client):
+    response = client.get("/api/shift/summary")
+    assert response.headers["Cache-Control"] == "no-store"
+    summary = response.json()
+    assert summary["schema"] == "yardline.shift/v1" and summary["server"] == {"version": "2.4.0"}
+    assert summary["window"] == {"hours": 12} and summary["assumptions"]
+    assert set(summary["totals"].values()) == {0}
+    assert [(i["unitId"], i["status"], i["dispatch"], i["loadValueUsd"]) for i in summary["incidents"]] == [
+        ("UNIT-418", "no_dispatch", None, 240_000), ("UNIT-205", "no_dispatch", None, 68_000),
+    ]
+
+
+def test_shift_summary_rolls_up_both_demo_incidents(client):
+    play_demo(client, "SIM-DEMO-AAAAAAAA", "SIM-DEMOAAAAAA")
+    play_reefer_demo(client)
+    summary = shift(client)
+    assert summary["totals"] == {
+        "dispatches": 2, "atRisk": 0, "bilingualHandoffs": 1, "slaMinutesSaved": 38,
+        "loadValueProtectedUsd": 308_000, "loadValueAtRiskUsd": 0, "detentionAvoidedUsd": 48,
+        "supervisorEscalations": 2, "unverifiedEscalations": 0,
+    }
+    tire, reefer = incident(summary, "UNIT-418"), incident(summary, "UNIT-205")
+    assert (tire["status"], tire["live"], tire["simulated"], tire["caller"]) == ("within_sla", False, True, None)
+    assert tire["escalation"] == {"severity": "EMERGENCY", "reason": "Reported fire or smoke"}
+    booked = tire["dispatch"]
+    assert booked.pop("bookedInSec") <= 5
+    # The margin runs from the first booking to the latest promised arrival, so it moves with the clock.
+    assert booked.pop("slaMarginMin") == sla_margin(state(client, "SIM-DEMO-AAAAAAAA")["activeTicket"]) in (40, 41)
+    assert booked == {
+        "ticketId": "DSP-8421", "rev": 2, "poNumber": "PO-8421-2", "corridor": "I-80", "mileposts": [142, 146],
+        "direction": "EB", "fault": "reefer_and_tire", "reeferTempF": None,
+        "vendorName": "Prairie Rapid Tire & Reefer", "certifiedTech": False, "etaMin": 19, "slaMinutes": 60,
+        "baselineMin": 20, "minutesSaved": 19, "languages": ["en-US", "es-US"],
+        "languageSwitches": 1, "risk": "spoilage", "valueProtectedUsd": 240_000, "valueAtRiskUsd": 0,
+        "detentionAvoidedUsd": 24,
+    }
+    assert (reefer["status"], reefer["escalation"]["severity"]) == ("within_sla", "URGENT")
+    cold = reefer["dispatch"]
+    assert (cold["mileposts"], cold["vendorName"], cold["certifiedTech"], cold["reeferTempF"]) == (
+        [184], "Platte Valley ThermoKing Mobile", True, 42,
+    )
+    # Spanish from the first word, so there is no mid-call switch to count.
+    assert cold["slaMarginMin"] == sla_margin(state(client, "SIM-DEMO-REEFER")["activeTicket"]) in (13, 14)
+    assert (cold["languages"], cold["languageSwitches"], cold["valueProtectedUsd"]) == (["es-US"], 0, 68_000)
+    # The brief is meant to be forwarded: no way into a session, and no PIN.
+    text = json.dumps(summary)
+    assert "SIM-" not in text and not re.search(r"[0-9a-f]{64}", text)
+    assert leaked(summary, "4812", "7390") == []
+
+
+def test_shift_summary_counts_each_unit_once(client):
+    play_demo(client, "SIM-DEMO-AAAAAAAA", "SIM-DEMOAAAAAA")
+    play_demo(client, "SIM-DEMO-BBBBBBBB", "SIM-DEMOBBBBBB")
+    summary = shift(client)
+    tire = incident(summary, "UNIT-418")
+    assert (tire["supersededTickets"], tire["dispatch"]["ticketId"]) == (1, "DSP-8422")
+    totals = summary["totals"]
+    assert (totals["dispatches"], totals["loadValueProtectedUsd"], totals["slaMinutesSaved"]) == (1, 240_000, 19)
+    assert (totals["bilingualHandoffs"], totals["supervisorEscalations"]) == (1, 1)
+
+
+def test_shift_summary_masks_the_caller_number(client):
+    with call(client, sid=CALL_SID) as ws:
+        verify(ws)
+        dispatch(ws)
+        assert incident(shift(client), "UNIT-418")["live"]
+    summary = shift(client)
+    tire = incident(summary, "UNIT-418")
+    # The number itself is dropped at disconnect; only the mask survives for the brief.
+    assert (tire["caller"], tire["live"], tire["simulated"]) == ("•••• 0123", False, False)
+    assert leaked(summary, PHONE, "3085550123", "555-0123", CALL_SID) == []
+
+
+def test_shift_summary_redacts_every_string():
+    ticket = {
+        "ticketId": "DSP-8421", "rev": 1, "unitId": "UNIT-418", "corridor": "I-80", "milepost": 142,
+        "direction": "EB", "issueType": "tire", "vendorId": "VND-MILLER", "poNumber": "PO-8421-1",
+        "vendorName": f"Call +1 (308) 555-0199 key {LLM_KEY}", "etaMin": 59, "slaMinutes": 60,
+        "openedAt": 1_800_000_000, "dispatchedAt": 1_800_000_000,
+    }
+    records = {
+        "tickets": [{"callerHash": "h1", "updatedAt": "2027-01-15 08:00:00", "ticket": ticket,
+                     "snapshots": [ticket], "events": [], "languages": ["en-US"]}],
+        "escalations": [{"callerHash": "h1", "packet": {
+            "unitId": "UNIT-418", "severity": "URGENT", "reason": f"Bearer abcdefgh12345678 {TWILIO_KEY} {OTHER}",
+        }}],
+    }
+    caller = SimpleNamespace(caller_hash="h1", active=False, state=DispatchState(), caller=OTHER, simulated=False)
+    summary = build_shift_summary(records, [caller], version="2.4.0", now=datetime(2027, 1, 15, 9, tzinfo=timezone.utc))
+    tire = incident(summary, "UNIT-418")
+    assert tire["dispatch"]["vendorName"] == "Call •••• 0199 key sk-••••"
+    assert tire["escalation"]["reason"] == "Bearer [redacted] SK•••• •••• 0124"
+    assert tire["caller"] == "•••• 0124"
+    assert leaked(summary, LLM_KEY, TWILIO_KEY, OTHER, "555-0199", "abcdefgh12345678") == []
+    assert summary["generatedAt"] == "2027-01-15T09:00:00Z"
+    # Without a recorded answer time there is no booking time, so no minutes are claimed.
+    assert (tire["dispatch"]["bookedInSec"], tire["dispatch"]["minutesSaved"]) == (None, 0)
+
+
+def test_shift_summary_requires_the_console_key(client, monkeypatch):
+    play_demo(client, "SIM-DEMO-AAAAAAAA", "SIM-DEMOAAAAAA")
+    monkeypatch.setenv("CONSOLE_API_KEY", "test-console")
+    for headers in ({}, {"X-Console-Api-Key": "wrong"}, {"Authorization": "Bearer wrong"}):
+        response = client.get("/api/shift/summary", headers=headers)
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"].startswith("Bearer")
+        assert "incidents" not in response.text and "Marco" not in response.text
+    for headers in ({"X-Console-Api-Key": "test-console"}, {"Authorization": "Bearer test-console"}):
+        assert shift(client, headers)["totals"]["dispatches"] == 1
+
+
+@pytest.mark.parametrize(("unit", "milepost", "issue", "vendor", "temp", "expected"), [
+    # ThermoKing from MP 196 is due in 49 minutes, past the 45-minute SLA.
+    ("UNIT-205", 171, "reefer", "VND-THERMOKING", 42, ("at_risk", -4, "spoilage", 0, 68_000)),
+    # In time, but over-limit cargo with a vendor that is not reefer certified.
+    ("UNIT-205", 184, "tire", "VND-OVERLAND", 41, ("at_risk", 18, "spoilage", 0, 68_000)),
+    # A tire on a dry, cold load is a detention problem: no load value is claimed.
+    ("UNIT-418", 142, "tire", "VND-MILLER", None, ("within_sla", 1, "detention", 0, 0)),
+])
+def test_shift_summary_claims_value_only_for_a_covered_spoil_risk(
+    client, unit, milepost, issue, vendor, temp, expected,
+):
+    db = client.app.state.relay.db
+    create_or_update_dispatch(db, "caller", unit, milepost, "EB", issue, vendor, "CRITICAL", reefer_temp=temp)
+    summary = shift(client)
+    item = incident(summary, unit)
+    booked = item["dispatch"]
+    assert (
+        item["status"], booked["slaMarginMin"], booked["risk"], booked["valueProtectedUsd"], booked["valueAtRiskUsd"],
+    ) == expected
+    assert summary["totals"]["loadValueAtRiskUsd"] == expected[-1]
+
+
+def test_shift_summary_flags_what_needs_follow_up(client):
+    with call(client, sid="CA-smoke", number=OTHER, session="smoke") as ws:
+        verify(ws)
+        handoff_packet(ws, "There is smoke, emergency")
+    with call(client, sid="CA-unverified", number="+13085550125", session="unverified") as ws:
+        handoff_packet(ws, "Emergency, help")
+    with client.websocket_connect("/ws/sim") as ws:
+        ws.send_json({"type": "setup", "callSid": "SIM-live"})
+        speech(ws)
+        keypad(ws, "7390")
+        assert ws.receive_json()["type"] == "language"
+        speech(ws)
+        summary = shift(client)
+    tire, reefer = incident(summary, "UNIT-418"), incident(summary, "UNIT-205")
+    assert (tire["status"], tire["dispatch"], tire["escalation"]["severity"]) == ("escalated", None, "EMERGENCY")
+    assert (reefer["status"], reefer["live"], reefer["escalation"]) == ("on_call", True, None)
+    assert (summary["totals"]["supervisorEscalations"], summary["totals"]["unverifiedEscalations"]) == (2, 1)
+
+
+def test_shift_summary_counts_a_profile_language_switch(client):
+    """A keypad PIN moves an English greeting to the driver's Spanish: one mid-call switch."""
+    with call(client) as ws:
+        keypad(ws, "7390")
+        assert ws.receive_json()["type"] == "language"
+        speech(ws)
+        dispatch(ws, "Falló el refrigerador en la milla 184")
+    summary = shift(client)
+    assert summary["totals"]["bilingualHandoffs"] == 1
+    assert incident(summary, "UNIT-205")["dispatch"]["baselineMin"] == 20
+
+
+def test_shift_summary_drops_reset_old_and_pre_sla_tickets(client, db_path):
+    with call(client) as ws:
+        verify(ws)
+        dispatch(ws)
+    assert shift(client)["totals"]["dispatches"] == 1
+    database = Database(db_path)
+    with database.connection(write=True) as conn:
+        conn.execute("UPDATE tickets SET updated_at=datetime('now', '-13 hours')")
+    assert shift(client)["totals"]["dispatches"] == 0
+    # A ticket stored before v2.2 has no SLA clock. It is left out rather than breaking the rollup.
+    with database.connection(write=True) as conn:
+        conn.execute("UPDATE tickets SET updated_at=datetime('now'),"
+                     " data_json=json_remove(data_json, '$.openedAt', '$.dispatchedAt', '$.slaMinutes')")
+    assert shift(client)["totals"]["dispatches"] == 0
+    client.post("/api/session/test/reset")
+    assert incident(shift(client), "UNIT-418")["status"] == "no_dispatch"

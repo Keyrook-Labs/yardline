@@ -174,6 +174,39 @@ class Database:
             "protocolEvents": serialize(events),
         }
 
+    def shift_records(self, since):
+        """Tickets and supervisor escalations touched since a UTC 'YYYY-MM-DD HH:MM:SS' stamp."""
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            tickets = []
+            for row in conn.execute(
+                "SELECT caller_hash, data_json, updated_at FROM tickets WHERE updated_at >= ?", (since,),
+            ).fetchall():
+                caller = (row["caller_hash"],)
+                tickets.append({
+                    "callerHash": row["caller_hash"], "updatedAt": row["updated_at"],
+                    "ticket": json.loads(row["data_json"]),
+                    # The history may reach back past `since`: a ticket keeps its first booking.
+                    "snapshots": [json.loads(item[0]) for item in conn.execute(
+                        "SELECT snapshot_json FROM ticket_revisions WHERE caller_hash=? ORDER BY rev", caller,
+                    )],
+                    "events": [dict(item) for item in conn.execute(
+                        "SELECT call_sid AS callSid, type, created_at AS createdAt FROM protocol_events"
+                        " WHERE caller_hash=? AND type IN ('setup', 'prompt', 'dtmf', 'language') ORDER BY id", caller,
+                    )],
+                    "languages": [item[0] for item in conn.execute(
+                        "SELECT language FROM transcripts WHERE caller_hash=? ORDER BY id", caller,
+                    )],
+                })
+            escalations = [
+                {"callerHash": row["caller_hash"], "packet": json.loads(row["result_json"])["handoffPacket"]}
+                for row in conn.execute(
+                    "SELECT caller_hash, result_json FROM tool_calls"
+                    " WHERE name='escalate_warm_handoff' AND created_at >= ? ORDER BY id", (since,),
+                )
+            ]
+        return {"tickets": tickets, "escalations": escalations}
+
     def save_briefing(self, summary):
         reference = secrets.token_hex(24)
         now = time.time()

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="600" viewBox="0 0 1120 600" role="img" aria-labelledby="t d" font-family="'IBM Plex Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" fill="#16181c">
   <title id="t">Yardline architecture</title>
-  <desc id="d">Phone and browser callers reach Twilio ConversationRelay, which connects to the Yardline FastAPI orchestrator. A local simulator connects to /ws/relay directly. The orchestrator runs six audited dispatch tools, streams replies through an LLM or mock, and stores state in SQLite. SMS goes out through Twilio, and handoffs dial a supervisor who hears a private briefing.</desc>
+  <desc id="d">Phone and browser callers reach Twilio ConversationRelay, which connects to the Yardline FastAPI orchestrator. A local simulator connects to its own socket, /ws/sim, which accepts only SIM- IDs. The orchestrator runs six audited dispatch tools, streams replies through an LLM or mock, and stores state in SQLite. SMS goes out through Twilio, and handoffs dial a supervisor who hears a private briefing.</desc>
   <defs>
     <marker id="ak" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#16181c"/></marker>
     <marker id="ao" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#e8541e"/></marker>
@@ -79,12 +79,14 @@
   <text class="s" x="296" y="521">One send attempt per revision</text>
 
   <!-- Orchestrator -->
-  <rect class="b" x="564" y="108" width="272" height="112"/>
-  <text class="m" x="576" y="128">POST /twiml/voice</text>
-  <text class="m" x="576" y="146">POST /twiml/handoff</text>
-  <text class="m" x="576" y="164">WSS  /ws/relay</text>
-  <text class="m" x="576" y="182">WSS  /ws/console/{sessionId}</text>
-  <text class="s" x="576" y="207">One worker. Call state lives in memory.</text>
+  <rect class="b" x="564" y="104" width="272" height="124"/>
+  <text class="m" x="576" y="122">POST /twiml/voice</text>
+  <text class="m" x="576" y="138">POST /twiml/handoff</text>
+  <text class="m" x="576" y="154">WSS  /ws/relay</text>
+  <text class="m" x="576" y="170">WSS  /ws/sim</text>
+  <text class="m" x="576" y="186">WSS  /ws/console/{sessionId}</text>
+  <text class="m" x="576" y="202">GET  /api/shift/summary</text>
+  <text class="s" x="576" y="220">One worker. Call state lives in memory.</text>
 
   <text class="h" x="564" y="244">6 AUDITED DISPATCH TOOLS</text>
   <g class="b">
@@ -127,10 +129,10 @@
   <!-- Paths -->
   <path class="o" d="M228 137H284" marker-end="url(#ao)"/>
   <path class="o" d="M228 209H284" marker-end="url(#ao)"/>
-  <path class="o" d="M508 164H564" marker-start="url(#ao)" marker-end="url(#ao)"/>
-  <text class="w" x="536" y="156" text-anchor="middle">WSS</text>
-  <path class="k" d="M228 287H546V190H564" stroke-dasharray="6 4" marker-end="url(#ak)"/>
-  <text class="w" x="396" y="299" text-anchor="middle">SIMULATOR: DIRECT /ws/relay</text>
+  <path class="o" d="M508 150H564" marker-start="url(#ao)" marker-end="url(#ao)"/>
+  <text class="w" x="536" y="142" text-anchor="middle">WSS</text>
+  <path class="k" d="M228 287H546V167H564" stroke-dasharray="6 4" marker-end="url(#ak)"/>
+  <text class="w" x="396" y="299" text-anchor="middle">SIMULATOR: /ws/sim, SIM- IDS ONLY</text>
   <path class="g" d="M508 331H536V206H564" marker-end="url(#ag)"/>
   <path class="o" d="M564 427H508" marker-end="url(#ao)"/>
   <path class="o" d="M284 425H228" marker-end="url(#ao)"/>

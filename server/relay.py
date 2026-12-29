@@ -4,16 +4,18 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 from collections import deque
 from contextlib import aclosing, suppress
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from uuid import uuid4
 
 from anyio import CancelScope
 from fastapi import WebSocket, WebSocketDisconnect
 
-from .audit import WIRE_LIMIT, build_audit, wire_record
+from .audit import WIRE_LIMIT, build_audit, redact_text, wire_record
 from .db import elapsed_ms, encode
 from .fleet import (
     COVERAGE, PIN_LOCKOUT_SECONDS, PIN_MAX_ATTEMPTS, REEFER_LIMIT_F, REEFER_SPECIALIST, DispatchState,
@@ -22,6 +24,7 @@ from .fleet import (
     verify_driver,
 )
 from .llm import StreamingLLM
+from .shift_summary import build_shift_summary, shift_start
 from .twilio_security import CONSOLE_SUBPROTOCOL, valid_e164, valid_session_id
 
 logger = logging.getLogger(__name__)
@@ -34,6 +37,26 @@ GREETINGS = {
     "en-US": "Yardline fleet dispatch. Say or enter your four-digit driver PIN, or tell me if this is an emergency.",
     "es-US": "Central de flota Yardline. Diga o marque su PIN de cuatro dígitos, o dígame si es una emergencia.",
 }
+# The browser simulator's namespace. Twilio issues CA... and VX... IDs, never this one.
+SIM_ID = re.compile(r"SIM-[A-Za-z0-9_-]{1,60}")
+
+
+def sim_setup_frame(frame):
+    """What the relay keeps of a simulator's setup frame, or None to refuse the socket.
+
+    Every ID must be empty or start with SIM-, so a simulator cannot name a phone or WebRTC call.
+    Caller fields are dropped for the same reason: a phone number would let it act as that caller.
+    """
+    params = frame.get("customParameters")
+    params = params if isinstance(params, dict) else {}
+    ids = (frame.get("callSid"), frame.get("sessionId"), params.get("sessionId"))
+    if any(value not in (None, "") and not (isinstance(value, str) and SIM_ID.fullmatch(value)) for value in ids):
+        return None
+    call_sid = ids[0] or f"SIM-{uuid4().hex}"
+    custom = {"sessionId": ids[2] or ids[1] or call_sid}
+    if "language" in params:
+        custom["language"] = params["language"]
+    return {"type": "setup", "callSid": call_sid, "customParameters": custom}
 
 
 @dataclass
@@ -46,6 +69,10 @@ class Call:
     unit: dict | None = None
     active: bool = True
     hmac_verified: bool = False
+    # Opened on /ws/sim by the browser, never on the Twilio socket.
+    simulated: bool = False
+    # The caller's number masked to its last four digits; it outlives `number` for the shift brief.
+    caller: str | None = None
     handoff: dict | None = None
     latency: dict = field(default_factory=dict)
     transcript: list = field(default_factory=list)
@@ -146,6 +173,13 @@ class Relay:
         call = self.hub.sessions.get(session_id)
         logs = self.db.dashboard(call.caller_hash, call.call_sid) if call else EMPTY_LOGS
         return build_audit(session_id, call, logs, version=version, llm_provider=self.llm.provider)
+
+    def shift_summary(self, *, version):
+        now = datetime.now(timezone.utc)
+        # Calls behind the live flag and caller mask. A call can sit under several session aliases.
+        calls = {id(call): call for call in [*self.hub.sessions.values(), *self.connections.values()]}
+        return build_shift_summary(self.db.shift_records(shift_start(now)), list(calls.values()),
+                                   version=version, now=now)
 
     async def reset(self, session_id):
         call = self.hub.sessions.get(session_id)
@@ -549,7 +583,7 @@ class Relay:
             return f"{lead}Reporte {identifier}. {ticket['vendorName']}, llegada estimada en {eta} a {location}.{suffix}"
         return f"{lead}Dispatch {identifier}. {ticket['vendorName']}, estimated arrival in {eta} at {location}.{suffix}"
 
-    def setup(self, ws, frame, *, hmac_verified=False):
+    def setup(self, ws, frame, *, hmac_verified=False, simulated=False):
         raw_sid = frame.get("callSid")
         call_sid = raw_sid if valid_session_id(raw_sid) else uuid4().hex
         params = frame.get("customParameters")
@@ -564,6 +598,16 @@ class Relay:
                                                     identity.startswith("client:") else call_sid))
         if caller_hash in self.resetting:
             return None
+        aliases = {call_sid, session_id}
+        if valid_session_id(frame.get("sessionId")):
+            aliases.add(frame["sessionId"])
+        if not params.get("sessionId"):
+            aliases.add("demo")
+        if simulated:
+            # A simulator never takes a session or call that a phone or WebRTC call holds, live or ended.
+            holders = [self.hub.sessions.get(alias) for alias in aliases] + [self.connections.get(call_sid)]
+            if any(holder and not holder.simulated for holder in holders):
+                return None
         previous = self.hub.sessions.get(call_sid)
         if previous and previous.caller_hash == caller_hash:
             if previous.active or previous.handoff:
@@ -572,15 +616,11 @@ class Relay:
             call.active, call.ws, call.number = True, ws, number
         else:
             call = Call(caller_hash, call_sid, number, ws)
-        call.hmac_verified = hmac_verified
+        call.hmac_verified, call.simulated = hmac_verified, simulated
+        call.caller = redact_text(number) if number else None
         requested = params.get("language")
         if isinstance(requested, str) and requested in GREETINGS and not call.transcript:
             call.state.language, call.language_requested = requested, True
-        aliases = {call_sid, session_id}
-        if valid_session_id(frame.get("sessionId")):
-            aliases.add(frame["sessionId"])
-        if not params.get("sessionId"):
-            aliases.add("demo")
         for alias in aliases:
             self.hub.sessions[alias] = call
         self.connections[call_sid] = call
@@ -603,8 +643,10 @@ class Relay:
                 self.event(call, "turn_error")
         call.task = asyncio.create_task(run())
 
-    async def handle(self, ws, *, hmac_verified=False):
-        await ws.accept()
+    async def handle(self, ws, *, hmac_verified=False, simulated=False):
+        # The simulator's browser may carry the console key in a subprotocol, as the console socket does.
+        offered = ws.scope.get("subprotocols", [])
+        await ws.accept(subprotocol=CONSOLE_SUBPROTOCOL if CONSOLE_SUBPROTOCOL in offered else None)
         call = None
         try:
             while True:
@@ -618,7 +660,11 @@ class Relay:
                     continue
                 kind = frame.get("type")
                 if call is None:
-                    if kind != "setup" or (call := self.setup(ws, frame, hmac_verified=hmac_verified)) is None:
+                    if kind == "setup":
+                        if simulated:
+                            frame = sim_setup_frame(frame)
+                        call = frame and self.setup(ws, frame, hmac_verified=hmac_verified, simulated=simulated)
+                    if call is None:
                         await ws.close(code=1008)
                         return
                     continue

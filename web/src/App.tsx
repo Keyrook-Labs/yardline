@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ClipboardList, PanelRight, PhoneCall, Play, RotateCcw, Square } from 'lucide-react';
+import { ClipboardList, PanelRight, PhoneCall, Play, RotateCcw, ScrollText, Square } from 'lucide-react';
 import { useDispatch } from './useDispatch';
 import { CorridorMap, viewSegment } from './components/CorridorMap';
 import { DispatchDock } from './components/DispatchDock';
 import { ProtocolInspector } from './components/ProtocolInspector';
+import { ShiftBriefDrawer } from './components/ShiftBriefDrawer';
 import { ShiftRibbon } from './components/ShiftRibbon';
 import { WorkOrderSheet } from './components/WorkOrderSheet';
 import { requestedDemo } from './lib/demo';
@@ -50,6 +51,7 @@ export default function App() {
   const ctl = useDispatch();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [briefOpen, setBriefOpen] = useState(false);
   const { snapshot, health } = ctl;
   const ticket = snapshot?.activeTicket ?? null;
   const order = useMemo(
@@ -82,11 +84,15 @@ export default function App() {
       if (e.key === 'Escape') {
         setDrawerOpen(false);
         setSheetOpen(false);
+        setBriefOpen(false);
         return;
       }
       if (sheetOpen) return;
       if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return;
-      if (e.key === 'p' || e.key === 'P') setDrawerOpen((o) => !o);
+      if (e.key === 'p' || e.key === 'P') {
+        setBriefOpen(false);
+        setDrawerOpen((o) => !o);
+      }
       if (e.key === 'b' || e.key === 'B') bargeIn();
     },
     [bargeIn, sheetOpen],
@@ -135,6 +141,17 @@ export default function App() {
           >
             <ClipboardList size={14} /> Work order
           </button>
+          <button
+            type="button"
+            className="tbtn tbtn-brief"
+            onClick={() => {
+              setDrawerOpen(false);
+              setBriefOpen(true);
+            }}
+            title="Shift operations and ROI brief"
+          >
+            <ScrollText size={14} /> <span className="tbtn-label">Shift brief</span>
+          </button>
           <button type="button" className="tbtn" onClick={() => setDrawerOpen(true)} title="Protocol Inspector (P)">
             <PanelRight size={14} /> Protocol
           </button>
@@ -181,6 +198,8 @@ export default function App() {
           consoleKey={ctl.consoleKey}
           setConsoleKey={ctl.actions.setConsoleKey}
         />
+
+        <ShiftBriefDrawer open={briefOpen} onClose={() => setBriefOpen(false)} />
       </div>
       {order && <WorkOrderSheet order={order} onClose={() => setSheetOpen(false)} />}
     </div>

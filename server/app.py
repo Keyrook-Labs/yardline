@@ -69,7 +69,7 @@ def create_app(db_path=None):
         app.state.relay = Relay(Database(db_path))
         yield
 
-    app = FastAPI(title="YARDLINE", version="2.3.0", lifespan=lifespan)
+    app = FastAPI(title="YARDLINE", version="2.4.0", lifespan=lifespan)
     external = urlsplit(os.getenv("PUBLIC_BASE_URL", ""))
     origins = [f"{external.scheme}://{external.netloc}"] if external.netloc else []
     app.add_middleware(
@@ -95,6 +95,12 @@ def create_app(db_path=None):
             return origin == same_origin or origin in origins or re.fullmatch(LOOPBACK_ORIGIN, origin) is not None
         # Browsers omit Origin on same-origin GETs; Fetch Metadata still identifies cross-site requests.
         return connection.headers.get("sec-fetch-site", "same-origin") in {"same-origin", "none"}
+
+    def require_console_for_export(request):
+        # A download without a valid key answers 401.
+        if not console_access(request):
+            raise HTTPException(401, "Operator console key required",
+                                headers={"WWW-Authenticate": 'Bearer realm="yardline-console"'})
 
     def check_session(request, session_id):
         if not console_access(request):
@@ -188,6 +194,15 @@ def create_app(db_path=None):
         # Past the check above, the signature was verified only if one was required.
         await app.state.relay.handle(ws, hmac_verified=signature_required())
 
+    @app.websocket("/ws/sim")
+    async def sim_socket(ws: WebSocket):
+        # The browser simulator sends unsigned frames, so a server that demands signatures has none.
+        # Like the console socket it takes this origin only, and the console key when one is set.
+        if signature_required() or not trusted_origin(ws) or not console_access(ws):
+            await ws.close(code=1008)
+            return
+        await app.state.relay.handle(ws, simulated=True)
+
     @app.websocket("/ws/console/{session_id}")
     async def console_socket(ws: WebSocket, session_id: str):
         if not trusted_origin(ws) or not valid_session_id(session_id) or not console_access(ws):
@@ -213,16 +228,20 @@ def create_app(db_path=None):
 
     @app.get("/api/session/{session_id}/audit")
     async def audit(request: Request, session_id: str):
-        # The same key and session rules as above. A download without a valid key answers 401.
-        if not console_access(request):
-            raise HTTPException(401, "Operator console key required",
-                                headers={"WWW-Authenticate": 'Bearer realm="yardline-console"'})
+        # The same key and session rules as above.
+        require_console_for_export(request)
         check_session(request, session_id)
         document = app.state.relay.audit(session_id, version=app.version)
         body = json.dumps(document, ensure_ascii=False, indent=2).encode("utf-8", "replace")
         return Response(body, media_type="application/json", headers={
             "Content-Disposition": f'attachment; filename="{audit_filename(document, session_id)}"',
         })
+
+    @app.get("/api/shift/summary")
+    async def shift_summary(request: Request):
+        # Lists every incident on the shift, so set CONSOLE_API_KEY wherever the data is real.
+        require_console_for_export(request)
+        return app.state.relay.shift_summary(version=app.version)
 
     @app.get("/api/twilio/token")
     async def voice_token(request: Request, identity: str | None = None):

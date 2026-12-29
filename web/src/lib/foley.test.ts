@@ -99,6 +99,7 @@ describe('telephony foley', () => {
     const remove = installGestureUnlock({ unlock }, target);
     expect([...listeners.keys()]).toEqual(['pointerdown', 'keydown', 'touchend']);
     listeners.get('pointerdown')!({ isTrusted: false } as Event);
+    listeners.get('keydown')!({ isTrusted: true, key: 'Escape' } as KeyboardEvent);
     expect(unlock).not.toHaveBeenCalled();
     listeners.get('keydown')!({ isTrusted: true } as Event);
     expect(unlock).toHaveBeenCalledTimes(1);

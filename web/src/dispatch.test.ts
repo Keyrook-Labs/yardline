@@ -18,8 +18,11 @@ import {
   buildSetupFrame,
   consoleHeaders,
   consoleSubprotocols,
+  createCallSessionId,
+  createSessionId,
   getConsoleKey,
   getStableSessionId,
+  isSimSessionId,
   normalizeSnapshot,
   setConsoleKey,
   parseConsoleMessage,
@@ -240,11 +243,24 @@ describe('ConversationRelay frames', () => {
     const mem = new Map<string, string>();
     const store = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v) };
     const first = getStableSessionId(store);
-    expect(first).toMatch(/^YL-[A-Z0-9]{8}$/);
+    expect(first).toMatch(/^SIM-[A-Z0-9]{8}$/);
     expect(getStableSessionId(store)).toBe(first);
     mem.set(SESSION_STORAGE_KEY, '<script>');
     expect(getStableSessionId(store)).not.toBe('<script>');
-    expect(getStableSessionId(null)).toMatch(/^YL-/);
+    expect(getStableSessionId(null)).toMatch(/^SIM-/);
+  });
+
+  it('keeps a stored ID that watches phone calls, whatever its shape', () => {
+    for (const watched of ['YL-DEMO01', 'YL-X4254C2Q', 'dispatch-desk-1']) {
+      expect(getStableSessionId({ getItem: () => watched, setItem: () => undefined })).toBe(watched);
+    }
+  });
+
+  it('keeps simulator and real-call IDs in separate namespaces', () => {
+    expect(isSimSessionId(createSessionId())).toBe(true);
+    const real = createCallSessionId();
+    expect(real).toMatch(/^YL-CALL-[A-Z0-9]{8}$/);
+    expect(isSimSessionId(real)).toBe(false);
   });
 });
 

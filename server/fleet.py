@@ -28,6 +28,18 @@ UNITS = {
     },
 }
 PINS = {"UNIT-418": "4812", "UNIT-205": "7390"}
+# Declared load manifests for the demo fleet (synthetic), read by the shift rollup. The value is what
+# spoils if the cold chain breaks; detention is what a stopped truck accrues per hour.
+LOAD_MANIFESTS = {
+    "UNIT-418": {
+        "declaredValueUsd": 240_000, "detentionUsdPerHour": 75,
+        "spoilRisk": "A temperature excursion rejects the whole pharma load",
+    },
+    "UNIT-205": {
+        "declaredValueUsd": 68_000, "detentionUsdPerHour": 75,
+        "spoilRisk": "Dairy and produce over 40°F is rejected at receiving",
+    },
+}
 # A certification, not a fault type: cargo at or above the limit goes to a vendor that holds it.
 REEFER_SPECIALIST = "thermoking"
 REEFER_LIMIT_F = 40

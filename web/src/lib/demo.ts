@@ -1,5 +1,5 @@
 /**
- * Guided demo replays: a fixed four-step dispatch call per shift, played over the live /ws/relay simulator.
+ * Guided demo replays: a fixed four-step dispatch call per shift, played over the live /ws/sim simulator.
  * The utterances live in demoScript*.json, which the backend tests replay frame for frame.
  */
 import { createSessionId } from '../relayClient';
@@ -70,7 +70,7 @@ export function isDemoRequested(search: string): boolean {
 
 /** A new session per run. It is never written to storage, so the operator's session is untouched. */
 export function createDemoSessionId(): string {
-  return createSessionId().replace(/^YL-/, 'YL-DEMO-');
+  return createSessionId().replace(/^SIM-/, 'SIM-DEMO-');
 }
 
 /** How many characters of `reply` the driver hears before cutting in. */
