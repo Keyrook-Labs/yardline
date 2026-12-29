@@ -34,6 +34,7 @@ from server.fleet import (
 from server.llm import PROVIDERS, StreamingLLM, select_provider
 from server.redaction import visible
 from server.shift_summary import build_shift_summary
+from server.telemetry import TurnTiming, percentiles
 from server.twilio_security import valid_e164
 
 PHONE = "+13085550123"
@@ -129,7 +130,7 @@ def dispatch(ws, text="My tire blew out at milepost 142 eastbound"):
 def test_health_and_default_snapshot(client):
     assert client.get("/api/health").json() == {
         "status": "ok",
-        "version": "2.6.0",
+        "version": "2.7.0",
         "llmProvider": "mock",
         "twilioConfigured": False,
         "voiceSdkConfigured": False,
@@ -145,10 +146,16 @@ def test_health_and_default_snapshot(client):
     assert set(snapshot) == {
         "sessionId", "active", "state", "unit", "vendors", "activeTicket", "revisions", "smsLog",
         "toolCalls", "transcripts", "protocolEvents", "handoffPacket", "latency", "hmacVerified",
-        "vendorOffers", "vendorMessages", "handoffStatus", "vendorPhoneRegistered",
+        "vendorOffers", "vendorMessages", "handoffStatus", "vendorPhoneRegistered", "voiceTelemetry",
     }
     assert snapshot["state"]["milepost"] == 142
     assert not snapshot["active"]
+    assert snapshot["voiceTelemetry"] == {
+        "source": None, "turns": [], "bargeIns": [], "revisionVoidRedispatchCount": 0,
+        "summary": {metric: {"samples": 0, "p50Ms": None, "p95Ms": None} for metric in (
+            "speechEndToFirstTokenMs", "toolExecMs", "totalTurnMs", "bargeInCutoverMs",
+        )},
+    }
     assert {row["vendorId"]: (row["distanceMiles"], row["liveEtaMin"]) for row in snapshot["vendors"]} == {
         "VND-PRAIRIE": (2, 19), "VND-APEX": (10, 36), "VND-MILLER": (12, 59),
     }
@@ -579,6 +586,74 @@ VOICE_SDK_ENV = {
     "TWILIO_ACCOUNT_SID": "AC" + "1" * 32, "TWILIO_API_KEY_SID": "SK" + "2" * 32,
     "TWILIO_API_KEY_SECRET": "test-secret-for-authentication-only", "TWILIO_TWIML_APP_SID": "AP" + "3" * 32,
 }
+
+
+def test_preflight_defaults_and_probe_leaves_no_rows(client):
+    response = client.get("/api/preflight")
+    assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {"version": "2.7.0", "liveReady": False, "checks": {
+        "twilioWebhookSignature": {"enforced": False, "ready": False},
+        "conversationRelayWss": {"path": "/ws/relay", "registered": True, "voiceWebhookRegistered": True,
+                                 "httpsConfigured": False, "ready": False},
+        "voiceSdkBrowserToken": {"path": "/api/twilio/token", "configured": False, "ready": False},
+        "smsVendorAcceptWebhook": {"path": "/twilio/vendor-reply", "registered": True, "ready": False},
+        "llmProvider": {"provider": "mock", "mode": "mock", "ready": False},
+        "sqliteWrite": {"ready": True},
+    }}
+    with client.app.state.relay.db.connection() as conn:
+        assert conn.execute("SELECT name FROM settings").fetchall()[0]["name"] == "caller_salt"
+        assert conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM rate_limits").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_preflight_ready_is_deterministic_and_secret_free(db_path, monkeypatch, provider):
+    secrets = {**VOICE_SDK_ENV, "TWILIO_AUTH_TOKEN": SECRET, "CONSOLE_API_KEY": "operator-secret-preflight",
+               "OUTBOUND_API_KEY": "outbound-secret-preflight", "TWILIO_PHONE_NUMBER": PHONE,
+               "VENDOR_SMS_NUMBER": OTHER, PROVIDERS[provider][0]: f"llm-{provider}-secret-preflight",
+               f"{provider.upper()}_MODEL": "private-model-preflight"}
+    for name, value in {**secrets, "PUBLIC_BASE_URL": BASE, "LLM_PROVIDER": provider}.items():
+        monkeypatch.setenv(name, value)
+    with TestClient(create_app(db_path)) as client:
+        response = client.get("/api/preflight?identity=query-secret-preflight", headers={"X-Console-Api-Key": "header-secret-preflight"})
+        assert response.content == client.get("/api/preflight").content
+        assert response.json()["liveReady"] is True
+        checks = response.json()["checks"]
+        assert all(check["ready"] for check in checks.values())
+        assert checks["llmProvider"] == {"provider": provider, "mode": "live", "ready": True}
+        for value in (*secrets.values(), BASE, "query-secret-preflight", "header-secret-preflight", "eyJ"):
+            assert value not in response.text
+        for path in ("/twiml/voice", "/twilio/vendor-reply"):
+            assert client.post(path, data={}).status_code == 403
+        with pytest.raises(WebSocketDisconnect) as failure:
+            with client.websocket_connect("/ws/relay"):
+                pass
+        assert failure.value.code == 1008
+
+
+def test_preflight_reports_failed_writes_and_token_signing_without_error_details(client, monkeypatch):
+    monkeypatch.setenv("ENFORCE_TWILIO_SIGNATURE", "true")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "http://dispatch.example")
+    for name, value in VOICE_SDK_ENV.items():
+        monkeypatch.setenv(name, value)
+
+    def fail_token(*args):
+        raise ValueError(VOICE_SDK_ENV["TWILIO_API_KEY_SECRET"])
+
+    monkeypatch.setattr("server.app.mint_voice_token", fail_token)
+    db = client.app.state.relay.db
+    with db.connection(write=True):
+        response = client.get("/api/preflight")
+    result = response.json()
+    assert result["liveReady"] is False
+    checks = result["checks"]
+    assert checks["twilioWebhookSignature"] == {"enforced": True, "ready": False}
+    assert checks["conversationRelayWss"]["httpsConfigured"] is False
+    assert checks["voiceSdkBrowserToken"]["configured"] is True
+    assert checks["voiceSdkBrowserToken"]["ready"] is False
+    assert checks["sqliteWrite"]["ready"] is False
+    assert VOICE_SDK_ENV["TWILIO_API_KEY_SECRET"] not in response.text
+    assert client.get("/api/preflight").json()["checks"]["sqliteWrite"]["ready"] is True
 
 
 def test_voice_sdk_token_has_voice_grant(client, monkeypatch):
@@ -1282,7 +1357,7 @@ def test_audit_export_of_the_unit_418_replay(client, monkeypatch):
     assert response.headers["Content-Type"] == "application/json"
     assert response.headers["Cache-Control"] == "no-store"
     doc = response.json()
-    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.6.0"
+    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.7.0"
     assert doc["session"]["pinMethod"] == "keypad" and doc["session"]["unitId"] == "UNIT-418"
 
     frames = doc["frames"]
@@ -1674,7 +1749,7 @@ def test_shift_summary_of_a_quiet_shift(client):
     response = client.get("/api/shift/summary")
     assert response.headers["Cache-Control"] == "no-store"
     summary = response.json()
-    assert summary["schema"] == "yardline.shift/v1" and summary["server"] == {"version": "2.6.0"}
+    assert summary["schema"] == "yardline.shift/v1" and summary["server"] == {"version": "2.7.0"}
     assert summary["window"] == {"hours": 12} and summary["assumptions"]
     assert set(summary["totals"].values()) == {0}
     assert [(i["unitId"], i["status"], i["dispatch"], i["loadValueUsd"]) for i in summary["incidents"]] == [
@@ -1759,7 +1834,7 @@ def test_shift_summary_redacts_every_string():
         }}],
     }
     caller = SimpleNamespace(caller_hash="h1", active=False, state=DispatchState(), caller=OTHER, simulated=False)
-    summary = build_shift_summary(records, [caller], version="2.6.0", now=datetime(2027, 1, 15, 9, tzinfo=timezone.utc))
+    summary = build_shift_summary(records, [caller], version="2.7.0", now=datetime(2027, 1, 15, 9, tzinfo=timezone.utc))
     tire = incident(summary, "UNIT-418")
     assert tire["dispatch"]["vendorName"] == "Call •••• 0199 key sk-••••"
     assert tire["escalation"]["reason"] == "Bearer [redacted] SK•••• •••• 0124"
@@ -2039,6 +2114,8 @@ def test_end_waits_for_the_notice_and_nothing_cuts_it_short(client, monkeypatch)
     assert snapshot["handoffStatus"] == "simulated"
     assert [event["type"] for event in snapshot["protocolEvents"]].count("end") == 1
     assert [turn["text"] for turn in snapshot["transcripts"] if turn["role"] == "assistant"][-1] == notice
+    assert snapshot["voiceTelemetry"]["bargeIns"] == []
+    assert len(snapshot["voiceTelemetry"]["turns"]) == 1
 
 
 def transfer(client, monkeypatch, *, language="en-US", text="There is smoke coming off my trailer"):
@@ -2225,6 +2302,108 @@ def test_barge_in_revision_voids_the_acceptance_and_asks_again(client):
     assert offer["replyCode"] not in json.dumps(exported["vendorMessages"])
     assert [item.get("outcome") for item in exported["vendorLedger"] if item["type"] == "vendor_reply"] == [
         "accepted", "superseded", "accepted"]
+    telemetry = exported["voiceTelemetry"]
+    assert telemetry == fresh["snapshot"]["voiceTelemetry"]
+    assert telemetry["source"] == "simulator"
+    assert telemetry["revisionVoidRedispatchCount"] == 1
+    pin, first, correction = telemetry["turns"]
+    assert pin["input"] == "keypad" and pin["speechEndToFirstTokenMs"] is None
+    assert first["input"] == correction["input"] == "speech"
+    assert len(first["toolSpans"]) == len(correction["toolSpans"]) == 2
+    assert telemetry["bargeIns"][0]["turnIndex"] == first["turnIndex"]
+    assert telemetry["summary"]["speechEndToFirstTokenMs"]["samples"] == 2
+    assert telemetry["summary"]["bargeInCutoverMs"]["samples"] == 1
+
+
+@pytest.mark.parametrize(("values", "expected"), [
+    ([], (0, None, None)), ([None, 0], (1, 0, 0)), ([12, 3, 3, None], (3, 3, 12)),
+    (list(range(20, 0, -1)), (20, 10, 19)),
+])
+def test_voice_percentiles_keep_zero_and_use_nearest_rank(values, expected):
+    assert percentiles(values) == dict(zip(("samples", "p50Ms", "p95Ms"), expected))
+
+
+def test_turn_timing_samples_use_response_boundaries():
+    turn = TurnTiming(10.0, "speech", turn_index=3, first_token_ms=43,
+                      tool_spans=[{"offsetMs": 3, "durationMs": 10}, {"offsetMs": 20, "durationMs": 5}])
+    assert turn.sample("completed", 88) == {
+        "turnIndex": 3, "input": "speech", "outcome": "completed", "speechEndToFirstTokenMs": 43,
+        "toolExecMs": 15, "totalTurnMs": 88, "toolSpans": turn.tool_spans,
+    }
+
+
+def test_voice_telemetry_console_and_print_contract():
+    src = Path(__file__).resolve().parents[1] / "web" / "src"
+    dock = (src / "components/DispatchDock.tsx").read_text()
+    strip = (src / "components/VoiceTelemetryStrip.tsx").read_text()
+    sheet = (src / "components/WorkOrderSheet.tsx").read_text()
+    styles = (src / "styles.css").read_text()
+    assert "<VoiceTelemetryStrip telemetry={ctl.snapshot?.voiceTelemetry" in dock
+    assert dock.index("<VoiceTelemetryStrip") < dock.index('role="tabpanel"')
+    assert "Voice Latency &amp; Barge-In Telemetry" in strip
+    assert all(lane in strip for lane in (
+        "voice-lane-ttft", "voice-lane-tool", "voice-lane-cutover",
+    ))
+    assert ".voice-lane i" in styles
+    assert "revisionVoidRedispatchCount" in strip
+    assert 'aria-label="Voice latency percentiles"' in sheet
+    assert "percentilePair(order.voiceLatency?.[key])" in sheet
+    assert "size: A4 portrait;" in styles
+
+
+def test_signed_live_barge_in_waits_for_cancellation_and_persisted_rollback(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_BASE_URL", BASE)
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", SECRET)
+    relay = client.app.state.relay
+    original_stream = relay.llm.stream
+    original_update = relay.db.update_transcript
+
+    async def stream(text, language, *, deterministic=False):
+        if "pending their acceptance" in text:
+            try:
+                yield "Miller "
+                yield "still queued"
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0.02)
+        else:
+            async for token in original_stream(text, language, deterministic=deterministic):
+                yield token
+
+    def update(*args, **kwargs):
+        if args[3] == "Miller":
+            time.sleep(0.02)
+        return original_update(*args, **kwargs)
+
+    monkeypatch.setattr(relay.llm, "stream", stream)
+    monkeypatch.setattr(relay.db, "update_transcript", update)
+    headers = {"X-Twilio-Signature": sign("wss://dispatch.example/ws/relay")}
+    with call(client, sid="CA-live-timing", session="live-timing", headers=headers) as ws:
+        verify(ws)
+        ws.send_json({"type": "prompt", "voicePrompt": "partial", "last": False})
+        prompt(ws, DEMO["report"]["text"])
+        assert ws.receive_json() == {"type": "text", "token": "Miller ", "last": False}
+        interrupt = {"type": "interrupt", "utteranceUntilInterrupt": "Miller", "durationUntilInterruptMs": 9000}
+        ws.send_json(interrupt)
+        ws.send_json(interrupt)
+        prompt(ws, DEMO["correction"]["text"])
+        assert ws.receive_json()["ttsLanguage"] == "es-US"
+        assert "Me interrumpió" in speech(ws)
+
+    snapshot = state(client, "live-timing")
+    telemetry = snapshot["voiceTelemetry"]
+    assert snapshot["hmacVerified"] and telemetry["source"] == "conversationRelay"
+    assert [turn["outcome"] for turn in telemetry["turns"]] == ["completed", "cancelled", "completed"]
+    cancelled = telemetry["turns"][1]
+    assert 0 <= cancelled["speechEndToFirstTokenMs"] <= cancelled["totalTurnMs"]
+    assert cancelled["toolExecMs"] == sum(span["durationMs"] for span in cancelled["toolSpans"])
+    cutover, = telemetry["bargeIns"]
+    assert cutover["turnIndex"] == cancelled["turnIndex"]
+    assert cutover["bargeInCutoverMs"] >= 40
+    assert telemetry["summary"]["bargeInCutoverMs"]["p95Ms"] == cutover["bargeInCutoverMs"]
+    heard = next(row for row in snapshot["transcripts"] if row["turnIndex"] == cancelled["turnIndex"] + 1)
+    assert (heard["text"], heard["interruptedTail"]) == ("Miller", " ")
+    assert audit(client, "live-timing")["voiceTelemetry"] == telemetry
 
 
 def test_a_decline_cascades_and_then_reaches_a_supervisor(client):

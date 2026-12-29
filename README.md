@@ -1,4 +1,4 @@
-# Yardline
+# Yardline v2.7.0
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16181c.svg)](LICENSE)
 
@@ -15,6 +15,15 @@ A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a
 ![Shift operations & ROI brief drawer: $308,000 cold-chain load value protected, 38 SLA minutes saved, 2 dispatches, 1 EN↔ES mid-call handoff, then Unit 418 and Unit 205 ledger rows with vendor acceptance and the Export Shift Brief (.md) button](docs/screenshot-shift-brief.png)
 
 ![Yardline Architecture](docs/architecture.svg)
+
+## New in v2.7.0
+
+Twilio Voice AI Hackathon Track 1, Wave 12. [Start with the 30-second judge walkthrough.](JUDGE.md)
+
+- **Voice Latency & Barge-In Telemetry.** The dispatch dock shows the latest turn and cutover on a micro waterfall, with session p50/p95 and a count of voided offers that were re-dispatched. Live ConversationRelay and guided replay share the same measurement path. `GET /api/state/{sessionId}` and the redacted audit download include `voiceTelemetry` with per-turn samples, barge-ins and percentile sample counts. The A4 work order carries the four p50/p95 pairs in its footer.
+- **Live-call preflight.** `GET /api/preflight` checks signature enforcement, the secure ConversationRelay route, local browser-token signing, the SMS vendor-reply route, LLM configuration and a rolled-back SQLite write. It returns fixed statuses and route names. `liveReady` means all six local checks passed. Validate external Twilio routing and provider connectivity with a live call.
+
+Timing starts when Yardline receives the final speech prompt. TTFT ends when the first outbound text frame is sent, and total turn ends at the last text frame or when the turn stops. Tool time sums the tool executions inside that turn. Cutover runs from receipt of Twilio’s playback interrupt report, through stream cancellation and the saved heard-only rollback. In guided replay the browser generates the equivalent interrupt frame. These are server-side measurements. Percentiles use nearest rank and omit missing samples. Keypad turns contribute tool and turn time, and speech turns contribute TTFT when a first token was sent.
 
 ## New in v2.6
 
@@ -96,7 +105,7 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 
 ## Tests
 
-437 tests: 242 pytest and 195 Vitest.
+453 tests across pytest and Vitest.
 
 ```sh
 .venv/bin/pytest -q

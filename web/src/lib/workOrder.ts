@@ -5,7 +5,7 @@
 import { describeChange, sentence } from '../components/DispatchBoard';
 import { fmtClock, formatReading } from '../format';
 import { mpLabel, placeNear, unitTitle } from '../mapScene';
-import type { DispatchTicket, HandoffPacket, StateSnapshot, TicketRevision, VendorStatus } from '../types';
+import type { DispatchTicket, HandoffPacket, StateSnapshot, TicketRevision, VendorStatus, VoiceTelemetry } from '../types';
 import { coldChainImpact, type ColdChainImpact } from './impact';
 import { REEFER_LIMIT_F, slaClock, type SlaClock } from './workflow';
 
@@ -47,6 +47,7 @@ export interface WorkOrderModel {
   supervisor: { severity: string; reason: string } | null;
   log: { rev: number; time: string; text: string }[];
   summary: { en: string; es: string };
+  voiceLatency: VoiceTelemetry['summary'] | null;
 }
 
 /** Drops consecutive repeats. */
@@ -253,6 +254,7 @@ export function buildWorkOrder(
     supervisor,
     log: revisionLog(revisions),
     summary: { en: summarize(story, 'en'), es: summarize(story, 'es') },
+    voiceLatency: snapshot.voiceTelemetry?.summary ?? null,
   };
 }
 

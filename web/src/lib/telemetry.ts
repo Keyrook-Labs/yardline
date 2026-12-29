@@ -1,5 +1,16 @@
 /** Pure derivations from a session snapshot, shared by the inspector, dock and chime. */
-import type { ProtocolEvent, StateSnapshot, TranscriptEntry } from '../types';
+import type { ProtocolEvent, StateSnapshot, TranscriptEntry, VoiceMetric, VoicePercentiles } from '../types';
+
+export const VOICE_METRICS: ReadonlyArray<{ key: VoiceMetric; label: string }> = [
+  { key: 'speechEndToFirstTokenMs', label: 'TTFT' },
+  { key: 'toolExecMs', label: 'Tool' },
+  { key: 'bargeInCutoverMs', label: 'Cutover' },
+  { key: 'totalTurnMs', label: 'Turn' },
+];
+
+export function percentilePair(metric?: VoicePercentiles): string {
+  return `${metric?.p50Ms ?? '—'} / ${metric?.p95Ms ?? '—'}`;
+}
 
 /** Dispatcher replies the driver cut off, leaving an unheard tail. */
 export function countRollbacks(transcripts: Pick<TranscriptEntry, 'role' | 'interrupted_tail'>[]): number {

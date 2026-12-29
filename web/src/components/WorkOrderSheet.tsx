@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Printer, X } from 'lucide-react';
 import { fmtClock } from '../format';
+import { percentilePair, VOICE_METRICS } from '../lib/telemetry';
 import {
   acceptanceText,
   dispatchBrief,
@@ -185,21 +186,29 @@ export function WorkOrderPaper({ order }: { order: WorkOrderModel }) {
         <div className="paper-ruled" />
       </section>
 
-      <footer className="paper-sign">
-        <div>
-          <span className="paper-line" />
-          <span className="box-label">Dispatcher</span>
+      <footer className="paper-footer">
+        <div className="paper-sign">
+          <div>
+            <span className="paper-line" />
+            <span className="box-label">Dispatcher</span>
+          </div>
+          <div>
+            <span className="paper-line">{order.supervisor ? `Briefed · ${order.supervisor.severity}` : ''}</span>
+            <span className="box-label">Supervisor</span>
+          </div>
+          <div>
+            <span className="paper-line">$</span>
+            <span className="box-label">Not to exceed</span>
+          </div>
         </div>
-        <div>
-          <span className="paper-line">{order.supervisor ? `Briefed · ${order.supervisor.severity}` : ''}</span>
-          <span className="box-label">Supervisor</span>
-        </div>
-        <div>
-          <span className="paper-line">$</span>
-          <span className="box-label">Not to exceed</span>
-        </div>
+        <p className="paper-voice-latency" aria-label="Voice latency percentiles">
+          <strong>Voice p50 / p95 (ms)</strong>
+          {VOICE_METRICS.map(({ key, label }) => (
+            <span key={key}>{label} {percentilePair(order.voiceLatency?.[key])}</span>
+          ))}
+        </p>
+        <p className="paper-fine">Demo fleet data. {contactNote(order)}</p>
       </footer>
-      <p className="paper-fine">Demo fleet data. {contactNote(order)}</p>
     </article>
   );
 }

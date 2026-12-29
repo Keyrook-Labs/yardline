@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from fastapi.routing import APIWebSocketRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from requests import RequestException
@@ -25,6 +26,7 @@ from .acceptance import find_offers, parse_reply, vendor_number
 from .audit import audit_filename
 from .db import Database
 from .fleet import SMS_TABLES, fleet_shifts, record_sms_status, whisper_briefing
+from .llm import PROVIDERS
 from .relay import GREETINGS, LiveCallProtected, Relay
 from .twilio_security import (
     authorized_twilio, check_key, env_enabled, mint_voice_token, public_url, signature_required, twilio_client,
@@ -32,6 +34,7 @@ from .twilio_security import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+VERSION = "2.7.0"
 LOOPBACK_ORIGIN = r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?"
 
 
@@ -113,7 +116,7 @@ def create_app(db_path=None):
         yield
         await app.state.relay.drain()
 
-    app = FastAPI(title="YARDLINE", version="2.6.0", lifespan=lifespan)
+    app = FastAPI(title="YARDLINE", version=VERSION, lifespan=lifespan)
     external = urlsplit(os.getenv("PUBLIC_BASE_URL", ""))
     origins = [f"{external.scheme}://{external.netloc}"] if external.netloc else []
     app.add_middleware(
@@ -168,6 +171,52 @@ def create_app(db_path=None):
             "phoneNumber": os.getenv("TWILIO_PHONE_NUMBER") or None,
             "activeCalls": active_calls,
         }
+
+    @app.get("/api/preflight")
+    async def preflight(request: Request):
+        # Report local wiring and configuration only. Values from environment variables,
+        # request headers and SDK exceptions never enter the response.
+        relay = app.state.relay
+        enforced = signature_required()
+        signature_ready = enforced and bool(os.getenv("TWILIO_AUTH_TOKEN"))
+        relay_registered = any(isinstance(route, APIWebSocketRoute) and route.path == "/ws/relay"
+                               for route in app.routes)
+        voice_registered = any(route.path == "/twiml/voice" and "POST" in getattr(route, "methods", ())
+                               for route in app.routes)
+        sms_registered = any(route.path == "/twilio/vendor-reply" and "POST" in getattr(route, "methods", ())
+                             for route in app.routes)
+        try:
+            base = os.getenv("PUBLIC_BASE_URL", "").strip()
+            target = urlsplit(base or str(request.base_url))
+            https_configured = target.scheme == "https" and bool(target.hostname) and target.username is None
+        except ValueError:
+            https_configured = False
+        sdk_configured = voice_sdk_ready()
+        sdk_ready = False
+        if sdk_configured:
+            try:
+                sdk_ready = bool(mint_voice_token("yardline-preflight"))
+            except Exception:
+                # The SDK can raise exceptions containing credential material.
+                pass
+        provider = relay.llm.provider if relay.llm.provider in PROVIDERS else "mock"
+        provider_ready = provider in PROVIDERS and bool(os.getenv(PROVIDERS[provider][0]))
+        checks = {
+            "twilioWebhookSignature": {"enforced": enforced, "ready": signature_ready},
+            "conversationRelayWss": {
+                "path": "/ws/relay", "registered": relay_registered, "voiceWebhookRegistered": voice_registered,
+                "httpsConfigured": https_configured,
+                "ready": relay_registered and voice_registered and https_configured and signature_ready,
+            },
+            "voiceSdkBrowserToken": {"path": "/api/twilio/token", "configured": sdk_configured, "ready": sdk_ready},
+            "smsVendorAcceptWebhook": {
+                "path": "/twilio/vendor-reply", "registered": sms_registered,
+                "ready": sms_registered and https_configured and signature_ready,
+            },
+            "llmProvider": {"provider": provider, "mode": "live" if provider_ready else "mock", "ready": provider_ready},
+            "sqliteWrite": {"ready": await asyncio.to_thread(relay.db.write_healthy)},
+        }
+        return {"version": app.version, "liveReady": all(check["ready"] for check in checks.values()), "checks": checks}
 
     @app.post("/twiml/voice")
     async def voice(request: Request):

@@ -201,6 +201,30 @@ export interface LatencyStats {
   averageTtftMs: number | null;
 }
 
+export type VoiceMetric = 'speechEndToFirstTokenMs' | 'toolExecMs' | 'totalTurnMs' | 'bargeInCutoverMs';
+
+export interface VoicePercentiles {
+  samples: number;
+  p50Ms: number | null;
+  p95Ms: number | null;
+}
+
+export interface VoiceTelemetry {
+  source: 'conversationRelay' | 'simulator' | null;
+  turns: {
+    turnIndex: number | null;
+    input: 'speech' | 'keypad';
+    outcome: 'completed' | 'cancelled' | 'failed';
+    speechEndToFirstTokenMs: number | null;
+    toolExecMs: number;
+    totalTurnMs: number;
+    toolSpans: { offsetMs: number; durationMs: number }[];
+  }[];
+  bargeIns: { turnIndex: number | null; bargeInCutoverMs: number }[];
+  summary: Record<VoiceMetric, VoicePercentiles>;
+  revisionVoidRedispatchCount: number;
+}
+
 export interface StateSnapshot {
   sessionId: string;
   active: boolean;
@@ -215,6 +239,7 @@ export interface StateSnapshot {
   protocolEvents: ProtocolEvent[];
   handoffPacket: HandoffPacket | null;
   latency: LatencyStats;
+  voiceTelemetry: VoiceTelemetry | null;
   /** The call's relay socket passed X-Twilio-Signature verification. */
   hmacVerified: boolean;
   vendorOffers: VendorOffer[];

@@ -14,6 +14,7 @@ import type {
   TwilioTokenResponse,
   VendorOffer,
   VendorStatus,
+  VoiceTelemetry,
 } from './types';
 
 /* ------------------------------------------------------------------ */
@@ -333,6 +334,46 @@ function normalizeOffer(item: unknown): VendorOffer {
   };
 }
 
+function normalizeVoiceTelemetry(raw: unknown): VoiceTelemetry | null {
+  if (!isRecord(raw)) return null;
+  const records = (value: unknown) => Array.isArray(value) ? value.filter(isRecord) : [];
+  const summary = isRecord(raw.summary) ? raw.summary : {};
+  const percentiles = (value: unknown) => {
+    const metric = isRecord(value) ? value : {};
+    return { samples: num(metric.samples) ?? 0, p50Ms: num(metric.p50Ms), p95Ms: num(metric.p95Ms) };
+  };
+  return {
+    source: oneOf(raw.source, ['conversationRelay', 'simulator']),
+    turns: records(raw.turns).flatMap((turn) => {
+      const input = oneOf(turn.input, ['speech', 'keypad']);
+      const outcome = oneOf(turn.outcome, ['completed', 'cancelled', 'failed']);
+      const toolExecMs = num(turn.toolExecMs);
+      const totalTurnMs = num(turn.totalTurnMs);
+      if (!input || !outcome || toolExecMs === null || totalTurnMs === null) return [];
+      return [{
+        turnIndex: num(turn.turnIndex), input, outcome, toolExecMs, totalTurnMs,
+        speechEndToFirstTokenMs: num(turn.speechEndToFirstTokenMs),
+        toolSpans: records(turn.toolSpans).flatMap((span) => {
+          const offsetMs = num(span.offsetMs);
+          const durationMs = num(span.durationMs);
+          return offsetMs === null || durationMs === null ? [] : [{ offsetMs, durationMs }];
+        }),
+      }];
+    }),
+    bargeIns: records(raw.bargeIns).flatMap((cutover) => {
+      const bargeInCutoverMs = num(cutover.bargeInCutoverMs);
+      return bargeInCutoverMs === null ? [] : [{ turnIndex: num(cutover.turnIndex), bargeInCutoverMs }];
+    }),
+    summary: {
+      speechEndToFirstTokenMs: percentiles(summary.speechEndToFirstTokenMs),
+      toolExecMs: percentiles(summary.toolExecMs),
+      totalTurnMs: percentiles(summary.totalTurnMs),
+      bargeInCutoverMs: percentiles(summary.bargeInCutoverMs),
+    },
+    revisionVoidRedispatchCount: num(raw.revisionVoidRedispatchCount) ?? 0,
+  };
+}
+
 export function normalizeSnapshot(raw: unknown): StateSnapshot {
   const data = (isRecord(raw) ? raw : {}) as Record<string, unknown>;
   const rawState = (isRecord(data.state) ? data.state : {}) as Record<string, unknown>;
@@ -442,6 +483,7 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
     protocolEvents,
     handoffPacket: isRecord(data.handoffPacket) ? parseHandoffData(data.handoffPacket) : null,
     latency: { samples, lastTtftMs, averageTtftMs },
+    voiceTelemetry: normalizeVoiceTelemetry(data.voiceTelemetry),
     hmacVerified: data.hmacVerified === true,
     vendorOffers: (Array.isArray(data.vendorOffers) ? data.vendorOffers : []).map(normalizeOffer),
     vendorMessages: (Array.isArray(data.vendorMessages) ? data.vendorMessages : []).map(normalizeSms),

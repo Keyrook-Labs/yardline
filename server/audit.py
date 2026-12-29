@@ -38,7 +38,7 @@ SPEECH_KEYS = {"voiceprompt"}
 # Opaque IDs can hold any run of digits, so only credential patterns apply to them.
 ID_KEYS = {"sessionid", "callsid", "parentcallsid"}
 # Server counters and durations (any key ending "ms") may equal a PIN by chance.
-COUNTER_KEYS = {"seq", "droppedframes"}
+COUNTER_KEYS = {"seq", "droppedframes", "turnindex", "samples", "revisionvoidredispatchcount"}
 DIFF_FIELDS = (
     "unitId", "corridor", "milepost", "direction", "issueType", "priority", "reeferTempF",
     "vendorName", "etaMin", "poNumber", "secondaryServices",
@@ -180,7 +180,7 @@ def _utc_epoch(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if seconds else None
 
 
-def build_audit(session_id, call, logs, *, version, llm_provider):
+def build_audit(session_id, call, logs, *, version, llm_provider, telemetry):
     """`call` is None for a session this process has no call for; `logs` is Database.dashboard()."""
     state = call.state if call else None
     revisions, previous = [], None
@@ -208,6 +208,7 @@ def build_audit(session_id, call, logs, *, version, llm_provider):
         },
         "frames": frames,
         "droppedFrames": call.frame_count - len(frames) if call else 0,
+        "voiceTelemetry": telemetry,
         "toolCalls": [{**row, "createdAt": _utc(row["createdAt"])} for row in logs["toolCalls"]],
         "ticket": logs["activeTicket"],
         "revisions": revisions,

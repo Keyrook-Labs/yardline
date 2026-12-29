@@ -6,6 +6,7 @@ import { RadioHeader } from './RadioHeader';
 import { DispatchBoard } from './DispatchBoard';
 import { CallTranscript } from './CallTranscript';
 import { ToolAudit } from './ToolAudit';
+import { VoiceTelemetryStrip } from './VoiceTelemetryStrip';
 import { DEMOS } from '../lib/demo';
 import type { ShiftId } from '../lib/shifts';
 import { countRollbacks } from '../lib/telemetry';
@@ -175,6 +176,7 @@ export function DispatchDock({ ctl }: { ctl: DispatchController }) {
     <aside className="dock" aria-label="Dispatch dock">
       <RadioHeader ctl={ctl} />
       <div className="dock-body">
+        <VoiceTelemetryStrip telemetry={ctl.snapshot?.voiceTelemetry ?? null} />
         <div className="tabs" role="tablist">
           {tabs.map((t) => (
             <button

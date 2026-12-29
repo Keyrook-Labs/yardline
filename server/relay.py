@@ -28,6 +28,7 @@ from .fleet import (
 from .llm import StreamingLLM
 from .redaction import mask_credentials
 from .shift_summary import build_shift_summary, shift_start
+from .telemetry import TurnTiming, voice_telemetry
 from .twilio_security import CONSOLE_SUBPROTOCOL, valid_e164, valid_session_id
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,7 @@ class Call:
     # announcing, bridging, answered, completed, unavailable, no_number, simulated or follow_up.
     handoff_status: str | None = None
     latency: dict = field(default_factory=dict)
+    turn_timing: TurnTiming | None = field(default=None, repr=False)
     # When the speech already sent should have finished playing (time.monotonic()).
     audio_until: float = field(default=0.0, repr=False)
     transcript: list = field(default_factory=list)
@@ -229,12 +231,18 @@ class Relay:
             **logs, "vendorOffers": offers, "vendorPhoneRegistered": registered,
             "handoffPacket": call.handoff if call else None, "handoffStatus": call.handoff_status if call else None,
             "latency": call.latency if call else {}, "hmacVerified": bool(call and call.hmac_verified),
+            "voiceTelemetry": voice_telemetry(logs, self.telemetry_source(call)),
         }
+
+    @staticmethod
+    def telemetry_source(call):
+        return ("simulator" if call.simulated else "conversationRelay") if call else None
 
     def audit(self, session_id, *, version):
         call = self.hub.sessions.get(session_id)
         logs = self.db.dashboard(call.caller_hash, call.call_sid) if call else EMPTY_LOGS
-        return build_audit(session_id, call, logs, version=version, llm_provider=self.llm.provider)
+        return build_audit(session_id, call, logs, version=version, llm_provider=self.llm.provider,
+                           telemetry=voice_telemetry(logs, self.telemetry_source(call)))
 
     def shift_summary(self, *, version):
         now = datetime.now(timezone.utc)
@@ -370,7 +378,12 @@ class Relay:
         await call.ws.send_json(frame)
 
     def tool(self, call, func, args, execute):
-        result = execute()
+        started = time.perf_counter()
+        try:
+            result = execute()
+        finally:
+            if call.turn_timing:
+                call.turn_timing.record_tool(started)
         status = result.get("status", "ok")
         if result.get("error") or result.get("verified") is False:
             status = "error"
@@ -402,6 +415,7 @@ class Relay:
         return entry
 
     async def speak(self, call, text, started, *, deterministic=False, interruptible=True):
+        timing = call.turn_timing
         call.audio_until = max(time.monotonic(), call.audio_until) + playback_seconds(text)
         first = True
         entry = None
@@ -415,16 +429,21 @@ class Relay:
                 if not interruptible:
                     frame.update(interruptible=False, preemptible=False)
                 await self.send(call, frame)
+                sent_ms = elapsed_ms(started) if first or last else None
                 frames += 1
                 if first:
-                    latency = elapsed_ms(started)
-                    call.latency["firstTokenMs"] = latency
-                    entry = self.append(call, "assistant", "", latency)
+                    call.latency["firstTokenMs"] = sent_ms
+                    if timing:
+                        timing.first_token_ms = sent_ms
+                    entry = self.append(call, "assistant", "", sent_ms)
+                    entry["input_turn_index"] = timing.turn_index if timing else None
                     first = False
                 entry["text"] += token
                 self.db.update_transcript(call.caller_hash, call.call_sid, entry["index"], entry["text"])
                 if last:
-                    call.latency["turnMs"] = elapsed_ms(started)
+                    call.latency["turnMs"] = sent_ms
+                    if timing:
+                        self.finish_turn(call, "completed", sent_ms)
                 self.hub.publish_call(call)
 
             async for token in stream:
@@ -445,7 +464,7 @@ class Relay:
         """True while the handoff notice is still playing ahead of `end`."""
         return call.handoff is not None and call.task is not None and not call.task.done()
 
-    async def interrupt(self, call, frame):
+    async def interrupt(self, call, frame, *, received_at):
         if self.transfer_pending(call):
             # The notice is sent as non-interruptible. A stray report must not cut the transfer short.
             self.event(call, "interrupt_ignored")
@@ -464,7 +483,8 @@ class Relay:
         if entry is None and candidates:
             entry = candidates[0]
         tail = ""
-        if entry and not entry["rolled_back"]:
+        rolled_back = entry is not None and not entry["rolled_back"]
+        if rolled_back:
             original = entry["text"]
             prefix_length = next(
                 (index for index, (left, right) in enumerate(zip(heard, original)) if left != right),
@@ -476,6 +496,9 @@ class Relay:
             entry.update(text=heard, interrupted_tail=tail, rolled_back=True)
         call.state.interrupted = True
         self.event(call, "rollback", utteranceUntilInterrupt=protect_transcript(heard), interruptedTail=tail)
+        if rolled_back:
+            self.event(call, "barge_in_timing", turnIndex=entry.get("input_turn_index"),
+                       bargeInCutoverMs=elapsed_ms(received_at))
         if call.handoff and call.active:
             await self.end_handoff(call)
 
@@ -657,13 +680,29 @@ class Relay:
         if call and not call.active:
             call.handoff, call.handoff_status = result["handoffPacket"], "follow_up"
 
-    async def turn(self, call, text, *, dtmf=None):
-        started = time.perf_counter()
+    def finish_turn(self, call, outcome, total_ms):
+        timing, call.turn_timing = call.turn_timing, None
+        self.event(call, "turn_timing", **timing.sample(outcome, total_ms))
+
+    async def turn(self, call, text, *, received_at, dtmf=None):
+        call.turn_timing = TurnTiming(received_at, "speech" if dtmf is None else "keypad")
+        outcome = "failed"
+        try:
+            await self.respond(call, text, received_at, dtmf=dtmf)
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        finally:
+            if call.turn_timing:
+                self.finish_turn(call, outcome, elapsed_ms(received_at))
+
+    async def respond(self, call, text, started, *, dtmf):
         state = call.state
         plan = plan_turn(text, state, dtmf=dtmf)
         await self.set_language(call, plan.language)
         spanish = state.language == "es-US"
-        self.append(call, "user", "[DTMF PIN]" if dtmf is not None else protect_transcript(text))
+        entry = self.append(call, "user", "[DTMF PIN]" if dtmf is not None else protect_transcript(text))
+        call.turn_timing.turn_index = entry["index"]
         call.latency = {}
         self.hub.publish_call(call)
 
@@ -1018,6 +1057,7 @@ class Relay:
             while True:
                 try:
                     frame = await ws.receive_json()
+                    received_at = time.perf_counter()
                 except (ValueError, KeyError):
                     if call:
                         self.event(call, "invalid_frame")
@@ -1053,7 +1093,7 @@ class Relay:
                             if not pending:
                                 await self.end_handoff(call)
                         else:
-                            self.start(call, self.turn, call, utterance[:8192])
+                            self.start(call, self.turn, call, utterance[:8192], received_at=received_at)
                 elif kind == "dtmf":
                     digit = frame.get("digit")
                     # Keys are PIN digits, so the record keeps only the fact of a press.
@@ -1070,9 +1110,9 @@ class Relay:
                         if call.handoff:
                             await self.end_handoff(call)
                         else:
-                            self.start(call, self.turn, call, "", dtmf=pin)
+                            self.start(call, self.turn, call, "", received_at=received_at, dtmf=pin)
                 elif kind == "interrupt":
-                    await self.interrupt(call, frame)
+                    await self.interrupt(call, frame, received_at=received_at)
                 elif kind == "error":
                     code = frame.get("code")
                     self.event(call, "error", code=code if type(code) is int else None)

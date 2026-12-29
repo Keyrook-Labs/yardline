@@ -94,8 +94,8 @@ class Database:
             self.salt = conn.execute("SELECT value FROM settings WHERE name='caller_salt'").fetchone()[0]
 
     @contextmanager
-    def connection(self, *, write=False):
-        conn = sqlite3.connect(self.path, timeout=5)
+    def connection(self, *, write=False, timeout=5):
+        conn = sqlite3.connect(self.path, timeout=timeout)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         try:
@@ -105,6 +105,16 @@ class Database:
                 yield conn
         finally:
             conn.close()
+
+    def write_healthy(self):
+        """Exercise the real write transaction without leaving a probe row behind."""
+        try:
+            with self.connection(write=True, timeout=0.25) as conn:
+                conn.execute("INSERT OR REPLACE INTO settings VALUES ('preflight_write_probe', 'ok')")
+                conn.rollback()
+            return True
+        except sqlite3.Error:
+            return False
 
     def caller_hash(self, identity):
         return hashlib.sha256(f"{self.salt}:caller:{identity}".encode()).hexdigest()
