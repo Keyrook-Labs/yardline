@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ClipboardList, PanelRight, PhoneCall, Play, RotateCcw, ScrollText, Square } from 'lucide-react';
+import { ClipboardList, PanelRight, PhoneCall, PhoneIncoming, Play, RotateCcw, ScrollText, Square } from 'lucide-react';
 import { useDispatch } from './useDispatch';
 import { CorridorMap, viewSegment } from './components/CorridorMap';
 import { DispatchDock } from './components/DispatchDock';
@@ -8,6 +8,8 @@ import { ShiftBriefDrawer } from './components/ShiftBriefDrawer';
 import { ShiftRibbon } from './components/ShiftRibbon';
 import { WorkOrderSheet } from './components/WorkOrderSheet';
 import { requestedDemo } from './lib/demo';
+import type { HandoffStatus } from './types';
+import { LISTENING } from './lib/live';
 import { buildWorkOrder } from './lib/workOrder';
 import { workflowSteps } from './lib/workflow';
 
@@ -44,6 +46,65 @@ export function DemoButton({
       {running ? <Square size={12} fill="currentColor" /> : <Play size={13} fill="currentColor" />}
       {running ? 'Stop demo' : 'Demo Call'}
     </button>
+  );
+}
+
+export function WatchButton({ watching, onWatch, onStop }: { watching: boolean; onWatch: () => void; onStop: () => void }) {
+  return (
+    <button
+      type="button"
+      className={`tbtn tbtn-watch${watching ? ' on' : ''}`}
+      aria-pressed={watching}
+      onClick={watching ? onStop : onWatch}
+      title={watching ? 'Back to the simulator console' : 'Follow live Twilio PSTN calls as they come in'}
+    >
+      {watching ? <span className="watch-dot" aria-hidden="true" /> : <PhoneIncoming size={14} />}
+      Watch Live Calls
+    </button>
+  );
+}
+
+/** Says what the console is following while it watches: nothing yet, or one phone call. */
+export function LiveBanner({
+  caller,
+  active,
+  onCall,
+  transfer = null,
+  phoneNumber,
+  onStop,
+}: {
+  caller: string | null;
+  active: boolean;
+  /** A call has arrived and is shown. */
+  onCall: boolean;
+  /** A handed-off caller has left the dispatcher but is still on the phone. */
+  transfer?: HandoffStatus | null;
+  phoneNumber: string | null;
+  onStop: () => void;
+}) {
+  const moving = transfer === 'bridging' || transfer === 'answered';
+  const state = active ? 'Live PSTN call' : moving ? 'Call transferring' : 'Call ended';
+  return (
+    <div className={`live-banner${onCall && (active || moving) ? ' on' : ''}`} role="status">
+      <span className="watch-dot" aria-hidden="true" />
+      <span className="live-banner-copy">
+        {onCall ? (
+          <>
+            <strong>{state}</strong>
+            {caller && <span className="mono">{caller}</span>}
+            {!active && !moving && <span>Listening for the next one…</span>}
+          </>
+        ) : (
+          <>
+            <strong>{LISTENING}</strong>
+            {phoneNumber && <span className="mono">{phoneNumber}</span>}
+          </>
+        )}
+      </span>
+      <button type="button" className="live-stop" onClick={onStop}>
+        Stop watching
+      </button>
+    </div>
   );
 }
 
@@ -109,7 +170,7 @@ export default function App() {
   return (
     <div className="app">
       <div className="stage" inert={order !== null}>
-        <CorridorMap snapshot={snapshot} handoff={ctl.handoff} preview={ctl.preview} />
+        <CorridorMap snapshot={snapshot} handoff={ctl.handoff} preview={ctl.preview} watching={ctl.watching} />
         <DispatchDock ctl={ctl} />
 
         {/* The extra Twilio button takes the room the session ID uses; the Protocol Inspector still shows it. */}
@@ -119,13 +180,18 @@ export default function App() {
               <path d="M2 2C6 3.5 9 3.5 12 1.5C15 3.5 18 3.5 22 2L23.5 8C24.5 16 19 22 12 25C5 22-0.5 16 0.5 8Z" fill="#fff" />
               <path d="M3.4 3.6C7 4.8 9.6 4.6 12 3.2C14.4 4.6 17 4.8 20.6 3.6L21.6 8.2H2.4Z" fill="#c8102e" />
               <path d="M2.3 9.4H21.7C22.1 16 17.8 20.6 12 23.4C6.2 20.6 1.9 16 2.3 9.4Z" fill="#003f87" />
-            </svg>I-80 Nebraska · <span className="mono">MP {segment.startMp}–{segment.endMp}</span>
+            </svg>
+            <span className="topbar-road">I-80 Nebraska · </span>
+            <span className="mono">
+              MP {segment.startMp}–{segment.endMp}
+            </span>
           </span>
           <span className="topbar-sep" />
           <span className="mono topbar-session" title="Console session">
             {ctl.sessionId}
           </span>
           <span className="topbar-sep" />
+          <WatchButton watching={ctl.watching} onWatch={ctl.actions.watchLive} onStop={ctl.actions.stopWatching} />
           <DemoButton
             running={ctl.demo.status === 'running'}
             unavailable={health?.signatureEnforced === true}
@@ -155,7 +221,7 @@ export default function App() {
           <button type="button" className="tbtn" onClick={() => setDrawerOpen(true)} title="Protocol Inspector (P)">
             <PanelRight size={14} /> Protocol
           </button>
-          {twilioReady && !ctl.lineLive && (
+          {twilioReady && !ctl.lineLive && !ctl.watching && (
             <button type="button" className="tbtn" onClick={ctl.actions.callTwilio} disabled={connecting} title="Call through Twilio Voice JS SDK">
               <PhoneCall size={14} /> Via Twilio
             </button>
@@ -165,6 +231,17 @@ export default function App() {
           </button>
         </nav>
 
+        {ctl.watching && (
+          <LiveBanner
+            caller={ctl.liveCaller}
+            active={snapshot?.active === true}
+            onCall={snapshot !== null}
+            transfer={snapshot?.handoffStatus ?? null}
+            phoneNumber={health?.phoneNumber ?? null}
+            onStop={ctl.actions.stopWatching}
+          />
+        )}
+
         <ShiftRibbon
           shift={ctl.shift}
           onSelect={ctl.actions.selectShift}
@@ -172,7 +249,7 @@ export default function App() {
           steps={workflowSteps({
             verified: snapshot?.state.verified === true,
             located: Boolean(ticket) || (snapshot?.state.verified === true && snapshot.state.locationReported),
-            vendorLocked: Boolean(ticket),
+            vendorLocked: ticket?.vendorStatus ? ticket.vendorStatus === 'accepted' : Boolean(ticket),
             whispered: Boolean(ctl.handoff),
           })}
         />

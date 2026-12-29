@@ -27,15 +27,15 @@ export const REEFER_DEMO_SCRIPT = reeferScript as DemoScript;
 
 export const DEMO_STEPS = [
   'Incoming call · PIN 4812 verifies Unit 418',
-  'Steer-tire blowout at MP 142 · ticket and SMS card',
-  'Spanish barge-in · MP 146 and reefer · vendor swap',
+  'Blowout at MP 142 · Miller is offered the job and accepts',
+  'Spanish barge-in · MP 146 and reefer · Miller voided, Prairie Rapid accepts',
   'Smoke · supervisor whisper brief, then warm transfer',
 ] as const;
 
 export const REEFER_DEMO_STEPS = [
   'Incoming call · PIN 7390 verifies Unit 205',
-  'Reefer alarm +38°F at MP 184 · ticket and SMS card',
-  'Barge-in at +42°F · ThermoKing technician swap',
+  'Reefer alarm +38°F · certified ThermoKing is offered and accepts',
+  'Barge-in: +42°F and a flat · acceptance voided, Rev 2 accepted',
   'Load at risk · supervisor whisper brief, then warm transfer',
 ] as const;
 
@@ -50,7 +50,9 @@ export const DEMO_TIMING = {
   greeting: 900,
   digit: 260,
   beat: 350,
-  ticket: 2200,
+  ticket: 1800,
+  /** The vendor's answer stays on screen this long before the driver cuts in. */
+  accept: 800,
   bargeToSpeech: 1200,
   rollback: 2600,
   handoff: 600,
@@ -96,6 +98,8 @@ export interface DemoHost {
   verified(): boolean;
   ticketRev(): number;
   handedOff(): boolean;
+  /** The vendor on the current revision texts back ACCEPT. */
+  vendorReply(): Promise<boolean>;
   show(tab: DockTab): void;
   step(n: number): void;
 }
@@ -187,6 +191,8 @@ export async function runDemo(
     host.step(2);
     await say(script.report, () => host.ticketRev() >= 1 && host.replyText().includes(script.bargeInAfter));
     await pause(t.ticket);
+    await host.vendorReply();
+    await pause(t.accept);
 
     // 3. Barge in mid-sentence and correct the report in Spanish.
     host.step(3);
@@ -199,6 +205,9 @@ export async function runDemo(
     await pause(t.rollback);
     host.show('dispatch');
     await finishSpeaking();
+    // Rev 1's acceptance was voided, so the Rev 2 vendor answers on its own.
+    await host.vendorReply();
+    await pause(t.beat);
 
     // 4. Smoke: the supervisor brief appears, the driver hears the notice, then the transfer.
     host.step(4);

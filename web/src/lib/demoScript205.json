@@ -5,10 +5,10 @@
     "lang": "es-US",
     "text": "Sonó la alarma del compresor del refrigerador. La temperatura está en 38 grados. Voy hacia el oeste en la milla 184, cerca de Gothenburg."
   },
-  "bargeInAfter": "Sandhills Road & Tire,",
+  "bargeInAfter": "Platte Valley ThermoKing Mobile,",
   "correction": {
     "lang": "es-US",
-    "text": "¡Espere! La temperatura ya subió a 42 grados. Mande un técnico de ThermoKing."
+    "text": "¡Espere! La temperatura ya subió a 42 grados y también se ponchó una llanta."
   },
   "escalation": {
     "lang": "es-US",

@@ -9,6 +9,7 @@ import { ToolAudit } from './ToolAudit';
 import { DEMOS } from '../lib/demo';
 import type { ShiftId } from '../lib/shifts';
 import { countRollbacks } from '../lib/telemetry';
+import { isSimSessionId } from '../relayClient';
 import type { DockTab } from '../types';
 
 /** Index of the next demo step: 0 verify, 1 correction, 2 handoff, 3 all done. */
@@ -197,6 +198,9 @@ export function DispatchDock({ ctl }: { ctl: DispatchController }) {
               handoff={ctl.handoff}
               toolCalls={ctl.toolCalls}
               briefing={ctl.canBargeIn || ctl.phase === 'thinking'}
+              onReply={isSimSessionId(ctl.sessionId) || ctl.consoleKey ? ctl.actions.vendorReply : undefined}
+              phoneNumber={ctl.health?.phoneNumber ?? null}
+              watching={ctl.watching}
             />
           )}
           {tab === 'transcript' && (
@@ -208,7 +212,8 @@ export function DispatchDock({ ctl }: { ctl: DispatchController }) {
           )}
           {tab === 'tools' && <ToolAudit calls={ctl.toolCalls} />}
         </div>
-        {tab !== 'tools' && (
+        {/* While watching, the driver is on a real phone, so there are no cues or composer. */}
+        {tab !== 'tools' && !ctl.watching && (
           <div className="dock-foot">
             {demo.status !== 'idle' ? <Replay ctl={ctl} /> : tab === 'dispatch' && <Cues ctl={ctl} />}
             <Composer ctl={ctl} />

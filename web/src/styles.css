@@ -3452,6 +3452,265 @@ p {
   color: rgba(255, 255, 255, 0.72);
 }
 
+/* ------------------------------------------------------------------ */
+/* v2.6: live calls, vendor acceptance and transfer state              */
+/* ------------------------------------------------------------------ */
+
+.radio-controls.watching {
+  grid-template-columns: 1fr;
+}
+
+.tbtn-watch.on {
+  background: var(--obsidian);
+  color: #ffffff;
+}
+
+.tbtn-watch.on:hover:not(:disabled) {
+  background: var(--obsidian-2);
+}
+
+.watch-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--orange);
+  animation: blink 1.4s ease-in-out infinite;
+}
+
+.live-banner {
+  position: absolute;
+  top: 116px;
+  right: 16px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  padding: 0 6px 0 14px;
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-float);
+  font: 500 12.5px var(--sans);
+  white-space: nowrap;
+}
+
+.live-banner.on {
+  box-shadow: var(--shadow-float), inset 0 0 0 1.5px var(--orange);
+}
+
+.live-banner-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink-2);
+}
+
+.live-banner-copy strong {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.live-stop {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--surface-3);
+  font: 600 12px var(--sans);
+}
+
+.loop {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 9px;
+}
+
+.loop-state {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 9px;
+  font: 650 12.5px var(--sans);
+}
+
+.loop-state.risk {
+  background: #fef3c7;
+  color: var(--amber);
+}
+
+.loop-state.ok {
+  background: var(--emerald-wash);
+  color: var(--emerald);
+}
+
+.loop-state.live {
+  background: var(--orange-wash);
+  color: var(--orange-deep);
+}
+
+.loop-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.loop-state.risk .loop-dot {
+  animation: blink 1.4s ease-in-out infinite;
+}
+
+.loop-when {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.loop-past {
+  margin: 0;
+  padding: 0 2px;
+  font: 500 11.5px/15px var(--sans);
+  color: var(--muted);
+}
+
+.loop-past .mono {
+  font-size: 11px;
+  color: var(--ink-2);
+}
+
+.loop-past-name {
+  text-decoration: line-through;
+}
+
+/* The same vendor keeps the job; only the old revision is void. */
+.loop-past.same .loop-past-name {
+  text-decoration: none;
+}
+
+/* Beside the supervisor brief space is tight, and the map already names the released vendor. */
+.board.pinned .loop-past-name {
+  display: none;
+}
+
+.loop-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.loop-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 9px;
+  background: var(--surface-3);
+  font: 600 12px var(--sans);
+  white-space: nowrap;
+}
+
+.loop-btn.accept {
+  flex: 1;
+  background: var(--obsidian);
+  color: #ffffff;
+}
+
+.loop-hint {
+  margin: 0;
+  padding: 0 2px;
+  font: 500 11.5px var(--sans);
+  color: var(--muted);
+}
+
+.loop-hint .mono {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.wo-second {
+  margin: 8px 0 0;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: #fef3c7;
+  font: 500 12px var(--sans);
+  color: var(--amber);
+}
+
+.handoff-steps li.failed span {
+  color: var(--crimson-deep);
+  text-decoration: line-through;
+}
+
+.handoff-state {
+  margin: 6px 0 0;
+  font: 650 12.5px var(--sans);
+  color: var(--crimson-deep);
+}
+
+.handoff-state.ok {
+  color: var(--emerald);
+}
+
+.bubble-meta .pending {
+  color: var(--amber);
+}
+
+.bubble-meta .failed {
+  color: var(--crimson);
+}
+
+.vendor-plate.pending {
+  outline: 2px dashed var(--orange);
+  outline-offset: -2px;
+  box-shadow: var(--shadow-marker);
+}
+
+.vendor-plate.accepted {
+  box-shadow: var(--shadow-marker), inset 0 0 0 2px var(--emerald);
+}
+
+.vendor-plate.accepted .vendor-meta {
+  color: var(--emerald);
+}
+
+.vendor-plate.void .vendor-name {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.vendor-plate.void .vendor-meta {
+  color: var(--crimson);
+}
+
+/* Dashed until the vendor commits to the drive. */
+.route.pending .route-line {
+  stroke-dasharray: 0.03 0.02;
+  animation: fade-in 300ms ease-out both;
+}
+
+.route.pending .route-flow {
+  display: none;
+}
+
+.eta-pill.accepted {
+  background: var(--emerald);
+}
+
+/* Below 1440 px the corridor name gives the Watch button its room; the map still shows it. */
+@media (max-width: 1439px) {
+  .topbar-road {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+}
+
 @media print {
   @page {
     size: A4 portrait;

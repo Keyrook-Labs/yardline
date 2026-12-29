@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import re
 import time
 from collections import deque
@@ -15,15 +16,17 @@ from uuid import uuid4
 from anyio import CancelScope
 from fastapi import WebSocket, WebSocketDisconnect
 
+from .acceptance import answer_offer, cancel_text, offer_text, open_offer, vendor_number
 from .audit import WIRE_LIMIT, build_audit, redact_text, wire_record
 from .db import elapsed_ms, encode
 from .fleet import (
-    COVERAGE, PIN_LOCKOUT_SECONDS, PIN_MAX_ATTEMPTS, REEFER_LIMIT_F, REEFER_SPECIALIST, DispatchState,
-    cold_chain_breach, create_or_update_dispatch, escalate_warm_handoff, find_nearest_vendors,
-    lookup_unit_telemetry, merge_issues, plan_turn, protect_transcript, send_sms_dispatch_card, spoken_unit,
-    verify_driver,
+    COVERAGE, PIN_LOCKOUT_SECONDS, PIN_MAX_ATTEMPTS, REEFER_LIMIT_F, REEFER_SPECIALIST, UNITS, VENDOR_LABELS,
+    VENDORS, DispatchState, cold_chain_breach, create_or_update_dispatch, deliver_sms, eligible_vendors,
+    escalate_warm_handoff, find_nearest_vendors, lookup_unit_telemetry, merge_issues, plan_turn, protect_transcript,
+    queue_sms_card, queue_sms_notice, record_sms_status, spoken_unit, verify_driver,
 )
 from .llm import StreamingLLM
+from .redaction import mask_credentials
 from .shift_summary import build_shift_summary, shift_start
 from .twilio_security import CONSOLE_SUBPROTOCOL, valid_e164, valid_session_id
 
@@ -31,14 +34,34 @@ logger = logging.getLogger(__name__)
 
 EMPTY_LOGS = {
     "activeTicket": None, "revisions": [], "smsLog": [], "toolCalls": [],
-    "transcripts": [], "protocolEvents": [],
+    "transcripts": [], "protocolEvents": [], "vendorOffers": [], "vendorMessages": [],
 }
 GREETINGS = {
     "en-US": "Yardline fleet dispatch. Say or enter your four-digit driver PIN, or tell me if this is an emergency.",
     "es-US": "Central de flota Yardline. Diga o marque su PIN de cuatro dígitos, o dígame si es una emergencia.",
 }
+# How long after booking the driver's number may still be used to text a vendor's answer. Memory only.
+REPLY_NUMBER_TTL_SECONDS = 2 * 60 * 60
+# How a fault that needs a second unit is named aloud, in English and Spanish.
+SERVICE_NAMES = {
+    "tire": ("tire", "la llanta"), "tow": ("tow", "la grúa"), "mechanical": ("engine", "el motor"),
+    "battery": ("battery", "la batería"), "reefer": ("reefer", "el refrigerador"),
+}
 # The browser simulator's namespace. Twilio issues CA... and VX... IDs, never this one.
 SIM_ID = re.compile(r"SIM-[A-Za-z0-9_-]{1,60}")
+
+
+def playback_seconds(text):
+    """A generous estimate of how long the caller needs to hear `text` in a neural voice."""
+    return len(text) / 13 + 1.2
+
+
+@dataclass(frozen=True)
+class Escalation:
+    """Dispatch could not book a qualified vendor: say `spoken`, then transfer."""
+
+    reason: str
+    spoken: str
 
 
 def sim_setup_frame(frame):
@@ -71,10 +94,16 @@ class Call:
     hmac_verified: bool = False
     # Opened on /ws/sim by the browser, never on the Twilio socket.
     simulated: bool = False
+    # A phone call. Its opaque session alias is what "Watch Live Calls" shows, never the call SID.
+    live_id: str | None = None
     # The caller's number masked to its last four digits; it outlives `number` for the shift brief.
     caller: str | None = None
     handoff: dict | None = None
+    # announcing, bridging, answered, completed, unavailable, no_number, simulated or follow_up.
+    handoff_status: str | None = None
     latency: dict = field(default_factory=dict)
+    # When the speech already sent should have finished playing (time.monotonic()).
+    audio_until: float = field(default=0.0, repr=False)
     transcript: list = field(default_factory=list)
     hint: str | None = None
     # The caller's setup frame named a language, so the driver profile must not override it.
@@ -82,17 +111,23 @@ class Call:
     digits: str = field(default="", repr=False)
     pending: dict = field(default_factory=dict)
     task: asyncio.Task | None = field(default=None, repr=False)
-    sms_task: asyncio.Task | None = field(default=None, repr=False)
     # Redacted wire frames for the audit export, timed from the start of the call.
     started: float = field(default_factory=time.monotonic, repr=False)
     frames: deque = field(default_factory=lambda: deque(maxlen=WIRE_LIMIT), repr=False)
     frame_count: int = 0
 
 
+class LiveCallProtected(Exception):
+    """Only the operator may reset a caller who reached Yardline on a Twilio socket."""
+
+
 class ConsoleLiveHub:
     def __init__(self):
         self.listeners = {}
         self.sessions = {}
+        # "Watch Live Calls" consoles follow the newest phone call, whatever its session ID.
+        self.watchers = set()
+        self.live = None
 
     def subscribe(self, session_id):
         queue = asyncio.Queue(maxsize=1)
@@ -104,15 +139,34 @@ class ConsoleLiveHub:
         if not self.listeners[session_id]:
             del self.listeners[session_id]
 
+    def watch(self):
+        queue = asyncio.Queue(maxsize=1)
+        self.watchers.add(queue)
+        return queue
+
+    def unwatch(self, queue):
+        self.watchers.discard(queue)
+
+    def follow(self, call):
+        """Points every watcher at `call`, or back to listening when it is None."""
+        self.live = call
+        self._signal(self.watchers)
+
+    @staticmethod
+    def _signal(queues):
+        for queue in queues:
+            if queue.empty():
+                queue.put_nowait(None)
+
     def publish(self, session_ids):
         # Publish invalidation signals. Each console reads one coherent snapshot.
         for session_id in session_ids:
-            for queue in self.listeners.get(session_id, ()):
-                if queue.empty():
-                    queue.put_nowait(None)
+            self._signal(self.listeners.get(session_id, ()))
 
     def publish_call(self, call):
         self.publish(key for key, value in self.sessions.items() if value is call)
+        if call is self.live:
+            self._signal(self.watchers)
 
 
 class Relay:
@@ -124,6 +178,10 @@ class Relay:
         self.connections = {}
         # Consecutive failed PINs per caller hash; survives redials within this process.
         self.pin_guard = {}
+        # Background texts, chained per caller so they leave in order.
+        self.outbox = {}
+        # Driver numbers that may still be texted a vendor's answer, with their expiry.
+        self.reply_numbers = {}
         self.clock = time.time
 
     def sync_pin(self, call):
@@ -161,12 +219,16 @@ class Relay:
         state = call.state if call else DispatchState()
         logs = self.db.dashboard(call.caller_hash, call.call_sid) if call else EMPTY_LOGS
         state_dict = asdict(state)
-        state_dict["pinBuffer"] = call.digits if call else ""
+        # Keypad digits never leave the server, not even part of a PIN: consoles get the count.
+        state_dict["pin_digits_entered"] = len(call.digits) if call else 0
+        registered = vendor_number() is not None
+        offers = [{**offer, "replyCode": None if registered else offer["replyCode"]} for offer in logs["vendorOffers"]]
         return {
             "sessionId": session_id, "active": bool(call and call.active), "state": state_dict,
             "unit": call.unit if call else None, "vendors": find_nearest_vendors(state.milepost)["vendors"],
-            **logs, "handoffPacket": call.handoff if call else None, "latency": call.latency if call else {},
-            "hmacVerified": bool(call and call.hmac_verified),
+            **logs, "vendorOffers": offers, "vendorPhoneRegistered": registered,
+            "handoffPacket": call.handoff if call else None, "handoffStatus": call.handoff_status if call else None,
+            "latency": call.latency if call else {}, "hmacVerified": bool(call and call.hmac_verified),
         }
 
     def audit(self, session_id, *, version):
@@ -181,12 +243,17 @@ class Relay:
         return build_shift_summary(self.db.shift_records(shift_start(now)), list(calls.values()),
                                    version=version, now=now)
 
-    async def reset(self, session_id):
+    async def reset(self, session_id, *, operator=False):
+        """Ends the caller's calls and deletes their records. Without the operator key, simulator callers only."""
         call = self.hub.sessions.get(session_id)
         if not call:
             return self.snapshot(session_id)
         caller_hash = call.caller_hash
+        held = [*self.hub.sessions.values(), *self.connections.values()]
+        if not operator and any(item.caller_hash == caller_hash and not item.simulated for item in held):
+            raise LiveCallProtected
         self.resetting.add(caller_hash)
+        self.reply_numbers.pop(caller_hash, None)
         aliases = [key for key, value in self.hub.sessions.items() if value.caller_hash == caller_hash]
         try:
             for key in aliases:
@@ -195,26 +262,51 @@ class Relay:
             for current in calls:
                 current.active = False
                 await self.cancel(current)
-                if current.sms_task:
-                    await asyncio.gather(current.sms_task, return_exceptions=True)
                 with suppress(RuntimeError, WebSocketDisconnect):
                     await current.ws.close(code=1000)
+            pending = self.outbox.get(caller_hash)
+            if pending:
+                await asyncio.gather(pending, return_exceptions=True)
             self.db.reset_caller(caller_hash)
             self.pin_guard.pop(caller_hash, None)
         finally:
             self.resetting.discard(caller_hash)
             self.hub.publish(aliases)
+            if self.hub.live and self.hub.live.caller_hash == caller_hash:
+                self.hub.follow(None)
         return self.snapshot(session_id)
 
     async def console(self, ws, session_id):
+        queue = self.hub.subscribe(session_id)
+        try:
+            await self._feed(ws, queue, lambda: self.snapshot(session_id))
+        finally:
+            self.hub.unsubscribe(session_id, queue)
+
+    def live_message(self):
+        """What "Watch Live Calls" shows: the newest phone call, or nothing while listening."""
+        call = self.hub.live
+        return {
+            "type": "live", "snapshot": self.snapshot(call.live_id) if call else None,
+            "caller": call.caller if call else None,
+        }
+
+    async def watch(self, ws):
+        queue = self.hub.watch()
+        try:
+            await self._feed(ws, queue, self.live_message)
+        finally:
+            self.hub.unwatch(queue)
+
+    async def _feed(self, ws, queue, message):
+        """Sends `message()` now and after every signal on `queue` until the browser leaves."""
         # A browser that offers subprotocols drops the socket unless the server selects one.
         offered = ws.scope.get("subprotocols", [])
         await ws.accept(subprotocol=CONSOLE_SUBPROTOCOL if CONSOLE_SUBPROTOCOL in offered else None)
-        queue = self.hub.subscribe(session_id)
         receive = asyncio.create_task(ws.receive())
         update = asyncio.create_task(queue.get())
         try:
-            await ws.send_json(self.snapshot(session_id))
+            await ws.send_json(message())
             while True:
                 done, _ = await asyncio.wait((receive, update), return_when=asyncio.FIRST_COMPLETED)
                 if receive in done:
@@ -222,16 +314,47 @@ class Relay:
                         break
                     receive = asyncio.create_task(ws.receive())
                 if update in done:
-                    await ws.send_json(self.snapshot(session_id))
+                    await ws.send_json(message())
                     update = asyncio.create_task(queue.get())
         except WebSocketDisconnect:
             pass
         finally:
-            self.hub.unsubscribe(session_id, queue)
             for task in (receive, update):
                 task.cancel()
             with CancelScope(shield=True):
                 await asyncio.gather(receive, update, return_exceptions=True)
+
+    def calls(self):
+        return [*self.hub.sessions.values(), *self.connections.values()]
+
+    def caller_call(self, caller_hash):
+        """The caller's call on the line, or else their latest one."""
+        found = [call for call in self.calls() if call.caller_hash == caller_hash]
+        return next((call for call in found if call.active), found[-1] if found else None)
+
+    def find_call(self, call_sid):
+        return self.connections.get(call_sid) or next(
+            (call for call in self.hub.sessions.values() if call.call_sid == call_sid), None)
+
+    def set_handoff_status(self, call_sid, status):
+        call = self.find_call(call_sid)
+        if call and call.handoff:
+            call.handoff_status = status
+            self.event(call, "transfer", status=status)
+        return call
+
+    def publish_caller(self, caller_hash):
+        for call in {id(call): call for call in self.calls() if call.caller_hash == caller_hash}.values():
+            self.hub.publish_call(call)
+
+    def record_tool(self, caller_hash, call_sid, name, args, result):
+        """A tool run outside a turn, such as after a vendor's reply."""
+        status = "error" if result.get("error") else result.get("status", "ok")
+        self.db.log_tool(caller_hash, call_sid, name, args, result, status, result["latencyMs"])
+        call = self.caller_call(caller_hash)
+        if call:
+            call.state.toolCount += 1
+        self.publish_caller(caller_hash)
 
     def event(self, call, kind, **data):
         self.db.event(call.caller_hash, call.call_sid, kind, **data)
@@ -278,7 +401,8 @@ class Relay:
         call.transcript.append(entry)
         return entry
 
-    async def speak(self, call, text, started, *, deterministic=False):
+    async def speak(self, call, text, started, *, deterministic=False, interruptible=True):
+        call.audio_until = max(time.monotonic(), call.audio_until) + playback_seconds(text)
         first = True
         entry = None
         previous = None
@@ -287,7 +411,10 @@ class Relay:
         async with aclosing(self.llm.stream(text, call.state.language, deterministic=deterministic)) as stream:
             async def send(token, last):
                 nonlocal first, entry, frames
-                await self.send(call, {"type": "text", "token": token, "last": last})
+                frame = {"type": "text", "token": token, "last": last}
+                if not interruptible:
+                    frame.update(interruptible=False, preemptible=False)
+                await self.send(call, frame)
                 frames += 1
                 if first:
                     latency = elapsed_ms(started)
@@ -314,8 +441,17 @@ class Relay:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    def transfer_pending(self, call):
+        """True while the handoff notice is still playing ahead of `end`."""
+        return call.handoff is not None and call.task is not None and not call.task.done()
+
     async def interrupt(self, call, frame):
+        if self.transfer_pending(call):
+            # The notice is sent as non-interruptible. A stray report must not cut the transfer short.
+            self.event(call, "interrupt_ignored")
+            return
         await self.cancel(call)
+        call.audio_until = 0
         heard = frame.get("utteranceUntilInterrupt")
         if not isinstance(heard, str):
             return
@@ -347,15 +483,179 @@ class Relay:
         packet = call.handoff
         await self.send(call, {"type": "end", "handoffData": encode(packet)})
         call.active = False
+        # Twilio dials the supervisor from here. The simulator has no phone leg to dial.
+        dials = valid_e164(os.getenv("SUPERVISOR_TRANSFER_NUMBER"))
+        call.handoff_status = "simulated" if call.simulated else "bridging" if dials else "no_number"
         self.event(call, "end", severity=packet["severity"], ticketId=packet["ticketId"])
 
-    async def log_sms(self, call, ticket, previous):
-        if previous:
-            await asyncio.gather(previous, return_exceptions=True)
-        result = await asyncio.to_thread(send_sms_dispatch_card, self.db, call.caller_hash, ticket, call.number)
-        return self.tool(call, "send_sms_dispatch_card", {
-            "ticketId": ticket["ticketId"], "rev": ticket["rev"], "recipientRedacted": True,
-        }, lambda: result)
+    async def hand_off(self, call, ticket, reason, severity, spoken, started):
+        """Escalates, speaks the whole notice, then returns the call to Twilio for the supervisor."""
+        packet = self.tool(call, "escalate_warm_handoff", {
+            "reason": reason, "severity": severity,
+        }, lambda: escalate_warm_handoff(ticket, call.state, reason, severity))["handoffPacket"]
+        call.handoff, call.handoff_status = packet, "announcing"
+        await self.speak(call, spoken, started, deterministic=True, interruptible=False)
+        # `end` stops playback, so it waits until the caller has had time to hear everything queued.
+        await asyncio.sleep(max(0.0, call.audio_until - time.monotonic()))
+        await self.end_handoff(call)
+
+    # Texts and vendor offers. Nothing here makes a caller wait on Twilio.
+
+    def deliver_later(self, caller_hash, work):
+        """Runs `work()` in the background, after the caller's earlier texts."""
+        previous = self.outbox.get(caller_hash)
+
+        async def run():
+            if previous:
+                await asyncio.gather(previous, return_exceptions=True)
+            await work()
+
+        task = asyncio.create_task(run())
+        self.outbox[caller_hash] = task
+        task.add_done_callback(lambda done: self.outbox.get(caller_hash) is done and self.outbox.pop(caller_hash))
+
+    async def drain(self):
+        await asyncio.gather(*self.outbox.values(), return_exceptions=True)
+
+    async def deliver(self, card, number):
+        try:
+            return await asyncio.to_thread(deliver_sms, self.db, card, number)
+        except Exception:
+            # Twilio errors can embed request URLs and numbers.
+            logger.error("SMS delivery failed")
+            record_sms_status(self.db, card["table"], card["rowId"], "sms_failed")
+            return {**card, "status": "sms_failed"}
+
+    def text_driver(self, caller_hash, call_sid, ticket, number):
+        """Queues the revision's dispatch card. Returns the card with its status so far."""
+        card = queue_sms_card(self.db, caller_hash, ticket, number)
+        args = {"ticketId": ticket["ticketId"], "rev": ticket["rev"], "recipientRedacted": True}
+
+        def log(result):
+            self.record_tool(caller_hash, call_sid, "send_sms_dispatch_card", args, {
+                "body": result["body"], "status": result["status"], "latencyMs": result["latencyMs"],
+            })
+
+        if card["status"] != "sending":
+            log(card)
+            return card
+
+        async def send():
+            result = await self.deliver(card, number)
+            log(result)
+            self.db.event(caller_hash, call_sid, "sms_status", ticketId=ticket["ticketId"], rev=ticket["rev"],
+                          status=result["status"])
+            self.publish_caller(caller_hash)
+
+        self.deliver_later(caller_hash, send)
+        self.publish_caller(caller_hash)
+        return card
+
+    def text_notice(self, caller_hash, ticket_id, rev, audience, kind, body, number):
+        card = queue_sms_notice(self.db, caller_hash, ticket_id, rev, audience, kind, body, number)
+        if card and card["status"] == "sending":
+            async def send():
+                await self.deliver(card, number)
+                self.publish_caller(caller_hash)
+
+            self.deliver_later(caller_hash, send)
+        self.publish_caller(caller_hash)
+
+    def offer_to_vendor(self, caller_hash, call_sid, ticket):
+        """Offers a new revision and stands down every vendor whose offer it voids. Returns the voided offers."""
+        offer, voided = open_offer(self.db, caller_hash, call_sid, ticket)
+        number = vendor_number()
+        for old in voided:
+            self.db.event(caller_hash, call_sid, "vendor_superseded", ticketId=old["ticket_id"], rev=old["rev"],
+                          vendorName=old["vendor_name"], was=old["status"], supersededByRev=ticket["rev"])
+            self.text_notice(caller_hash, old["ticket_id"], old["rev"], "vendor", "cancel",
+                             cancel_text(old["ticket_id"], old["rev"], ticket["rev"]), number)
+        self.text_notice(caller_hash, ticket["ticketId"], ticket["rev"], "vendor", "offer",
+                         offer_text(ticket, offer), number)
+        return voided
+
+    def driver_number(self, caller_hash):
+        """The driver's number, while it may still be used to text a vendor's answer."""
+        number, expires = self.reply_numbers.get(caller_hash, (None, 0))
+        if number and time.monotonic() > expires:
+            del self.reply_numbers[caller_hash]
+            return None
+        return number
+
+    async def vendor_reply(self, offer_id, decision, eta_min, via):
+        """Applies a vendor's answer from SMS or the simulator. Returns (outcome, offer)."""
+        started = time.perf_counter()
+        outcome, offer, ticket = answer_offer(self.db, offer_id, decision, eta_min, via)
+        if offer is None:
+            return outcome, None
+        caller_hash, call_sid = offer["caller_hash"], offer["call_sid"]
+        self.db.event(caller_hash, call_sid, "vendor_reply", ticketId=offer["ticket_id"], rev=offer["rev"],
+                      vendorName=offer["vendor_name"], decision=decision, outcome=outcome, via=via)
+        if ticket:
+            self.record_tool(caller_hash, call_sid, "record_vendor_reply", {
+                "ticketId": offer["ticket_id"], "rev": offer["rev"], "decision": decision, "via": via,
+            }, {"status": outcome, "vendorName": offer["vendor_name"], "etaMin": ticket["etaMin"],
+                "latencyMs": elapsed_ms(started)})
+            if outcome == "accepted":
+                self.text_notice(
+                    caller_hash, ticket["ticketId"], ticket["rev"], "driver", "accepted",
+                    f"YARDLINE {ticket['ticketId']} Rev {ticket['rev']}: {ticket['vendorName']} accepted. "
+                    f"ETA {ticket['etaMin']} min.", self.driver_number(caller_hash),
+                )
+            else:
+                await self.cascade(caller_hash, call_sid, ticket)
+        self.publish_caller(caller_hash)
+        return outcome, offer
+
+    async def cascade(self, caller_hash, call_sid, ticket):
+        """After a decline: the next qualified vendor, or a supervisor. A cold chain keeps its certification rule."""
+        cold_chain = ticket.get("reeferAlarm", False) or cold_chain_breach(ticket.get("reeferTempF"))
+        args = {"milepost": ticket["milepost"], "issueType": ticket["issueType"]}
+        ranked = find_nearest_vendors(ticket["milepost"], ticket["issueType"])
+        self.record_tool(caller_hash, call_sid, "find_nearest_vendors", args, ranked)
+        eligible = eligible_vendors(ranked["vendors"], cold_chain=cold_chain, declined=ticket["declinedVendorIds"])
+        if eligible:
+            unit_id, vendor_id = ticket["unitId"], eligible[0]["vendorId"]
+            booked = create_or_update_dispatch(
+                self.db, caller_hash, unit_id, ticket["milepost"], ticket["direction"], ticket["issueType"],
+                vendor_id, ticket["priority"], reefer_temp=ticket.get("reeferTempF"),
+                reefer_alarm=ticket.get("reeferAlarm", False),
+            )
+            self.record_tool(caller_hash, call_sid, "create_or_update_dispatch",
+                             {**args, "unitId": unit_id, "vendorId": vendor_id}, booked)
+            self.offer_to_vendor(caller_hash, call_sid, booked)
+            self.text_driver(caller_hash, call_sid, booked, self.driver_number(caller_hash))
+            return
+        reason = ("Cold-chain breach: no certified reefer technician left" if cold_chain
+                  else "Every qualified vendor declined")
+        self.text_notice(
+            caller_hash, ticket["ticketId"], ticket["rev"], "driver", "declined",
+            f"YARDLINE {ticket['ticketId']}: {ticket['vendorName']} declined and no other vendor qualifies. "
+            "A supervisor has to take it.", self.driver_number(caller_hash),
+        )
+        call = self.caller_call(caller_hash)
+        # Only the verified driver is transferred, never someone who has just redialed and not keyed a PIN.
+        if call and call.active and call.state.unitId == ticket["unitId"] and not call.handoff:
+            spoken = (
+                f"{ticket['vendorName']} no puede atender y no queda otro proveedor. Le paso con el supervisor."
+                if call.state.language == "es-US" else
+                f"{ticket['vendorName']} declined and no other vendor qualifies. I'm passing you to the supervisor."
+            )
+            await self.cancel(call)
+            self.start(call, self.hand_off, call, ticket, reason, "URGENT", spoken, time.perf_counter())
+            return
+        unit = UNITS[ticket["unitId"]]
+        state = DispatchState(
+            verified=True, unitId=ticket["unitId"], driverName=unit["driverName"], corridor=ticket["corridor"],
+            milepost=ticket["milepost"], direction=ticket["direction"], issueType=ticket["issueType"],
+            reeferTempF=ticket.get("reeferTempF"),
+        )
+        result = escalate_warm_handoff(ticket, state, reason, "URGENT")
+        self.record_tool(caller_hash, call_sid, "escalate_warm_handoff",
+                         {"reason": reason, "severity": "URGENT"}, result)
+        # A packet on a live call means "transferring", so only an ended call is marked for follow-up.
+        if call and not call.active:
+            call.handoff, call.handoff_status = result["handoffPacket"], "follow_up"
 
     async def turn(self, call, text, *, dtmf=None):
         started = time.perf_counter()
@@ -392,6 +692,7 @@ class Relay:
                 state.verifiedAt = int(self.clock())
                 state.reeferTempF = call.unit["reeferTempF"] if call.unit["reeferAlarm"] else None
                 state.reeferTech = False
+                state.reeferAlarm = call.unit["reeferAlarm"]
                 # A keypad PIN says nothing about language. Use the profile unless the caller has spoken.
                 spoke = any(entry["role"] == "user" and entry["text"] != "[DTMF PIN]" for entry in call.transcript)
                 if dtmf is not None and not call.language_requested and not spoke:
@@ -414,6 +715,7 @@ class Relay:
         if verified_now and ticket:
             state.milepost, state.direction, state.issueType = ticket["milepost"], ticket["direction"], ticket["issueType"]
             state.reeferTempF = ticket.get("reeferTempF", state.reeferTempF)
+            state.reeferAlarm = state.reeferAlarm or ticket.get("reeferAlarm", False)
 
         issue = plan.issue
         # An escalation adds to the known fault: smoke from the reefer keeps the blown tire on record.
@@ -423,6 +725,7 @@ class Relay:
             "milepost": plan.milepost, "direction": plan.direction, "issueType": issue,
             "vendorId": plan.vendor_id, "faster": plan.faster or None, "switchVendor": plan.switch_vendor or None,
             "reeferTempF": plan.reefer_temp, "reeferTech": plan.reefer_tech or None,
+            "reeferAlarm": plan.reefer_alarm or None,
         }
         call.pending.update({key: value for key, value in corrections.items() if value is not None})
         changes = call.pending.copy()
@@ -433,12 +736,9 @@ class Relay:
         state.issueType = changes.get("issueType", state.issueType)
         state.reeferTempF = changes.get("reeferTempF", state.reeferTempF)
         state.reeferTech = changes.get("reeferTech", state.reeferTech)
+        state.reeferAlarm = state.reeferAlarm or changes.get("reeferAlarm", False)
 
         if plan.handoff_reason:
-            packet = self.tool(call, "escalate_warm_handoff", {
-                "reason": plan.handoff_reason, "severity": plan.severity,
-            }, lambda: escalate_warm_handoff(ticket, state, plan.handoff_reason, plan.severity))["handoffPacket"]
-            call.handoff = packet
             if plan.severity == "EMERGENCY":
                 response = (
                     "Si hay peligro inmediato, llame al 911. Voy a pasar el reporte al supervisor."
@@ -446,8 +746,7 @@ class Relay:
                 )
             else:
                 response = "Voy a pasar el reporte al supervisor." if spanish else "I'm passing the report to the supervisor."
-            await self.speak(call, prefix + response, started, deterministic=True)
-            await self.end_handoff(call)
+            await self.hand_off(call, ticket, plan.handoff_reason, plan.severity, prefix + response, started)
             return
 
         if pin_locked and (plan.pin is not None or not state.verified):
@@ -470,7 +769,10 @@ class Relay:
             response = GREETINGS[state.language]
         elif state.issueType and changes:
             call.pending.clear()
-            response = await self.dispatch(call, ticket, changes, spanish)
+            response = self.dispatch(call, ticket, changes, spanish)
+            if isinstance(response, Escalation):
+                await self.hand_off(call, ticket, response.reason, "URGENT", prefix + response.spoken, started)
+                return
         elif verified_now:
             unit = spoken_unit(state.unitId)
             if ticket:
@@ -500,7 +802,8 @@ class Relay:
             state.issueType and changes or pin_failed or pin_locked or prefix
         ))
 
-    async def dispatch(self, call, old, changes, spanish):
+    def dispatch(self, call, old, changes, spanish):
+        """Books the incident as it now stands. Returns what to say, or an Escalation."""
         state = call.state
         start, end = COVERAGE
         if not start <= state.milepost <= end:
@@ -508,25 +811,52 @@ class Relay:
                 f"Esa milla está fuera del tramo {start} a {end}. ¿Puede confirmar su ubicación?"
                 if spanish else f"That milepost is outside the {start} to {end} corridor. Can you confirm your location?"
             )
+        warm = cold_chain_breach(state.reeferTempF)
+        cold_chain = warm or state.reeferAlarm
+        if cold_chain:
+            # A warm load or a reefer alarm makes the reefer a fault, whatever else was reported.
+            state.issueType = merge_issues(state.issueType, "reefer")
         args = {"milepost": state.milepost, "issueType": state.issueType}
         ranked = self.tool(call, "find_nearest_vendors", args, lambda: find_nearest_vendors(state.milepost, state.issueType))
-        full = {vendor["vendorId"]: vendor for vendor in ranked["vendors"] if vendor["fullMatch"]}
-        if not full:
+        declined = old.get("declinedVendorIds", []) if old else []
+        eligible = {vendor["vendorId"]: vendor for vendor in
+                    eligible_vendors(ranked["vendors"], cold_chain=cold_chain, declined=declined)}
+        if not eligible:
+            if cold_chain:
+                return Escalation("Cold-chain breach: no certified reefer technician in range", (
+                    "No hay un técnico certificado disponible para esa milla y no voy a enviar uno sin certificar. "
+                    "Le paso con el supervisor de cadena de frío."
+                    if spanish else
+                    "No certified reefer technician is available for that milepost, and I won't send an uncertified one. "
+                    "I'm passing you to the cold-chain supervisor."
+                ))
+            if declined:
+                return Escalation("Every qualified vendor declined", (
+                    "No queda ningún proveedor disponible. Le paso con el supervisor."
+                    if spanish else "No qualified vendor is left. I'm passing you to the supervisor."
+                ))
             return (
                 "Ningún proveedor cubre todos esos servicios. Pida un supervisor para coordinar la asistencia."
                 if spanish else "No vendor covers all those services. Ask for a supervisor to coordinate assistance."
             )
         requested = changes.get("vendorId")
-        breach = cold_chain_breach(state.reeferTempF) and "reefer" in state.issueType.split("_and_")
-        certified = {key: vendor for key, vendor in full.items() if REEFER_SPECIALIST in vendor["services"]}
-        # Warm cargo only goes to a certified technician. A spoken request for one also narrows the choice.
-        matches = certified if certified and (breach or state.reeferTech and not requested) else full
+        certified = {key: vendor for key, vendor in eligible.items() if REEFER_SPECIALIST in vendor["services"]}
+        # A spoken request for a reefer technician also narrows the choice.
+        matches = certified if certified and state.reeferTech and not requested else eligible
         if requested and requested not in matches:
-            if requested in full:
+            if requested in declined:
+                label = VENDOR_LABELS[requested]
+                return f"{label} ya rechazó este trabajo." if spanish else f"{label} already declined this job."
+            if cold_chain and REEFER_SPECIALIST not in VENDORS[requested]["services"]:
+                if warm:
+                    return (
+                        f"Con la carga a {REEFER_LIMIT_F} grados o más solo envío un técnico certificado de refrigeración."
+                        if spanish else
+                        f"With cargo at {REEFER_LIMIT_F} degrees or more I only send a certified reefer technician."
+                    )
                 return (
-                    f"Con la carga a {REEFER_LIMIT_F} grados o más solo envío un técnico certificado de refrigeración."
-                    if spanish else
-                    f"With cargo at {REEFER_LIMIT_F} degrees or more I only send a certified reefer technician."
+                    "Con una alarma del refrigerador activa solo envío un técnico certificado de refrigeración."
+                    if spanish else "With a reefer alarm active I only send a certified reefer technician."
                 )
             return (
                 "Ese proveedor no cubre todos los servicios. ¿Elijo el proveedor compatible más rápido?"
@@ -541,9 +871,10 @@ class Relay:
             selected = next((key for key in matches if key != previous), None)
             if selected is None:
                 return "No hay otro proveedor compatible." if spanish else "There is no other compatible vendor."
-        elif previous in matches:
+        elif previous in matches and old["milepost"] == state.milepost:
             selected = previous
         else:
+            # A new location is ranked afresh, so a closer vendor takes over.
             selected = next(iter(matches))
         unit = call.unit
         tool_args = {
@@ -555,33 +886,61 @@ class Relay:
         ticket = self.tool(call, "create_or_update_dispatch", tool_args, lambda: create_or_update_dispatch(
             self.db, call.caller_hash, state.unitId, state.milepost, state.direction,
             state.issueType, selected, unit["slaPriority"], reefer_temp=state.reeferTempF,
+            reefer_alarm=state.reeferAlarm,
         ))
+        voided, card = [], None
         if ticket["changed"]:
-            call.sms_task = asyncio.create_task(self.log_sms(call, ticket, call.sms_task))
-            sms = await asyncio.shield(call.sms_task)
-            status = sms["status"]
-            if status == "sent":
-                suffix = " Envié la tarjeta por mensaje." if spanish else " I sent the dispatch card by text."
-            elif status == "simulated_sms":
-                suffix = " La tarjeta está en la consola." if spanish else " The dispatch card is in the console."
-            else:
-                suffix = " No pude enviar el mensaje." if spanish else " I couldn't send the text."
-        else:
-            suffix = " El reporte sigue igual." if spanish else " The dispatch is unchanged."
-        identifier = f"{ticket['ticketId']}, {'revisión' if spanish else 'revision'} {ticket['rev']}"
+            if call.number:
+                self.reply_numbers[call.caller_hash] = (call.number, time.monotonic() + REPLY_NUMBER_TTL_SECONDS)
+            voided = self.offer_to_vendor(call.caller_hash, call.call_sid, ticket)
+            card = self.text_driver(call.caller_hash, call.call_sid, ticket, call.number)
+        return self.confirmation(call, old, ticket, voided, card, spanish)
+
+    def confirmation(self, call, old, ticket, voided, card, spanish):
+        """The spoken dispatch. It never claims an acceptance or a delivery that hasn't happened."""
+        state = call.state
+        rev, selected = ticket["rev"], ticket["vendorId"]
+        previous = old["vendorId"] if old else None
+        lead = ""
+        if ticket["changed"] and REEFER_SPECIALIST in VENDORS[selected]["services"]:
+            degrees = state.reeferTempF
+            if cold_chain_breach(degrees) and (selected != previous or degrees != old.get("reeferTempF")):
+                lead = (f"La carga llegó a {degrees} grados y el límite es {REEFER_LIMIT_F}. " if spanish
+                        else f"Cargo is at {degrees} degrees and the limit is {REEFER_LIMIT_F}. ")
+                if selected != previous:
+                    lead += "Envío un técnico certificado. " if spanish else "Sending a certified technician. "
+            elif state.reeferAlarm and selected != previous:
+                lead = ("Alarma del refrigerador activa: envío un técnico certificado. " if spanish
+                        else "Reefer alarm active: sending a certified technician. ")
+        identifier = f"{ticket['ticketId']}, {'revisión' if spanish else 'revision'} {rev}"
         location = f"{state.corridor}, {'milla' if spanish else 'milepost'} {state.milepost} {state.direction}"
         eta = f"{ticket['etaMin']} {'minutos' if spanish else 'minutes'}"
-        lead = ""
-        if breach and selected in certified and selected != previous:
-            degrees = state.reeferTempF
-            lead = (
-                f"La carga llegó a {degrees} grados y el límite es {REEFER_LIMIT_F}. Envío un técnico certificado. "
-                if spanish else
-                f"Cargo is at {degrees} degrees and the limit is {REEFER_LIMIT_F}. Sending a certified technician. "
-            )
-        if spanish:
-            return f"{lead}Reporte {identifier}. {ticket['vendorName']}, llegada estimada en {eta} a {location}.{suffix}"
-        return f"{lead}Dispatch {identifier}. {ticket['vendorName']}, estimated arrival in {eta} at {location}.{suffix}"
+        if ticket.get("vendorStatus") == "accepted":
+            standing = "confirmado por el proveedor" if spanish else "accepted by the vendor"
+        elif any(offer["status"] == "accepted" and offer["vendor_id"] == selected for offer in voided):
+            # The same vendor had said yes to the old job, not to this one.
+            standing = "pendiente de nueva confirmación" if spanish else "pending their new acceptance"
+        else:
+            standing = "pendiente de su confirmación" if spanish else "pending their acceptance"
+        response = (
+            f"{lead}Reporte {identifier}. {ticket['vendorName']}, llegada estimada en {eta} a {location}, {standing}."
+            if spanish else
+            f"{lead}Dispatch {identifier}. {ticket['vendorName']}, estimated arrival in {eta} at {location}, {standing}."
+        )
+        if not ticket["changed"]:
+            return response + (" El reporte sigue igual." if spanish else " The dispatch is unchanged.")
+        if voided and voided[-1]["vendor_id"] != selected:
+            old_rev, label = voided[-1]["rev"], VENDOR_LABELS[voided[-1]["vendor_id"]]
+            response += (f" La revisión {old_rev} de {label} queda cancelada." if spanish
+                         else f" {label}'s revision {old_rev} is cancelled.")
+        if ticket["secondaryServices"]:
+            names = [SERVICE_NAMES[service][spanish] for service in ticket["secondaryServices"]]
+            joined = (" y " if spanish else " and ").join(names)
+            response += (f" Falta otra unidad para {joined}, aún sin reservar." if spanish
+                         else f" A second unit is still needed for the {joined}; it isn't booked yet.")
+        if card["status"] == "simulated_sms":
+            return response + (" La tarjeta está en la consola." if spanish else " The dispatch card is in the console.")
+        return response + (" Le envío la tarjeta por mensaje." if spanish else " I'm texting you the dispatch card.")
 
     def setup(self, ws, frame, *, hmac_verified=False, simulated=False):
         raw_sid = frame.get("callSid")
@@ -618,6 +977,11 @@ class Relay:
             call = Call(caller_hash, call_sid, number, ws)
         call.hmac_verified, call.simulated = hmac_verified, simulated
         call.caller = redact_text(number) if number else None
+        # A WebRTC call has a "client:" identity, so only a phone call gets a live alias.
+        phone = not simulated and number is not None and frame.get("callType") in (None, "PSTN")
+        if phone:
+            call.live_id = call.live_id or f"LIVE-{uuid4().hex[:20]}"
+            aliases.add(call.live_id)
         requested = params.get("language")
         if isinstance(requested, str) and requested in GREETINGS and not call.transcript:
             call.state.language, call.language_requested = requested, True
@@ -626,7 +990,9 @@ class Relay:
         self.connections[call_sid] = call
         self.sync_pin(call)
         self.record(call, "in", frame)
-        self.event(call, "setup", sessionId=session_id, reconnected=call is previous)
+        if phone:
+            self.hub.follow(call)
+        self.event(call, "setup", sessionId=mask_credentials(session_id), reconnected=call is previous)
         if not call.transcript:
             self.start(call, self.greet, call)
         return call
@@ -674,12 +1040,18 @@ class Relay:
                 if kind == "prompt" and frame.get("last", True) is True:
                     utterance = frame.get("voicePrompt")
                     if isinstance(utterance, str) and utterance.strip():
-                        await self.cancel(call)
+                        pending = self.transfer_pending(call)
+                        if not pending:
+                            await self.cancel(call)
+                            # The caller talking over a reply stops its playback.
+                            call.audio_until = 0
                         lang = frame.get("lang")
                         self.event(call, "prompt", voicePrompt=protect_transcript(utterance[:8192]),
                                    lang=lang if isinstance(lang, str) and lang in GREETINGS else None, last=True)
                         if call.handoff:
-                            await self.end_handoff(call)
+                            # The notice finishes first; the pending transfer ends the session itself.
+                            if not pending:
+                                await self.end_handoff(call)
                         else:
                             self.start(call, self.turn, call, utterance[:8192])
                 elif kind == "dtmf":
@@ -692,6 +1064,8 @@ class Relay:
                         call.digits += digit
                     if len(call.digits) == 4 or (digit == "#" and call.digits):
                         pin, call.digits = call.digits, ""
+                        if self.transfer_pending(call):
+                            continue
                         await self.cancel(call)
                         if call.handoff:
                             await self.end_handoff(call)
@@ -708,8 +1082,6 @@ class Relay:
             if call:
                 with CancelScope(shield=True):
                     await self.cancel(call)
-                    if call.sms_task:
-                        await asyncio.gather(call.sms_task, return_exceptions=True)
                 call.number = None
                 call.digits = ""
                 call.active = False

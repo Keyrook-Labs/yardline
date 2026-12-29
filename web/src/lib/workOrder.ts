@@ -5,7 +5,7 @@
 import { describeChange, sentence } from '../components/DispatchBoard';
 import { fmtClock, formatReading } from '../format';
 import { mpLabel, placeNear, unitTitle } from '../mapScene';
-import type { DispatchTicket, HandoffPacket, StateSnapshot, TicketRevision } from '../types';
+import type { DispatchTicket, HandoffPacket, StateSnapshot, TicketRevision, VendorStatus } from '../types';
 import { coldChainImpact, type ColdChainImpact } from './impact';
 import { REEFER_LIMIT_F, slaClock, type SlaClock } from './workflow';
 
@@ -36,6 +36,11 @@ export interface WorkOrderModel {
   language: 'en-US' | 'es-US';
   vendor: { name: string; phone: string; milepost: number | null; etaMin: number; po: string | null };
   released: { name: string; po: string | null }[];
+  /** The vendor's answer on this revision; null on a ticket booked before acceptance was tracked. */
+  acceptance: { status: VendorStatus; at: number | null; via: string | null } | null;
+  /** Faults that need a second unit, which is not booked. */
+  secondaryServices: string[];
+  vendorPhoneRegistered: boolean;
   sla: SlaClock;
   /** Set from Rev 2 on. */
   impact: ColdChainImpact | null;
@@ -88,6 +93,22 @@ interface Story {
   supervisor: WorkOrderModel['supervisor'];
 }
 
+/** What the summary may claim about the vendor. */
+function vendorSentence(latest: DispatchTicket, lang: 'en' | 'es'): string {
+  const { vendorName: name, etaMin: eta, vendorStatus } = latest;
+  const en = lang === 'en';
+  if (vendorStatus === 'accepted') {
+    return en ? `${name} accepted the job, ETA ${eta} min.` : `${name} aceptó el trabajo, llegada estimada en ${eta} min.`;
+  }
+  if (vendorStatus === 'declined') return en ? `${name} declined the job.` : `${name} rechazó el trabajo.`;
+  if (vendorStatus === 'awaiting_acceptance') {
+    return en
+      ? `${name} is offered the job and has not accepted yet, quoted ETA ${eta} min.`
+      : `Se ofreció el trabajo a ${name}, todavía sin confirmar; llegada estimada en ${eta} min.`;
+  }
+  return en ? `${name} is dispatched, ETA ${eta} min.` : `Se envió a ${name}, llegada estimada en ${eta} min.`;
+}
+
 function summarize(story: Story, lang: 'en' | 'es'): string {
   const { driver, unitId, first, latest, readings, released, supervisor } = story;
   const en = lang === 'en';
@@ -132,11 +153,11 @@ function summarize(story: Story, lang: 'en' | 'es'): string {
       lines.push(en ? `Reefer reading ${formatReading(last)}.` : `Lectura del refrigerador: ${formatReading(last)}.`);
     }
   }
-  lines.push(
-    en
-      ? `${latest.vendorName} is dispatched, ETA ${latest.etaMin} min.`
-      : `Se envió a ${latest.vendorName}, llegada estimada en ${latest.etaMin} min.`,
-  );
+  lines.push(vendorSentence(latest, lang));
+  if (latest.secondaryServices.length) {
+    const needed = faultPhrase(latest.secondaryServices, lang, false);
+    lines.push(en ? `A second unit is still needed for ${needed}.` : `Falta otra unidad para ${needed}.`);
+  }
   if (released.length) {
     const names = released.map((r) => r.name).join(en ? ' and ' : ' y ');
     lines.push(en ? `${names} released.` : `Se canceló el servicio de ${names}.`);
@@ -189,6 +210,7 @@ export function buildWorkOrder(
     .map((t) => ({ name: t.vendorName, po: t.poNumber }));
   const supervisor = handoff ? { severity: sentence(handoff.severity), reason: handoff.reason } : null;
   const booked = snapshot.vendors.find((v) => v.id === ticket.vendorId);
+  const offer = snapshot.vendorOffers.find((o) => o.ticketId === ticket.ticketId && o.rev === ticket.rev);
   const story: Story = {
     driver, unitId: ticket.unitId, first: history[0], latest: ticket, readings, released, supervisor,
   };
@@ -221,6 +243,11 @@ export function buildWorkOrder(
       po: ticket.poNumber,
     },
     released,
+    acceptance: ticket.vendorStatus
+      ? { status: ticket.vendorStatus, at: ticket.acceptedAt, via: offer?.repliedVia ?? null }
+      : null,
+    secondaryServices: ticket.secondaryServices,
+    vendorPhoneRegistered: snapshot.vendorPhoneRegistered,
     sla: slaClock(ticket, nowMs, ticket.slaMinutes ?? 60),
     impact: coldChainImpact(snapshot),
     supervisor,
@@ -248,6 +275,12 @@ export function slaStatusText(sla: SlaClock): string {
   return `At risk · arrival ${Math.max(1, -sla.marginMin)} min past deadline`;
 }
 
+/** "Accepted by the vendor at 14:05", or what is still open. */
+export function acceptanceText(acceptance: NonNullable<WorkOrderModel['acceptance']>): string {
+  if (acceptance.status === 'accepted') return `Accepted by the vendor at ${shortTime(acceptance.at)}`;
+  return acceptance.status === 'declined' ? 'Declined by the vendor' : 'Awaiting vendor acceptance';
+}
+
 export function locationLine(order: Pick<WorkOrderModel, 'corridor' | 'milepost' | 'direction' | 'place'>): string {
   return `${order.corridor} ${mpLabel(order.milepost, order.direction)}${order.place ? ` near ${order.place}` : ''}`;
 }
@@ -268,6 +301,8 @@ export function dispatchBrief(order: WorkOrderModel): string {
     `Vendor: ${order.vendor.name}${order.vendor.phone ? ` (${order.vendor.phone})` : ''} · ETA ${order.vendor.etaMin} min${
       order.vendor.po ? ` · ${order.vendor.po}` : ''
     }`,
+    ...(order.acceptance ? [acceptanceText(order.acceptance)] : []),
+    ...(order.secondaryServices.length ? [`Second unit needed (not booked): ${order.secondaryServices.join(', ')}`] : []),
     ...order.released.map((r) => `Released: ${r.name}${r.po ? ` (${r.po})` : ''}`),
     `SLA ${order.sla.minutes} min: due ${shortTime(order.sla.dueAt)} · ${slaStatusText(order.sla)}`,
     `${pin} · call language ${order.language === 'es-US' ? 'Spanish' : 'English'}`,

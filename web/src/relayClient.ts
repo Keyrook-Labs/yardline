@@ -1,6 +1,7 @@
 import type {
   ConsoleMessage,
   HandoffPacket,
+  HandoffStatus,
   HealthResponse,
   LanguageCode,
   RelayDtmfFrame,
@@ -11,6 +12,8 @@ import type {
   ShiftInfo,
   StateSnapshot,
   TwilioTokenResponse,
+  VendorOffer,
+  VendorStatus,
 } from './types';
 
 /* ------------------------------------------------------------------ */
@@ -157,6 +160,14 @@ function str(v: unknown): string | null {
   return typeof v === 'string' && v.length > 0 ? v : null;
 }
 
+function oneOf<T extends string>(v: unknown, allowed: readonly T[]): T | null {
+  return allowed.includes(v as T) ? (v as T) : null;
+}
+
+const HANDOFF_STATUSES: readonly HandoffStatus[] = [
+  'announcing', 'bridging', 'answered', 'completed', 'unavailable', 'no_number', 'simulated', 'follow_up',
+];
+
 function num(v: unknown): number | null {
   if (typeof v === 'number' && Number.isFinite(v)) return v;
   if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
@@ -243,6 +254,9 @@ export function normalizeTicket(t: Record<string, unknown>): NonNullable<StateSn
     openedAt: num(t.openedAt),
     dispatchedAt: num(t.dispatchedAt),
     reeferTempF: num(t.reeferTempF),
+    vendorStatus: oneOf<VendorStatus>(t.vendorStatus, ['awaiting_acceptance', 'accepted', 'declined']),
+    acceptedAt: num(t.acceptedAt),
+    secondaryServices: Array.isArray(t.secondaryServices) ? t.secondaryServices.map(String) : [],
   };
 }
 
@@ -286,6 +300,37 @@ export function normalizeShifts(raw: unknown): ShiftInfo[] {
     unit: normalizeUnit(item),
     vendors: (Array.isArray(item.vendors) ? item.vendors : []).map((v) => normalizeVendor(v, undefined)),
   }));
+}
+
+function normalizeSms(item: unknown, idx: number): StateSnapshot['smsLog'][number] {
+  const s = (isRecord(item) ? item : {}) as Record<string, unknown>;
+  return {
+    id: (s.id ?? idx + 1) as string | number,
+    ticketId: String(s.ticketId ?? ''),
+    rev: num(s.rev) ?? 1,
+    body: String(s.body ?? ''),
+    status: String(s.status ?? 'simulated_sms'),
+    createdAt: String(s.createdAt ?? s.created_at ?? ''),
+    kind: str(s.kind) ?? 'dispatch',
+  };
+}
+
+function normalizeOffer(item: unknown): VendorOffer {
+  const o = (isRecord(item) ? item : {}) as Record<string, unknown>;
+  return {
+    ticketId: String(o.ticketId ?? ''),
+    rev: num(o.rev) ?? 1,
+    vendorId: String(o.vendorId ?? ''),
+    vendorName: String(o.vendorName ?? ''),
+    status: oneOf(o.status, ['awaiting_acceptance', 'accepted', 'declined', 'superseded']) ?? 'awaiting_acceptance',
+    quotedEtaMin: num(o.quotedEtaMin) ?? 0,
+    etaMin: num(o.etaMin),
+    replyCode: str(o.replyCode),
+    supersededByRev: num(o.supersededByRev),
+    repliedVia: str(o.repliedVia),
+    offeredAt: num(o.offeredAt),
+    repliedAt: num(o.repliedAt),
+  };
 }
 
 export function normalizeSnapshot(raw: unknown): StateSnapshot {
@@ -357,13 +402,14 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
       callCount: num(rawState.callCount) ?? 0,
       interruptionCount: num(rawState.interruptionCount) ?? 0,
       handoffTriggered: Boolean(rawState.handoffTriggered),
-      pinBuffer: typeof rawState.pinBuffer === 'string' ? rawState.pinBuffer : undefined,
+      pinDigitsEntered: num(rawState.pin_digits_entered) ?? 0,
       pinAttemptsRemaining: num(rawState.pinAttemptsRemaining) ?? 5,
       pinLockedUntil: num(rawState.pinLockedUntil),
       pinMethod: rawState.pinMethod === 'keypad' || rawState.pinMethod === 'voice' ? rawState.pinMethod : null,
       verifiedAt: num(rawState.verifiedAt),
       locationReported: rawState.locationReported === true,
       reeferTempF: num(rawState.reeferTempF),
+      reeferAlarm: rawState.reeferAlarm === true,
     },
     unit: rawUnit ? normalizeUnit(rawUnit) : null,
     vendors: rawVendors.map((item) => normalizeVendor(item, activeTicket?.vendorId)),
@@ -379,17 +425,7 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
         snapshot: isRecord(r.snapshot) ? normalizeTicket(r.snapshot) : null,
       };
     }),
-    smsLog: rawSms.map((item, idx) => {
-      const s = (isRecord(item) ? item : {}) as Record<string, unknown>;
-      return {
-        id: (s.id ?? idx + 1) as string | number,
-        ticketId: String(s.ticketId ?? ''),
-        rev: num(s.rev) ?? 1,
-        body: String(s.body ?? ''),
-        status: String(s.status ?? 'simulated_sms'),
-        createdAt: String(s.createdAt ?? s.created_at ?? ''),
-      };
-    }),
+    smsLog: rawSms.map(normalizeSms),
     toolCalls: rawTools.map((item, idx) => {
       const tc = (isRecord(item) ? item : {}) as Record<string, unknown>;
       return {
@@ -407,6 +443,10 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
     handoffPacket: isRecord(data.handoffPacket) ? parseHandoffData(data.handoffPacket) : null,
     latency: { samples, lastTtftMs, averageTtftMs },
     hmacVerified: data.hmacVerified === true,
+    vendorOffers: (Array.isArray(data.vendorOffers) ? data.vendorOffers : []).map(normalizeOffer),
+    vendorMessages: (Array.isArray(data.vendorMessages) ? data.vendorMessages : []).map(normalizeSms),
+    vendorPhoneRegistered: data.vendorPhoneRegistered === true,
+    handoffStatus: oneOf<HandoffStatus>(data.handoffStatus, HANDOFF_STATUSES),
   };
 }
 
@@ -418,6 +458,10 @@ export function parseConsoleMessage(raw: string): ConsoleMessage | null {
     return null;
   }
   if (!isRecord(data)) return null;
+  if (data.type === 'live') {
+    const snapshot = isRecord(data.snapshot) ? normalizeSnapshot(data.snapshot) : null;
+    return { type: 'live', snapshot, caller: str(data.caller) };
+  }
   if (data.type === 'state' && isRecord(data.snapshot)) {
     return { type: 'state', snapshot: normalizeSnapshot(data.snapshot) };
   }
@@ -465,6 +509,13 @@ export const api = {
       normalizeSnapshot,
     ),
   shifts: () => getJson<unknown>('/api/shifts', { headers: consoleHeaders() }).then(normalizeShifts),
+  /** The simulator's stand-in for the vendor's text. */
+  vendorReply: (sessionId: string, decision: 'accept' | 'decline', etaMin?: number) =>
+    getJson<{ outcome: string; snapshot: unknown }>(`/api/session/${enc(sessionId)}/vendor-reply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...consoleHeaders() },
+      body: JSON.stringify({ decision, ...(etaMin ? { etaMin } : {}) }),
+    }).then((r) => ({ outcome: r.outcome, snapshot: normalizeSnapshot(r.snapshot) })),
   twilioToken: () => getJson<TwilioTokenResponse>('/api/twilio/token', { headers: consoleHeaders() }),
   outbound: (to: string, key?: string) =>
     getJson<Record<string, unknown>>('/api/call/outbound', {
@@ -569,7 +620,13 @@ export class ConsoleLiveClient {
   constructor(
     private readonly sessionId: string,
     private readonly handlers: ConsoleHandlers,
+    private readonly path = `/ws/console/${encodeURIComponent(sessionId)}`,
   ) {}
+
+  /** "Watch Live Calls": follows the newest phone call, whatever its session ID. */
+  static live(handlers: ConsoleHandlers): ConsoleLiveClient {
+    return new ConsoleLiveClient('live', handlers, '/ws/live');
+  }
 
   start(): void {
     this.stopped = false;
@@ -579,7 +636,7 @@ export class ConsoleLiveClient {
   private open(): void {
     if (this.stopped) return;
     this.handlers.onStatus('connecting');
-    const url = wsUrl(`/ws/console/${encodeURIComponent(this.sessionId)}`);
+    const url = wsUrl(this.path);
     const protocols = consoleSubprotocols();
     const ws = protocols.length ? new WebSocket(url, protocols) : new WebSocket(url);
     this.ws = ws;

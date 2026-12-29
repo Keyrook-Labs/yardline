@@ -1,7 +1,10 @@
 import type { ReactNode } from 'react';
-import { MessageSquareText, PhoneForwarded } from 'lucide-react';
-import type { DispatchTicket, HandoffPacket, SmsRecord, StateSnapshot, TicketRevision, ToolCall } from '../types';
-import { fmtClock, isOkStatus } from '../format';
+import { Check, MessageSquareText, PhoneForwarded, X } from 'lucide-react';
+import type {
+  DispatchTicket, HandoffPacket, HandoffStatus, SmsRecord, StateSnapshot, TicketRevision, ToolCall, Vendor, VendorOffer,
+  VendorStatus,
+} from '../types';
+import { fmtClock } from '../format';
 import { coldChainImpact, type ColdChainImpact } from '../lib/impact';
 import { ImpactStrip } from './ImpactStrip';
 
@@ -45,6 +48,8 @@ export function describeChange(change: string): ChangeChip {
       return { label: 'Direction', from: d.from, to: d.to };
     case 'reeferTemp':
       return { label: 'Reefer', from: d.from, to: d.to };
+    case 'secondUnit':
+      return { label: 'Second unit', from: d.from && sentence(d.from), to: sentence(d.to) };
     default:
       return { label: d.field ? sentence(d.field) : null, from: d.from, to: d.to };
   }
@@ -63,9 +68,115 @@ export function etaChange(calls: Pick<ToolCall, 'name' | 'result'>[]): { from: n
 
 const DISPATCHED = /dispatch|confirm|en.?route|assigned|booked/i;
 
+/** A booking is an offer until the vendor accepts that revision. */
+export const ACCEPTANCE: Record<VendorStatus, { pill: string; line: string; tone: string }> = {
+  awaiting_acceptance: { pill: 'Awaiting', line: 'Dispatched · Awaiting Vendor Acceptance', tone: 'risk' },
+  accepted: { pill: 'Accepted', line: 'Vendor Accepted · ETA Confirmed', tone: 'ok' },
+  declined: { pill: 'Declined', line: 'Vendor Declined', tone: 'live' },
+};
+
+/** What became of an earlier revision's offer. */
+export function offerHistory(offer: Pick<VendorOffer, 'status' | 'supersededByRev'>): string {
+  if (offer.status === 'superseded') return `Superseded / Invalidated (Rev ${offer.supersededByRev} Re-Dispatched)`;
+  return offer.status === 'declined' ? 'Declined' : 'Closed';
+}
+
+export type VendorReplyHandler = (decision: 'accept' | 'decline', etaMin?: number) => unknown;
+
+/** The acceptance state of the current revision, earlier offers, and how the vendor answers. */
+export function VendorLoop({
+  ticket,
+  offers,
+  vendors,
+  registeredPhone,
+  phoneNumber,
+  onReply,
+}: {
+  ticket: DispatchTicket;
+  offers: VendorOffer[];
+  vendors: Vendor[];
+  registeredPhone: boolean;
+  phoneNumber: string | null;
+  /** Present when this console may answer for the vendor: a simulator call, or the operator. */
+  onReply?: VendorReplyHandler;
+}) {
+  if (!ticket.vendorStatus) return null;
+  const state = ACCEPTANCE[ticket.vendorStatus];
+  const mine = offers.filter((o) => o.ticketId === ticket.ticketId);
+  const current = mine.find((o) => o.rev === ticket.rev);
+  const past = mine.filter((o) => o.rev !== ticket.rev).sort((a, b) => b.rev - a.rev);
+  const name = (o: VendorOffer) => vendors.find((v) => v.id === o.vendorId)?.shortName ?? o.vendorName;
+  // A vendor's own estimate usually differs a little from the quote.
+  const eta = current ? current.quotedEtaMin + 3 : 0;
+  return (
+    <div className="loop">
+      <p className={`loop-state ${state.tone}`} role="status">
+        <span className="loop-dot" aria-hidden="true" />
+        {state.line}
+        {current?.repliedAt && (
+          <span
+            className="loop-when mono"
+            title={current.repliedVia === 'console' ? 'Simulated reply from the console' : 'Reply received by text message'}
+          >
+            {fmtClock(current.repliedAt).slice(0, 5)} {current.repliedVia === 'console' ? 'sim' : 'SMS'}
+          </span>
+        )}
+      </p>
+      {past.map((o) => (
+        <p key={o.rev} className={`loop-past ${o.status}${o.vendorId === ticket.vendorId ? ' same' : ''}`}>
+          <span className="mono">Rev {o.rev}</span> <span className="loop-past-name">{name(o)}</span> · {offerHistory(o)}
+        </p>
+      ))}
+      {ticket.vendorStatus === 'awaiting_acceptance' && current && (
+        <>
+          {onReply && (
+            <div className="loop-actions">
+              <button type="button" className="loop-btn accept" onClick={() => void onReply('accept', eta)}>
+                <Check size={13} strokeWidth={2.8} /> Vendor texts “ACCEPT {eta}”
+              </button>
+              <button type="button" className="loop-btn" onClick={() => void onReply('decline')}>
+                <X size={13} strokeWidth={2.8} /> “DECLINE”
+              </button>
+            </div>
+          )}
+          <p className="loop-hint">
+            {registeredPhone ? (
+              'Offer texted to the registered vendor phone.'
+            ) : current.replyCode ? (
+              <>
+                Or text <span className="mono">ACCEPT {current.replyCode}</span>
+                {phoneNumber ? (
+                  <>
+                    {' '}
+                    to <span className="mono">{phoneNumber}</span>
+                  </>
+                ) : (
+                  ' to the Yardline number'
+                )}
+              </>
+            ) : null}
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
 /** `diff`, when given, takes the place of the facts it already states. */
-function WorkOrder({ ticket, diff, impact }: { ticket: DispatchTicket; diff?: ReactNode; impact: ColdChainImpact | null }) {
-  const dispatched = DISPATCHED.test(ticket.status);
+function WorkOrder({
+  ticket,
+  diff,
+  impact,
+  loop,
+}: {
+  ticket: DispatchTicket;
+  diff?: ReactNode;
+  impact: ColdChainImpact | null;
+  loop?: ReactNode;
+}) {
+  const acceptance = ticket.vendorStatus ? ACCEPTANCE[ticket.vendorStatus] : null;
+  const tone = acceptance?.tone ?? (DISPATCHED.test(ticket.status) ? 'ok' : 'live');
+  const offered = acceptance !== null && ticket.vendorStatus !== 'accepted';
   const critical = ticket.priority.toUpperCase() === 'CRITICAL';
   return (
     <section className="card wo">
@@ -74,18 +185,26 @@ function WorkOrder({ ticket, diff, impact }: { ticket: DispatchTicket; diff?: Re
         <span className="mono wo-id">
           {ticket.ticketId} · Rev {ticket.rev}
         </span>
-        <span className={`status${dispatched ? ' ok' : ' live'}`}>{sentence(ticket.status)}</span>
+        <span className={`status ${tone}`}>{acceptance?.pill ?? sentence(ticket.status)}</span>
       </div>
+      {loop}
       <div className="wo-vendor">
         <div className="wo-vendor-copy">
-          <span className="label">Booked vendor</span>
+          <span className="label">{offered ? 'Offered to' : 'Booked vendor'}</span>
           <span className="wo-vendor-name">{ticket.vendorName}</span>
         </div>
         <div className="wo-eta">
           <span className="wo-eta-num">{ticket.etaMin}</span>
-          <span className="wo-eta-unit">min ETA</span>
+          <span className="wo-eta-unit">
+            {ticket.vendorStatus === 'accepted' ? 'min confirmed' : offered ? 'min quoted' : 'min ETA'}
+          </span>
         </div>
       </div>
+      {ticket.secondaryServices.length > 0 && (
+        <p className="wo-second">
+          Second unit needed for the {ticket.secondaryServices.join(' and ')}. <strong>Not booked yet.</strong>
+        </p>
+      )}
       {impact && <ImpactStrip impact={impact} />}
       {diff ?? (
       <dl className="facts">
@@ -161,18 +280,27 @@ function Changes({ revision, eta }: { revision: TicketRevision; eta: { from: num
   );
 }
 
+/** `sent` means Twilio took it; `delivered` means the carrier said it arrived. */
+export const SMS_LABEL: Record<string, string> = {
+  sending: 'Sending SMS',
+  sent: 'SMS Sent',
+  delivered: 'SMS Delivered',
+  sms_failed: 'SMS Failed',
+  simulated_sms: 'Simulated SMS',
+};
+
 function SmsPreview({ sms, total }: { sms: SmsRecord; total: number }) {
-  const ok = isOkStatus(sms.status) || /queued|accepted|simulated/i.test(sms.status);
+  const tone = sms.status === 'sms_failed' ? 'failed' : sms.status === 'sending' ? 'pending' : 'ok';
   return (
     <section className="sms">
       <h3>
         <MessageSquareText size={14} /> Text to driver
-        <span className="muted">{total > 1 ? `${total} sent` : 'Sent'}</span>
+        <span className="muted">{total > 1 ? `${total} texts` : '1 text'}</span>
       </h3>
       <div className="phone">
         <div className="bubble">{sms.body}</div>
         <div className="bubble-meta">
-          <span className={ok ? 'ok' : undefined}>{sentence(sms.status)}</span>
+          <span className={tone}>{SMS_LABEL[sms.status] ?? sentence(sms.status)}</span>
           <span className="mono">
             {sms.ticketId} · Rev {sms.rev} · {fmtClock(sms.createdAt)}
           </span>
@@ -185,7 +313,27 @@ function SmsPreview({ sms, total }: { sms: SmsRecord; total: number }) {
 /** Mirrors the briefing /twiml/handoff plays on the supervisor's leg before the bridge. */
 export const BRIEFING_LEAD = 'Yardline handoff briefing.';
 
-function Handoff({ packet, briefing }: { packet: HandoffPacket; briefing: boolean }) {
+/** "Connected" and "Answered" appear only once Twilio reports the supervisor's phone picked up. */
+export const TRANSFER_LABEL: Record<HandoffStatus, string> = {
+  announcing: 'Speaking safety notice…',
+  bridging: 'Bridging to Supervisor…',
+  answered: 'Warm Transfer · Connected',
+  completed: 'Supervisor Answered · Call completed',
+  unavailable: 'Transfer Unavailable · Fallback Spoken',
+  no_number: 'No supervisor number · Brief read to caller',
+  simulated: 'Simulator · No supervisor dialed',
+  follow_up: 'Supervisor follow-up needed',
+};
+
+export function transferLabel(status: HandoffStatus, severity: string): string {
+  return status === 'announcing' && severity.toUpperCase() !== 'EMERGENCY' ? 'Telling the driver…' : TRANSFER_LABEL[status];
+}
+
+function Handoff({ packet, briefing, status }: { packet: HandoffPacket; briefing: boolean; status: HandoffStatus | null }) {
+  const connected = status === 'answered' || status === 'completed';
+  const failed = status === 'unavailable';
+  const audience =
+    status === 'no_number' ? 'Read to the caller' : status === 'simulated' ? 'What a supervisor would hear' : 'Heard by the supervisor only';
   return (
     <section className="handoff" role="alert">
       <div className="handoff-head">
@@ -194,7 +342,7 @@ function Handoff({ packet, briefing }: { packet: HandoffPacket; briefing: boolea
         </span>
         <div className="handoff-copy">
           <span className="handoff-title">Supervisor Whisper Brief</span>
-          <span className="handoff-sub">Heard by the supervisor only</span>
+          <span className="handoff-sub">{audience}</span>
         </div>
         <span className="sev">{sentence(packet.severity)}</span>
       </div>
@@ -208,12 +356,17 @@ function Handoff({ packet, briefing }: { packet: HandoffPacket; briefing: boolea
           <li className={briefing ? 'now' : 'done'}>
             <span>Whisper brief</span>
           </li>
-          <li className={briefing ? undefined : 'now'}>
+          <li className={briefing ? undefined : connected ? 'done' : failed ? 'failed' : 'now'}>
             <span>Warm transfer</span>
           </li>
         </ol>
         <span className="mono handoff-frame">end · handoffData</span>
       </div>
+      {status && (
+        <p className={`handoff-state${connected ? ' ok' : failed ? ' failed' : ''}`} role="status">
+          {transferLabel(status, packet.severity)}
+        </p>
+      )}
     </section>
   );
 }
@@ -223,19 +376,31 @@ export function DispatchBoard({
   handoff,
   toolCalls,
   briefing = false,
+  onReply,
+  phoneNumber = null,
+  watching = false,
 }: {
   snapshot: StateSnapshot | null;
   handoff: HandoffPacket | null;
   toolCalls: ToolCall[];
   /** The caller is still hearing the transfer notice. */
   briefing?: boolean;
+  /** Answers for the vendor, where this console may. */
+  onReply?: VendorReplyHandler;
+  phoneNumber?: string | null;
+  watching?: boolean;
 }) {
   const ticket = snapshot?.activeTicket ?? null;
   const sms = snapshot?.smsLog ?? [];
   const latestSms = sms.length ? sms[sms.length - 1] : null;
   const revisions = [...(snapshot?.revisions ?? [])].sort((a, b) => b.rev - a.rev);
   const latest = revisions.find((r) => r.rev > 1 && r.changes.length) ?? null;
-  const eta = latest && latest.rev === ticket?.rev ? etaChange(toolCalls) : null;
+  // What the driver was last told: the earlier vendor's confirmed time, where there is one.
+  const confirmed = snapshot?.vendorOffers.find(
+    (o) => o.ticketId === ticket?.ticketId && o.rev === (latest?.rev ?? 0) - 1 && o.etaMin !== null,
+  );
+  const booked = latest && latest.rev === ticket?.rev ? etaChange(toolCalls) : null;
+  const eta = booked && confirmed?.etaMin ? { ...booked, from: confirmed.etaMin } : booked;
   const impact = coldChainImpact(snapshot);
   // Beside the supervisor brief space is tight, so the latest diff moves into the work order.
   const folded = Boolean(handoff && latest);
@@ -244,7 +409,30 @@ export function DispatchBoard({
       ticket={ticket}
       impact={impact}
       diff={folded && latest ? <FoldedDiff revision={latest} eta={eta} impact={impact} /> : undefined}
+      loop={
+        <VendorLoop
+          ticket={ticket}
+          offers={snapshot?.vendorOffers ?? []}
+          vendors={snapshot?.vendors ?? []}
+          registeredPhone={snapshot?.vendorPhoneRegistered === true}
+          phoneNumber={phoneNumber}
+          onReply={onReply}
+        />
+      }
     />
+  ) : watching ? (
+    <section className="empty-card">
+      <span className="empty-title">
+        {!snapshot ? 'No phone call yet' : snapshot.active ? 'Phone call on the line' : 'No dispatch on this call'}
+      </span>
+      <p>
+        {!snapshot
+          ? `Call ${phoneNumber ?? 'the Yardline number'} from a phone. The dispatch shows up here as it happens.`
+          : snapshot.active
+            ? 'The work order appears as soon as the driver is verified and reports a fault.'
+            : 'The call ended before a work order was opened.'}
+      </p>
+    </section>
   ) : (
     <section className="empty-card">
       <span className="empty-title">No work order yet</span>
@@ -256,7 +444,7 @@ export function DispatchBoard({
       {handoff ? (
         // The brief and the work order fill the first screen; the SMS card starts below the fold.
         <div className="board-lead">
-          <Handoff packet={handoff} briefing={briefing} />
+          <Handoff packet={handoff} briefing={briefing} status={snapshot?.handoffStatus ?? null} />
           {work}
         </div>
       ) : (

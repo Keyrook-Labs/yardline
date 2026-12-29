@@ -4,15 +4,26 @@
 
 Hands-free fleet and roadside dispatch over the phone, built on Twilio ConversationRelay.
 
-A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a roadside vendor, opens a ticket and texts a dispatch card. The driver can interrupt with a correction in English or Spanish, and an emergency goes to a supervisor who hears a private briefing first.
+A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a roadside vendor, opens a ticket and texts a dispatch card. The job counts as confirmed only when that vendor texts `ACCEPT`. The driver can interrupt with a correction in English or Spanish, which voids the old acceptance and asks again. An emergency goes to a supervisor who hears a private briefing first.
 
-![End of the guided replay: supervisor whisper brief, revision 2 work order with its Cold-Chain & SLA Impact strip (40 min saved), 4-step workflow ribbon, SLA timer, and the truck relocated from milepost 142 to 146 on I-80](docs/screenshot-console.png)
+![Watch Live Calls following a phone call: revision 2 awaits vendor acceptance, Miller's revision 1 is Superseded / Invalidated (Rev 2 Re-Dispatched), and the map strikes through Miller while Prairie Rapid is offered the job](docs/screenshot-live.png)
 
-![Printable A4 Fleet Breakdown Dispatch Work Order for UNIT-205 (Elena Morales, I-80 MP 184 WB, +38°F -> +42°F reefer alarm, ThermoKing swap, 13 min SLA margin impact summary, and bilingual English/Spanish call summary)](docs/screenshot-workorder.png)
+![End of the guided replay: supervisor whisper brief, revision 2 accepted by Prairie Rapid, Miller's revision 1 voided, and the truck relocated from milepost 142 to 146 on I-80](docs/screenshot-console.png)
 
-![Shift operations & ROI brief drawer: $308,000 cold-chain load value protected, 38 SLA minutes saved, 2 dispatches, 1 EN↔ES mid-call handoff, then Unit 418 and Unit 205 ledger rows with SLA and escalation pills and the Export Shift Brief (.md) button](docs/screenshot-shift-brief.png)
+![Printable A4 Fleet Breakdown Dispatch Work Order for UNIT-205 (Elena Morales, I-80 MP 184 WB, +38°F -> +42°F reefer alarm, certified ThermoKing accepted, a second unit needed for the tire, 13 min SLA margin, and bilingual English/Spanish call summary)](docs/screenshot-workorder.png)
+
+![Shift operations & ROI brief drawer: $308,000 cold-chain load value protected, 38 SLA minutes saved, 2 dispatches, 1 EN↔ES mid-call handoff, then Unit 418 and Unit 205 ledger rows with vendor acceptance and the Export Shift Brief (.md) button](docs/screenshot-shift-brief.png)
 
 ![Yardline Architecture](docs/architecture.svg)
+
+## New in v2.6
+
+- **Vendor acceptance, bound to a revision.** A booking starts as `Dispatched · Awaiting Vendor Acceptance`. The vendor texts `ACCEPT` (also `ACCEPT 22` or `ACCEPT ETA 22m`) or `DECLINE` to `POST /twilio/vendor-reply`. An acceptance puts the confirmed ETA on the map, the work order and a text to the driver, with its time in the audit log. Any correction creates Rev 2, marks Rev 1's acceptance `Superseded / Invalidated (Rev 2 Re-Dispatched)`, cancels that vendor and asks again. A late `ACCEPT` for Rev 1 is refused. A decline moves to the next qualified vendor, then to a supervisor.
+- **Watch Live Calls.** A header button follows live Twilio PSTN calls, with no browser console setup, signed deployments included. Simulator and browser calls are left out.
+- **The cold chain never fails open.** With cargo at 40°F or more, or a reefer alarm on, only a certified reefer technician is booked, even if an uncertified vendor covers every fault. Faults the technician can't fix are flagged for a second unit. With no certified technician in range, the call goes to a supervisor.
+- **Emergency handoff that finishes the sentence.** The 911 notice can't be interrupted and plays out before the transfer. `<Dial action="/twilio/dial-status">` reports the outcome, and the driver hears fallback guidance only if nobody answered. The console says `Bridging to Supervisor…` until the supervisor's phone picks up.
+- **No waiting on SMS.** The dispatch is spoken at once and the text sends in the background. The console shows `Sending SMS`, `SMS Sent`, `SMS Delivered` (from Twilio's delivery report) or `SMS Failed`.
+- **Private by default.** Consoles receive a count of PIN digits, never the digits. Without the operator key, Reset works only on simulator calls, so a visitor can't end a phone call or erase its records. Phone numbers, PINs and CallSids split by invisible characters are masked in live views and exports.
 
 ## New in v2.5
 
@@ -28,7 +39,7 @@ A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a
 ## New in v2.3
 
 - **Redacted audit log.** **Protocol → Export Audit Log (.json)** downloads `yardline-audit-<ticket>.json` (schema `yardline.audit/v1`): every ConversationRelay frame in and out with its offset in ms, the tool calls with latencies, the ticket revisions with a Rev 1 → Rev 2 diff, the SMS cards and the supervisor whisper brief. The server redacts it: DTMF and spoken PINs and `pin` arguments become `•`, phone numbers keep their last four digits, and Twilio and LLM keys are masked. The same file comes from `GET /api/session/{sessionId}/audit`, which answers `401` without the key when `CONSOLE_API_KEY` is set.
-- **Cold-Chain & SLA Impact.** From Rev 2 on, the dispatch card and the A4 work order carry a short summary computed from the recorded revisions, tagged `Synthetic fleet SLA model`. Unit 418 shows ETA 59 → 19 min (40 min saved) and a 40 min margin on the 60-min SLA. Unit 205 shows the certified ThermoKing Mobile swap for `+42°F` cargo arriving 13 min inside the 45-min SLA. If the technician is late or not reefer certified, it says the load is at risk instead.
+- **Cold-Chain & SLA Impact.** From Rev 2 on, the dispatch card and the A4 work order carry a short summary computed from the recorded revisions, tagged `Synthetic fleet SLA model`. Unit 418 shows ETA 59 → 19 min (40 min saved) and a 40 min margin on the 60-min SLA. Unit 205 shows the certified ThermoKing Mobile arriving 13 min inside the 45-min SLA with `+42°F` cargo. If the technician is late or not reefer certified, it says the load is at risk instead.
 
 ## Quickstart (no keys)
 
@@ -45,8 +56,8 @@ Open <http://localhost:8092>. You don't need a `.env` file: the LLM runs as a mo
 
 **Quick look:** open <http://localhost:8092/?demo=1> (`UNIT-418`), <http://localhost:8092/?demo=2> (`UNIT-205`), or use the **Unit 418 / Unit 205** shift switcher and **Demo Call** in the top bar. Each guided call plays over the real `/ws/sim` simulator in a fresh session that leaves yours alone:
 
-1. **Unit 418 (`?demo=1`, PIN `4812`, 60-min SLA):** Marco Ruiz reports a blown steer tire at I-80 MP 142 EB, then barges in speaking Spanish to move to MP 146 and add a reefer fault (Rev 2 vendor swap + map relocation) before compressor smoke triggers the Supervisor Whisper Brief.
-2. **Unit 205 (`?demo=2`, PIN `7390`, 45-min cold-chain SLA):** Elena Morales calls in Spanish from I-80 MP 184 WB near Gothenburg, NE with a `+38°F` reefer compressor alarm on Fresh Dairy & Produce. A mid-sentence barge-in escalates cargo temperature to `+42°F` (above the `40°F` threshold), swapping from `Sandhills Road & Tire` to certified **`Platte Valley ThermoKing Mobile`** (`PO-8422-2`) with live SLA margin tracking.
+1. **Unit 418 (`?demo=1`, PIN `4812`, 60-min SLA):** Marco Ruiz reports a blown steer tire at I-80 MP 142 EB and asks for Miller, who accepts. He then barges in speaking Spanish to move to MP 146 and add a reefer fault. Miller's acceptance is voided, Prairie Rapid takes Rev 2 and accepts, and compressor smoke triggers the Supervisor Whisper Brief.
+2. **Unit 205 (`?demo=2`, PIN `7390`, 45-min cold-chain SLA):** Elena Morales calls in Spanish from I-80 MP 184 WB near Gothenburg, NE with a `+38°F` reefer compressor alarm on Fresh Dairy & Produce. Only certified **`Platte Valley ThermoKing Mobile`** is offered the job, although `Sandhills Road & Tire` is closer. She barges in with `+42°F` and a flat tire. ThermoKing must accept Rev 2, and a second unit for the tire is flagged, not booked.
 3. **Dispatch Work Order & 4-Step Ribbon:** Click **Work order** in the top bar at any time to open the A4-printable physical ticket (with tilted keypad PIN stamp, PO authorization, SLA margin, impact summary, revision log, and side-by-side English + Spanish call summary) or **Copy brief** for Slack/SMS handoff.
 4. **Audit log:** Open **Protocol** and click **Export Audit Log (.json)** to download the redacted record of the call.
 5. **Shift brief:** Run both demos, click **Shift brief**, then **Export Shift Brief (.md)**.
@@ -57,8 +68,9 @@ To drive the call yourself:
 
 1. Click **Answer Line**.
 2. Click the cue under the driver line. It dials PIN `4812` and reports a blowout at milepost 142.
-3. Run the next cue, or the Spanish one. Press **B** while the dispatcher is speaking to barge in.
-4. Run the last cue to escalate.
+3. Click **Vendor texts “ACCEPT 22”** on the work order to answer as the vendor.
+4. Run the next cue, or the Spanish one. The acceptance is voided and Rev 2 waits for its own. Press **B** while the dispatcher is speaking to barge in.
+5. Run the last cue to escalate.
 
 For frontend development, keep the server on 8092 and run `cd web && npm run dev` (port 5175).
 
@@ -70,10 +82,11 @@ Copy `.env.example` to `.env`, fill in what you use, and replace or blank `PUBLI
 
 | Channel | Setup |
 | --- | --- |
-| PSTN | Set `PUBLIC_BASE_URL` and `TWILIO_AUTH_TOKEN`. Point the number's voice webhook (`POST`) to `/twiml/voice?sessionId=YL-DEMO01` |
+| PSTN | Set `PUBLIC_BASE_URL` and `TWILIO_AUTH_TOKEN`. Point the number's voice webhook (`POST`) to `/twiml/voice`, then click **Watch Live Calls** |
 | SMS | Set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER` |
-| WebRTC | Set the API key and TwiML App SID, then click **Twilio** in the console. Tokens are same-origin and rate-limited per IP |
-| Warm handoff | Set `SUPERVISOR_TRANSFER_NUMBER` |
+| Vendor replies | Point the number's messaging webhook (`POST`) to `/twilio/vendor-reply`. Set `VENDOR_SMS_NUMBER` to the vendor phone, or let any phone answer with the code shown on the console |
+| WebRTC | Set the API key and TwiML App SID, then click **Via Twilio** in the console. Tokens are same-origin and rate-limited per IP |
+| Warm handoff | Set `SUPERVISOR_TRANSFER_NUMBER`, and optionally `BACKUP_DISPATCH_NUMBER` for the fallback message |
 
 Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulator is rejected.
 
@@ -83,7 +96,7 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 
 ## Tests
 
-371 tests: 193 pytest and 178 Vitest.
+437 tests: 242 pytest and 195 Vitest.
 
 ```sh
 .venv/bin/pytest -q
@@ -92,9 +105,13 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 
 ## Limits
 
-- Fleet, vendors and PINs are demo data, and vendors are not contacted.
+- Fleet, vendors and PINs are demo data. No real vendor is contacted: offers go to `VENDOR_SMS_NUMBER` or stay on the console.
 - The PIN lockout (5 tries, then 60 seconds) is in memory and per caller number.
-- With `CONSOLE_API_KEY` unset, session state and the audit log are readable by anyone who knows the session ID, and the shift brief by anyone who can reach the server. Set it and enter it under **Protocol → Operator console key**.
+- With `CONSOLE_API_KEY` unset, session state and the audit log are readable by anyone who knows the session ID. The shift brief and Watch Live Calls (both redacted) are open to anyone who can reach the server. Without a registered vendor phone, anyone who sees an offer code can answer it. For anything real, set the key (enter it under **Protocol → Operator console key**) and `VENDOR_SMS_NUMBER`.
+- An acceptance can't be withdrawn by text. A second unit is flagged for the other fault, not booked.
+- `SMS Delivered` needs `PUBLIC_BASE_URL`, so Twilio can report delivery. Without it a text stays at `SMS Sent`.
+- The wait before the transfer is estimated from the notice's length. ConversationRelay playback events aren't used.
+- A vendor's answer is texted to the driver from a number held in memory for up to 2 hours. After a restart that text is skipped.
 - With signature checks off, `/ws/relay` still accepts any client. Keep them on for anything public.
 - The audit log covers the session's latest call, plus that caller's ticket revisions and SMS cards. Wire frames are held in memory (up to 5,000 per call), so a restart clears them.
 - Audit redaction is pattern-based. It masks digits and spoken single digits in English and Spanish, but not a PIN said as compound numbers ("forty-eight twelve", "double one"), which the dispatcher does not accept as a PIN either. It can also miss a number written with full-width digits or typographic dashes, or run into an extension (`555-0123x45`).

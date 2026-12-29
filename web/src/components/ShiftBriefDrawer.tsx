@@ -3,6 +3,7 @@ import { Check, Download, X } from 'lucide-react';
 import { sentence } from './DispatchBoard';
 import {
   STATUS_LABEL,
+  VENDOR_STATUS_LABEL,
   fetchShiftSummary,
   formatUsd,
   languageRoute,
@@ -50,6 +51,7 @@ function IncidentRow({ incident }: { incident: ShiftIncident }) {
           </div>
           <div className="ledger-line">
             {sentence(d.fault)} · {d.vendorName} · ETA {d.etaMin} min
+            {d.vendorStatus ? ` · ${VENDOR_STATUS_LABEL[d.vendorStatus] ?? d.vendorStatus}` : ''}
           </div>
           <div className="ledger-line">
             {marginText(d.slaMarginMin, d.slaMinutes)} · {d.minutesSaved} min saved · {languageRoute(d.languages)}
@@ -93,7 +95,7 @@ export function ShiftBriefView({ summary }: { summary: ShiftSummary }) {
         <div>
           <dt>Dispatches resolved</dt>
           <dd className="mono">{t.dispatches}</dd>
-          <dd className="ledger-note">vendor booked</dd>
+          <dd className="ledger-note">vendor assigned</dd>
         </div>
         <div>
           <dt>EN↔ES handoffs</dt>

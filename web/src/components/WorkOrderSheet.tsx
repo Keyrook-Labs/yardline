@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Printer, X } from 'lucide-react';
 import { fmtClock } from '../format';
 import {
+  acceptanceText,
   dispatchBrief,
   formatReading,
   shortDateTime,
@@ -37,6 +38,13 @@ function Box({ label, children, span }: { label: string; children: React.ReactNo
       <span className="box-value">{children}</span>
     </div>
   );
+}
+
+/** What has really happened with the vendor, in the sheet's fine print. */
+function contactNote({ acceptance, vendorPhoneRegistered }: WorkOrderModel): string {
+  if (acceptance?.via === 'console') return 'The vendor reply was simulated in the console.';
+  if (acceptance?.via === 'sms') return 'The vendor answered by text message.';
+  return vendorPhoneRegistered ? 'The offer went to the demo vendor phone.' : 'No vendor has been contacted.';
 }
 
 /** The paper form itself. Also what `@media print` puts on one A4 page. */
@@ -116,6 +124,13 @@ export function WorkOrderPaper({ order }: { order: WorkOrderModel }) {
           <span className="box-label">PO authorization</span>
           <span className="mono paper-po">{order.vendor.po ?? '—'}</span>
         </div>
+        {(order.acceptance || order.secondaryServices.length > 0) && (
+          <p className="paper-released">
+            {order.acceptance && <strong>{acceptanceText(order.acceptance)}. </strong>}
+            {order.secondaryServices.length > 0 &&
+              `Second unit needed for the ${order.secondaryServices.join(' and ')}, not booked.`}
+          </p>
+        )}
         {order.released.length > 0 && (
           <p className="paper-released">
             Released: {order.released.map((r) => `${r.name}${r.po ? ` (${r.po})` : ''}`).join(', ')}
@@ -184,7 +199,7 @@ export function WorkOrderPaper({ order }: { order: WorkOrderModel }) {
           <span className="box-label">Not to exceed</span>
         </div>
       </footer>
-      <p className="paper-fine">Demo fleet data. No vendor has been contacted.</p>
+      <p className="paper-fine">Demo fleet data. {contactNote(order)}</p>
     </article>
   );
 }

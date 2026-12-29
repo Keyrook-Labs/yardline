@@ -174,7 +174,8 @@ export function useDispatch() {
   const [extraFrames, setExtraFrames] = useState<ProtocolEvent[]>([]);
   const [endHandoff, setEndHandoff] = useState<HandoffPacket | null>(null);
   const [lastRollback, setLastRollback] = useState<RollbackNotice | null>(null);
-  const [pinDigits, setPinDigits] = useState('');
+  /** Keys pressed here toward a PIN. Only the count is kept, never the digits. */
+  const [pinPressed, setPinPressed] = useState(0);
   const [speaking, setSpeaking] = useState(false);
   const [awaiting, setAwaiting] = useState(false);
   const [interruptFlash, setInterruptFlash] = useState(false);
@@ -187,6 +188,9 @@ export function useDispatch() {
   const [tab, setTab] = useState<DockTab>('dispatch');
   const [demo, setDemo] = useState<DemoState>(() => ({ status: 'idle', step: 0, shift: shiftRef.current }));
   const [ringing, setRinging] = useState(false);
+  /** "Watch Live Calls": the console follows the newest phone call instead of its own session. */
+  const [watching, setWatching] = useState(false);
+  const [liveCaller, setLiveCaller] = useState<string | null>(null);
   const [lineSounds, setLineSoundsState] = useState(true);
 
   const relayRef = useRef<RelayClient | null>(null);
@@ -204,6 +208,9 @@ export function useDispatch() {
   const repliesRef = useRef(0);
   const replyTextRef = useRef('');
   const demoRef = useRef<AbortController | null>(null);
+  const watchingRef = useRef(false);
+  /** The session to come back to after watching. */
+  const returnSessionRef = useRef(sessionId);
 
   const foley = useMemo(() => new Foley(), []);
   const engine = useMemo(() => new SpeechEngine({ onSpeakingChange: setSpeaking }), []);
@@ -258,7 +265,7 @@ export function useDispatch() {
       setExtraFrames((prev) => prev.filter((e) => !frameIds.has(String(e.id))));
       // An untouched session reports the default language, which must not override the shift's.
       if (snap.active || snap.transcripts.length) applyLanguage(snap.state.language);
-      if (snap.state.verified) setPinDigits('');
+      if (snap.state.verified) setPinPressed(0);
 
       // The live bubble stays until the reply is voiced, or until the server has rolled it back.
       const turn = streamingRef.current;
@@ -270,6 +277,8 @@ export function useDispatch() {
   );
 
   const refresh = useCallback(async () => {
+    // "Watch Live Calls" has no session until a phone call arrives.
+    if (!sessionRef.current) return;
     try {
       applySnapshot(await api.state(sessionRef.current));
     } catch {
@@ -279,12 +288,39 @@ export function useDispatch() {
 
   /* ---------------- console socket + bootstrap ---------------- */
 
+  /** Points the console at `id` without touching the line. */
+  const showSession = useCallback((id: string) => {
+    sessionRef.current = id;
+    snapshotRef.current = null;
+    setSnapshot(null);
+    setExtraTools([]);
+    setExtraFrames([]);
+    setEndHandoff(null);
+    setLastRollback(null);
+    setSessionId(id);
+  }, []);
+
   const onConsoleMessage = useCallback(
     (msg: ConsoleMessage) => {
       switch (msg.type) {
         case 'state':
           applySnapshot(msg.snapshot);
           break;
+        case 'live': {
+          if (!watchingRef.current) break;
+          setLiveCaller(msg.caller);
+          const next = msg.snapshot;
+          if (!next) {
+            showSession('');
+            break;
+          }
+          if (next.sessionId !== sessionRef.current) {
+            showSession(next.sessionId);
+            if (next.active) foley.ring();
+          }
+          applySnapshot(next);
+          break;
+        }
         case 'tool':
           setExtraTools((prev) =>
             prev.some((t) => String(t.id) === String(msg.toolCall.id)) ? prev : [...prev, msg.toolCall],
@@ -300,8 +336,11 @@ export function useDispatch() {
           break;
       }
     },
-    [applySnapshot],
+    [applySnapshot, foley, showSession],
   );
+
+  // While watching, the live feed stays open across calls instead of reconnecting per session.
+  const feed = watching ? null : sessionId;
 
   useEffect(() => {
     let cancelled = false;
@@ -313,15 +352,18 @@ export function useDispatch() {
         if (h.voiceSdkConfigured) setTwilioStatus('ready');
       })
       .catch(() => !cancelled && flash('Dispatch server unreachable on /api/health'));
-    api
-      .state(sessionId)
-      .then((s) => !cancelled && applySnapshot(s))
-      .catch(() => undefined);
+    if (feed !== null) {
+      api
+        .state(feed)
+        .then((s) => !cancelled && applySnapshot(s))
+        .catch(() => undefined);
+    }
     api
       .shifts()
       .then((list) => !cancelled && setRoster(list))
       .catch(() => undefined);
-    const live = new ConsoleLiveClient(sessionId, { onMessage: onConsoleMessage, onStatus: setConsoleStatus });
+    const handlers = { onMessage: onConsoleMessage, onStatus: setConsoleStatus };
+    const live = feed === null ? ConsoleLiveClient.live(handlers) : new ConsoleLiveClient(feed, handlers);
     live.start();
     const healthTimer = setInterval(() => {
       api.health().then(setHealth).catch(() => undefined);
@@ -332,7 +374,7 @@ export function useDispatch() {
       clearInterval(healthTimer);
     };
     // consoleKey restarts the socket and refetches state with the new credential.
-  }, [sessionId, consoleKey, applySnapshot, onConsoleMessage, flash]);
+  }, [feed, consoleKey, applySnapshot, onConsoleMessage, flash]);
 
   useEffect(
     () => () => {
@@ -415,17 +457,25 @@ export function useDispatch() {
     [applyLanguage, engine, refresh, updateStreaming],
   );
 
-  /** Points the console at `id` without touching the line. */
-  const showSession = useCallback((id: string) => {
-    sessionRef.current = id;
-    snapshotRef.current = null;
-    setSnapshot(null);
+  const clearView = useCallback(() => {
     setExtraTools([]);
     setExtraFrames([]);
     setEndHandoff(null);
     setLastRollback(null);
-    setSessionId(id);
-  }, []);
+    setPinPressed(0);
+    setCueIndex(0);
+    applyLanguage(SHIFTS[shiftRef.current].language);
+  }, [applyLanguage]);
+
+  /** Back from watching to the console's own session. A simulator action does this on its own. */
+  const leaveWatch = useCallback(() => {
+    if (!watchingRef.current) return;
+    watchingRef.current = false;
+    setWatching(false);
+    setLiveCaller(null);
+    clearView();
+    showSession(returnSessionRef.current);
+  }, [clearView, showSession]);
 
   const ensureLine = useCallback((): Promise<RelayClient | null> => {
     if (relayRef.current?.isOpen) return Promise.resolve(relayRef.current);
@@ -469,9 +519,10 @@ export function useDispatch() {
 
   /** Any manual action on the line takes over from a running demo, and clears a finished one. */
   const takeover = useCallback(() => {
+    leaveWatch();
     demoRef.current?.abort();
     setDemo((d) => (d.status === 'done' ? { ...d, status: 'idle', step: 0 } : d));
-  }, []);
+  }, [leaveWatch]);
 
   const answer = useCallback(() => {
     takeover();
@@ -514,9 +565,9 @@ export function useDispatch() {
   const sendDigit = useCallback(
     async (digit: string) => {
       foley.dtmf(digit);
-      setPinDigits((p) => (p.length >= 4 ? digit : p + digit));
+      setPinPressed((n) => (n >= 4 ? 1 : n + 1));
       if (pinTimer.current) clearTimeout(pinTimer.current);
-      pinTimer.current = setTimeout(() => setPinDigits(''), 4000);
+      pinTimer.current = setTimeout(() => setPinPressed(0), 4000);
       if (twilioRef.current?.isLive) {
         twilioRef.current.sendDigits(digit);
         return true;
@@ -651,16 +702,6 @@ export function useDispatch() {
 
   /* ---------------- session ---------------- */
 
-  const clearView = useCallback(() => {
-    setExtraTools([]);
-    setExtraFrames([]);
-    setEndHandoff(null);
-    setLastRollback(null);
-    setPinDigits('');
-    setCueIndex(0);
-    applyLanguage(SHIFTS[shiftRef.current].language);
-  }, [applyLanguage]);
-
   /** Leaves the current call behind and shows `id` as a clean console. */
   const openSession = useCallback(
     (id: string) => {
@@ -679,6 +720,16 @@ export function useDispatch() {
   }, [openSession, takeover]);
 
   const reset = useCallback(async () => {
+    const failed = (err: unknown) => {
+      const message = err instanceof Error ? err.message : 'unknown error';
+      // The server refuses to drop a live phone call or its records without the operator key.
+      flash(message.startsWith('403 Protected') ? message.slice(4) : `Reset failed: ${message}`);
+    };
+    if (watchingRef.current) {
+      if (!sessionRef.current) return flash('No live call to reset.');
+      await api.reset(sessionRef.current).then(() => flash('Live call reset.'), failed);
+      return;
+    }
     hangup();
     clearView();
     setDemo((d) => ({ ...d, status: 'idle', step: 0 }));
@@ -686,15 +737,49 @@ export function useDispatch() {
       applySnapshot(await api.reset(sessionRef.current));
       flash('Session reset. Corridor cleared.');
     } catch (err) {
-      flash(`Reset failed: ${err instanceof Error ? err.message : 'unknown error'}`);
+      failed(err);
     }
   }, [applySnapshot, clearView, flash, hangup]);
+
+  const watchLive = useCallback(() => {
+    if (watchingRef.current) return;
+    if (twilioRef.current?.isLive) {
+      flash('Hang up the live call before watching others.');
+      return;
+    }
+    demoRef.current?.abort();
+    demoRef.current = null;
+    setDemo((d) => ({ ...d, status: 'idle', step: 0 }));
+    dropLine();
+    returnSessionRef.current = sessionRef.current;
+    watchingRef.current = true;
+    setWatching(true);
+    clearView();
+    showSession('');
+  }, [clearView, dropLine, flash, showSession]);
+
+  /** The simulator's stand-in for the vendor's text message. */
+  const vendorReply = useCallback(
+    async (decision: 'accept' | 'decline', etaMin?: number) => {
+      try {
+        const { outcome, snapshot: next } = await api.vendorReply(sessionRef.current, decision, etaMin);
+        applySnapshot(next);
+        if (outcome === 'superseded') flash('That revision was replaced, so the reply was not accepted.');
+        return true;
+      } catch (err) {
+        flash(err instanceof Error ? err.message : 'The vendor reply failed');
+        return false;
+      }
+    },
+    [applySnapshot, flash],
+  );
 
   const startDemo = useCallback(async (target: ShiftId = shiftRef.current) => {
     if (twilioRef.current?.isLive) {
       flash('Hang up the live call before starting the demo.');
       return;
     }
+    leaveWatch();
     demoRef.current?.abort();
     const run = new AbortController();
     demoRef.current = run;
@@ -733,6 +818,7 @@ export function useDispatch() {
       verified: () => snapshotRef.current?.state.verified === true,
       ticketRev: () => snapshotRef.current?.activeTicket?.rev ?? 0,
       handedOff: () => Boolean(snapshotRef.current?.handoffPacket),
+      vendorReply: () => vendorReply('accept'),
       show: setTab,
       step: (step) => setDemo({ status: 'running', step, shift: target }),
     };
@@ -741,7 +827,7 @@ export function useDispatch() {
     demoRef.current = null;
     setDemo(outcome === 'done' ? { status: 'done', step: 4, shift: target } : { status: 'idle', step: 0, shift: target });
     if (outcome === 'failed') flash('The demo replay could not finish. Press Demo Call to run it again.');
-  }, [cut, engine, ensureLine, flash, foley, openSession, sendDigit, sendPrompt]);
+  }, [cut, engine, ensureLine, flash, foley, leaveWatch, openSession, sendDigit, sendPrompt, vendorReply]);
 
   /** The Stop button: ends the script and hangs up the demo call. */
   const stopDemo = useCallback(() => {
@@ -762,6 +848,7 @@ export function useDispatch() {
         flash('Hang up the live call before switching shifts.');
         return;
       }
+      leaveWatch();
       demoRef.current?.abort();
       demoRef.current = null;
       shiftRef.current = next;
@@ -771,7 +858,7 @@ export function useDispatch() {
       // Already on that session means another unit called in on it: start clean.
       openSession(stable === sessionRef.current ? createSessionId() : stable);
     },
-    [activeShift, flash, openSession],
+    [activeShift, flash, leaveWatch, openSession],
   );
 
   const setLineSounds = useCallback(
@@ -785,8 +872,7 @@ export function useDispatch() {
   const placeOutbound = useCallback(async (to: string, key?: string) => {
     try {
       const res = await api.outbound(to, key);
-      const sid = typeof res.callSid === 'string' ? res.callSid : typeof res.sid === 'string' ? res.sid : null;
-      return { ok: true, message: sid ? `Dialing ${to} · ${sid}` : `Dialing ${to}` };
+      return { ok: true, message: res.callSid ? `Dialing ${to} · call placed` : `Dialing ${to} · simulated` };
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : 'Outbound call failed' };
     }
@@ -851,7 +937,9 @@ export function useDispatch() {
     protocolEvents,
     handoff,
     lastRollback,
-    pinDigits: snapshot?.state.pinBuffer || pinDigits,
+    pinCount: snapshot?.state.pinDigitsEntered || pinPressed,
+    watching,
+    liveCaller,
     phase,
     lineLive,
     canBargeIn,
@@ -884,6 +972,9 @@ export function useDispatch() {
       placeOutbound,
       setConsoleKey,
       setMuted,
+      watchLive,
+      stopWatching: leaveWatch,
+      vendorReply,
     },
   };
 }

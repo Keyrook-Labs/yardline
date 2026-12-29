@@ -17,8 +17,8 @@ const REPLIES = {
   greeting:
     'Yardline fleet dispatch. Say or enter your four-digit driver PIN, or tell me if this is an emergency.',
   verified: 'Unit 418 verified. What happened on the road?',
-  rev1: 'Dispatch DSP-8421, revision 1. Miller Heavy Wrecker, estimated arrival in 59 minutes at I-80, milepost 142 EB. The dispatch card is in the console.',
-  rev2: 'Me interrumpió. Ajusto el reporte. Reporte DSP-8421, revisión 2. Prairie Rapid Tire & Reefer, llegada estimada en 19 minutos a I-80, milla 146 EB. La tarjeta está en la consola.',
+  rev1: 'Dispatch DSP-8421, revision 1. Miller Heavy Wrecker, estimated arrival in 59 minutes at I-80, milepost 142 EB, pending their acceptance. The dispatch card is in the console.',
+  rev2: 'Me interrumpió. Ajusto el reporte. Reporte DSP-8421, revisión 2. Prairie Rapid Tire & Reefer, llegada estimada en 19 minutos a I-80, milla 146 EB, pendiente de su confirmación. La revisión 1 de Miller queda cancelada. La tarjeta está en la consola.',
   notice: 'Si hay peligro inmediato, llame al 911. Voy a pasar el reporte al supervisor.',
 };
 const HEARD = 'Dispatch DSP-8421, revision 1. Miller Heavy Wrecker,';
@@ -172,6 +172,10 @@ function rig(log: string[]) {
     verified: () => state.verified,
     ticketRev: () => state.rev,
     handedOff: () => state.handedOff,
+    vendorReply: async () => {
+      log.push(`vendor accepts rev ${state.rev}`);
+      return true;
+    },
     show: (tab) => log.push(`show ${tab}`),
     step: (n) => log.push(`step ${n}`),
   };
@@ -195,20 +199,20 @@ describe('guided replay', () => {
     expect(DEMO_STEPS).toHaveLength(4);
     expect(log).toEqual([
       'step 1', 'show dispatch', 'ring', 'hush', 'answer', 'dtmf 4', 'dtmf 8', 'dtmf 1', 'dtmf 2',
-      'step 2', `say en-US ${report.text}`,
+      'step 2', `say en-US ${report.text}`, 'vendor accepts rev 1',
       'step 3', 'show transcript', `barge-in ${HEARD}`, `say es-US ${correction.text}`, 'show dispatch',
-      'step 4', `say es-US ${escalation.text}`,
+      'vendor accepts rev 2', 'step 4', `say es-US ${escalation.text}`,
     ]);
   });
 
-  it('sends the exact frame sequence to /ws/sim in about half a minute', async () => {
+  it('sends the exact frame sequence to /ws/sim in about 35 seconds', async () => {
     const sleep = fakeClock();
     const { host, session, sent, urls } = rig([]);
     const started = Date.now();
     expect(await runDemo(host, { signal: new AbortController().signal, sleep })).toBe('done');
     const seconds = (Date.now() - started) / 1000;
-    expect(seconds).toBeGreaterThanOrEqual(25);
-    expect(seconds).toBeLessThanOrEqual(30);
+    expect(seconds).toBeGreaterThanOrEqual(30);
+    expect(seconds).toBeLessThanOrEqual(40);
 
     expect(urls).toEqual(['ws://localhost:8092/ws/sim']);
     const prompt = (line: { text: string; lang: string }) => ({ type: 'prompt', voicePrompt: line.text, lang: line.lang, last: true });

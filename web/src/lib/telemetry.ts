@@ -31,6 +31,9 @@ export function languageSwitches(events: Pick<ProtocolEvent, 'frame_type' | 'pay
 export function commitKeys(snap: Pick<StateSnapshot, 'activeTicket' | 'smsLog' | 'handoffPacket'>): string[] {
   const keys = new Set<string>();
   if (snap.activeTicket) keys.add(`${snap.activeTicket.ticketId}:${snap.activeTicket.rev}`);
+  if (snap.activeTicket?.vendorStatus === 'accepted') {
+    keys.add(`accepted:${snap.activeTicket.ticketId}:${snap.activeTicket.rev}`);
+  }
   for (const sms of snap.smsLog) keys.add(`${sms.ticketId}:${sms.rev}`);
   if (snap.handoffPacket) keys.add('handoff');
   return [...keys];

@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Bell, BellOff, ChevronDown, KeyRound, Mic, Phone, PhoneOff, Scissors, ShieldCheck, Volume2, VolumeX } from 'lucide-react';
+import {
+  ArrowLeft, Bell, BellOff, ChevronDown, KeyRound, Mic, Phone, PhoneOff, Scissors, ShieldCheck, Volume2, VolumeX,
+} from 'lucide-react';
 import type { DispatchController } from '../useDispatch';
 import type { AudioPhase } from '../types';
 import { dtmfFrequencies } from '../voice';
@@ -61,6 +63,7 @@ function Wordmark() {
   );
 }
 
+/** While watching a phone call the console only shows how many digits are in. */
 function PinDrawer({ ctl }: { ctl: DispatchController }) {
   const [open, setOpen] = useState(false);
   const state = ctl.snapshot?.state;
@@ -76,6 +79,8 @@ function PinDrawer({ ctl }: { ctl: DispatchController }) {
             <span className="pin-note warn" role="status">
               Locked for {lockLeft} s
             </span>
+          ) : ctl.watching ? (
+            <span className="pin-note">{ctl.pinCount ? `${'•'.repeat(ctl.pinCount)} entered` : 'Not verified'}</span>
           ) : (
             <span className="pin-note">
               Not verified · demo PIN <span className="mono">{SHIFTS[ctl.shift].pin}</span>
@@ -83,22 +88,24 @@ function PinDrawer({ ctl }: { ctl: DispatchController }) {
             </span>
           )}
         </div>
-        <div className="pin-cells" aria-label="PIN entry">
+        <div className="pin-cells" role="img" aria-label={`PIN entry, ${ctl.pinCount} of 4 digits`}>
           {Array.from({ length: 4 }, (_, i) => (
-            <span key={i} className={ctl.pinDigits[i] ? 'filled' : undefined} />
+            <span key={i} className={i < ctl.pinCount ? 'filled' : undefined} />
           ))}
         </div>
-        <button
-          type="button"
-          className="pin-toggle"
-          onClick={() => setOpen((o) => !o)}
-          aria-expanded={open}
-          aria-label="Toggle DTMF keypad"
-        >
-          <ChevronDown size={15} />
-        </button>
+        {!ctl.watching && (
+          <button
+            type="button"
+            className="pin-toggle"
+            onClick={() => setOpen((o) => !o)}
+            aria-expanded={open}
+            aria-label="Toggle DTMF keypad"
+          >
+            <ChevronDown size={15} />
+          </button>
+        )}
       </div>
-      {open && (
+      {open && !ctl.watching && (
         <div className="keypad">
           {PIN_KEYS.map((k) => {
             const hz = dtmfFrequencies(k);
@@ -142,7 +149,10 @@ export function RadioHeader({ ctl }: { ctl: DispatchController }) {
   const connecting = relayStatus === 'connecting' || twilioStatus === 'connecting';
   const spanish = language === 'es-US';
   const linkOn = consoleStatus === 'open';
-  const carrier = twilioStatus === 'live' ? 'Twilio WebRTC' : relayStatus === 'open' ? 'Relay simulator' : 'No carrier';
+  const carrier = ctl.watching
+    ? 'Live PSTN feed'
+    : twilioStatus === 'live' ? 'Twilio WebRTC' : relayStatus === 'open' ? 'Relay simulator' : 'No carrier';
+  const watchedPhase = ctl.snapshot?.active ? 'Phone call in progress' : 'Listening for calls';
 
   return (
     <header className="radio">
@@ -178,6 +188,13 @@ export function RadioHeader({ ctl }: { ctl: DispatchController }) {
         </button>
       </div>
 
+      {ctl.watching ? (
+        <div className="radio-controls watching">
+          <button type="button" className="rbtn" onClick={actions.stopWatching}>
+            <ArrowLeft size={14} /> Back to the simulator
+          </button>
+        </div>
+      ) : (
       <div className="radio-controls">
         {lineLive ? (
           <button type="button" className="rbtn rbtn-hang" onClick={actions.hangup}>
@@ -218,10 +235,11 @@ export function RadioHeader({ ctl }: { ctl: DispatchController }) {
           <Mic size={14} /> {ctl.pttActive ? 'Release' : 'Hold to talk'}
         </button>
       </div>
+      )}
 
       <div className="radio-meter">
         <Wave phase={phase} />
-        <span className={`phase phase-${phase}`}>{PHASE_LABEL[phase]}</span>
+        <span className={`phase phase-${phase}`}>{ctl.watching ? watchedPhase : PHASE_LABEL[phase]}</span>
         <span className="carrier">{carrier}</span>
       </div>
 

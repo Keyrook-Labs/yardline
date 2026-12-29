@@ -31,6 +31,8 @@ export interface ColdChainImpact {
   tempToF: number | null;
   overLimit: boolean;
   outcome: ImpactOutcome;
+  /** The vendor has not accepted this revision, so nothing is prevented yet. */
+  pending?: boolean;
 }
 
 function margin(ticket: DispatchTicket, slaMinutes: number): number | null {
@@ -42,8 +44,11 @@ function margin(ticket: DispatchTicket, slaMinutes: number): number | null {
 export function coldChainImpact(snapshot: StateSnapshot | null): ColdChainImpact | null {
   const ticket = snapshot?.activeTicket;
   if (!snapshot || !ticket || ticket.rev < 2 || ticket.slaMinutes === null) return null;
-  const first = snapshot.revisions.find((r) => r.ticketId === ticket.ticketId && r.rev === 1)?.snapshot;
-  if (!first) return null;
+  const quoted = snapshot.revisions.find((r) => r.ticketId === ticket.ticketId && r.rev === 1)?.snapshot;
+  if (!quoted) return null;
+  // A first vendor that answered with its own time is compared on that time, not on the quote.
+  const answer = snapshot.vendorOffers?.find((o) => o.ticketId === ticket.ticketId && o.rev === 1 && o.etaMin !== null);
+  const first = answer?.etaMin ? { ...quoted, etaMin: answer.etaMin, acceptedAt: answer.repliedAt } : quoted;
   const marginFromMin = margin(first, ticket.slaMinutes);
   const marginMin = margin(ticket, ticket.slaMinutes);
   if (marginFromMin === null || marginMin === null) return null;
@@ -69,6 +74,7 @@ export function coldChainImpact(snapshot: StateSnapshot | null): ColdChainImpact
     tempToF: ticket.reeferTempF,
     overLimit,
     outcome: protectedLoad ? 'protected' : marginMin < 0 || overLimit ? 'at-risk' : 'within-sla',
+    ...(ticket.vendorStatus && ticket.vendorStatus !== 'accepted' ? { pending: true } : {}),
   };
 }
 
@@ -95,7 +101,11 @@ export function impactCopy(impact: ColdChainImpact): ImpactCopy {
       lines: [
         impact.certified ? `Certified ${vendorName}, ${slaMinutes}-min SLA` : `${vendorName} is not reefer certified`,
         `${temps}, over the ${REEFER_LIMIT_F}°F limit`,
-        impact.outcome === 'protected' ? 'Prevents cargo rejection and spoilage' : 'Load at risk of rejection',
+        impact.outcome !== 'protected'
+          ? 'Load at risk of rejection'
+          : impact.pending
+            ? 'Protects the load once the vendor accepts'
+            : 'Prevents cargo rejection and spoilage',
       ],
     };
   }

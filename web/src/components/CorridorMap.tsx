@@ -313,9 +313,30 @@ interface Props {
   handoff: HandoffPacket | null;
   /** The selected shift's vendors and milepost, shown until a call verifies a unit. */
   preview?: Preview;
+  /** "Watch Live Calls": the banner above the map says what is being followed. */
+  watching?: boolean;
 }
 
-export function CorridorMap({ snapshot, handoff, preview = null }: Props) {
+/** A vendor's plate after it was offered the job: what it says now instead of distance and ETA. */
+function offerNotes(snapshot: StateSnapshot | null, ticket: DispatchTicket | null): Map<string, { text: string; tone: string }> {
+  const notes = new Map<string, { text: string; tone: string }>();
+  if (!ticket?.vendorStatus) return notes;
+  for (const offer of snapshot?.vendorOffers ?? []) {
+    if (offer.ticketId !== ticket.ticketId || offer.vendorId === ticket.vendorId) continue;
+    if (offer.status === 'superseded') notes.set(offer.vendorId, { text: `Rev ${offer.rev} cancelled`, tone: 'void' });
+    if (offer.status === 'declined') notes.set(offer.vendorId, { text: `Declined Rev ${offer.rev}`, tone: 'void' });
+  }
+  if (ticket.vendorStatus === 'accepted') {
+    notes.set(ticket.vendorId, { text: `Accepted · ETA ${ticket.etaMin} min`, tone: 'accepted' });
+  } else if (ticket.vendorStatus === 'declined') {
+    notes.set(ticket.vendorId, { text: `Declined Rev ${ticket.rev}`, tone: 'void' });
+  } else {
+    notes.set(ticket.vendorId, { text: `Awaiting accept · ${ticket.etaMin} min`, tone: 'pending' });
+  }
+  return notes;
+}
+
+export function CorridorMap({ snapshot, handoff, preview = null, watching = false }: Props) {
   const [ref, size] = useSize<HTMLDivElement>();
   const ticket = snapshot?.activeTicket ?? null;
   const unit = snapshot?.unit ?? null;
@@ -344,6 +365,12 @@ export function CorridorMap({ snapshot, handoff, preview = null }: Props) {
 
   const assigned = vendors.find((v) => isAssigned(v, ticket)) ?? null;
   const etaMin = ticket?.etaMin ?? (assigned ? assigned.liveEtaMin : null);
+  const notes = offerNotes(snapshot, ticket);
+  const standing = ticket?.vendorStatus ?? null;
+  // A check mark once the vendor has confirmed the time.
+  const etaText =
+    ticket && etaMin !== null && standing !== 'declined' ? `${etaMin} min${standing === 'accepted' ? ' ✓' : ''}` : null;
+  const noteKey = [...notes].map(([id, note]) => `${id}:${note.text}`).join('|');
   const ghostMp = ticket && showUnit ? relocationFrom(snapshot?.revisions ?? [], unitMp) : null;
 
   const scene = useMemo(
@@ -359,13 +386,13 @@ export function CorridorMap({ snapshot, handoff, preview = null }: Props) {
         vendors: vendors.map((v) => ({
           id: v.id,
           name: vendorLabel(v),
-          meta: vendorMeta(v),
+          meta: notes.get(v.id)?.text ?? vendorMeta(v),
           mp: v.milepost,
           assigned: Boolean(ticket) && isAssigned(v, ticket),
         })),
-        etaText: ticket && etaMin !== null ? `${etaMin} min` : null,
+        etaText,
       }),
-    [segment, size.w, size.h, showUnit, unitMp, direction, unit?.unitId, state?.unitId, sub, ghostMp, vendors, ticket, etaMin],
+    [segment, size.w, size.h, showUnit, unitMp, direction, unit?.unitId, state?.unitId, sub, ghostMp, vendors, ticket, etaText, noteKey],
   );
 
   const f = scene.frame;
@@ -425,7 +452,7 @@ export function CorridorMap({ snapshot, handoff, preview = null }: Props) {
         )}
 
         {routeD && (
-          <g key={`route-${assigned?.id}-${unitMp}`} className="route">
+          <g key={`route-${assigned?.id}-${unitMp}`} className={`route${standing === 'awaiting_acceptance' ? ' pending' : ''}`}>
             <path d={routeD} className="route-casing" pathLength={1} />
             <path d={routeD} className="route-line" pathLength={1} />
             <path d={routeD} className="route-flow" />
@@ -450,7 +477,11 @@ export function CorridorMap({ snapshot, handoff, preview = null }: Props) {
           </div>
         ))}
         {scene.vendors.map((v) => (
-          <div key={`plate-${v.id}`} className={`vendor-plate${v.assigned ? ' on' : ''}`} style={box(v.plate)}>
+          <div
+            key={`plate-${v.id}`}
+            className={`vendor-plate${v.assigned ? ' on' : ''}${notes.has(v.id) ? ` ${notes.get(v.id)!.tone}` : ''}`}
+            style={box(v.plate)}
+          >
             <span className="vendor-name" title={vendors.find((x) => x.id === v.id)?.name}>
               {v.name}
             </span>
@@ -468,10 +499,10 @@ export function CorridorMap({ snapshot, handoff, preview = null }: Props) {
           </>
         )}
 
-        {scene.eta && (
-          <div key={`eta-${etaMin}`} className="eta-pill" style={box(scene.eta)}>
+        {scene.eta && etaText && (
+          <div key={`eta-${etaText}`} className={`eta-pill${standing === 'accepted' ? ' accepted' : ''}`} style={box(scene.eta)}>
             <span className="eta-live" />
-            {etaMin} min
+            {etaText}
           </div>
         )}
 
@@ -500,7 +531,7 @@ export function CorridorMap({ snapshot, handoff, preview = null }: Props) {
           </>
         )}
 
-        {!showUnit && (
+        {!showUnit && !watching && (
           <div className="map-hint" style={{ left: (f.x0 + f.x1) / 2, top: f.cy - 150 }}>
             <span className="map-hint-dot" />
             {snapshot ? 'No active incident. Answer the line to take a driver call.' : 'Console offline. Waiting for the dispatch server.'}

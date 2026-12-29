@@ -6,6 +6,7 @@ import os
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 from xml.etree.ElementTree import Element, SubElement, tostring
@@ -15,15 +16,16 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from requests import RequestException
 from starlette.datastructures import FormData
 from twilio.base.exceptions import TwilioException
 
+from .acceptance import find_offers, parse_reply, vendor_number
 from .audit import audit_filename
 from .db import Database
-from .fleet import fleet_shifts, whisper_briefing
-from .relay import GREETINGS, Relay
+from .fleet import SMS_TABLES, fleet_shifts, record_sms_status, whisper_briefing
+from .relay import GREETINGS, LiveCallProtected, Relay
 from .twilio_security import (
     authorized_twilio, check_key, env_enabled, mint_voice_token, public_url, signature_required, twilio_client,
     valid_e164, valid_session_id,
@@ -36,6 +38,47 @@ LOOPBACK_ORIGIN = r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?"
 class OutboundCall(BaseModel):
     to: str
     sessionId: str = "demo"
+
+
+class SimulatedReply(BaseModel):
+    decision: Literal["accept", "decline"]
+    etaMin: int | None = Field(None, ge=1, le=240)
+    # An older revision can be answered to show that a voided offer is refused.
+    rev: int | None = Field(None, ge=1)
+
+
+def dial_fallback(language, emergency):
+    """Spoken only when the supervisor did not answer."""
+    number = os.getenv("BACKUP_DISPATCH_NUMBER", "").strip()
+    digits = " ".join(number.lstrip("+")) if valid_e164(number) else None
+    if language == "es-US":
+        backup = f"la línea de despacho de respaldo al {digits}" if digits else "la línea de despacho de respaldo de su flota"
+        if emergency:
+            return ("El supervisor no contestó. Si hay peligro inmediato, cuelgue y llame al 911 ahora. "
+                    f"Después llame a {backup}. Su reporte quedó guardado.")
+        return (f"El supervisor no contestó. Por favor llame a {backup}. Su reporte quedó guardado. "
+                "Si esto se vuelve una emergencia, llame al 911.")
+    backup = f"the backup dispatch line at {digits}" if digits else "your fleet's backup dispatch line"
+    if emergency:
+        return ("The supervisor did not answer. If anyone is in immediate danger, hang up and call 911 now. "
+                f"Then call {backup}. Your report is saved.")
+    return (f"The supervisor did not answer. Please call {backup}. Your report is saved. "
+            "If this becomes an emergency, call 911.")
+
+
+def vendor_answer(outcome, offer):
+    """The text sent back to the vendor."""
+    job = f"{offer['ticket_id']} Rev {offer['rev']}" if offer else "That job"
+    if outcome == "accepted":
+        return f"Confirmed: {job} accepted, ETA {offer['eta_min']} min."
+    if outcome == "declined":
+        return f"Noted: {job} declined."
+    if outcome == "superseded":
+        newer = offer.get("superseded_by_rev")
+        return f"Not accepted: {job} was replaced{f' by Rev {newer}' if newer else ''}. Do not roll."
+    if outcome in ("already_accepted", "already_declined"):
+        return f"{job} was {outcome.replace('_', ' ')}."
+    return f"{job} can no longer be answered."
 
 
 async def twilio_form(request):
@@ -68,8 +111,9 @@ def create_app(db_path=None):
     async def lifespan(app):
         app.state.relay = Relay(Database(db_path))
         yield
+        await app.state.relay.drain()
 
-    app = FastAPI(title="YARDLINE", version="2.5.0", lifespan=lifespan)
+    app = FastAPI(title="YARDLINE", version="2.6.0", lifespan=lifespan)
     external = urlsplit(os.getenv("PUBLIC_BASE_URL", ""))
     origins = [f"{external.scheme}://{external.netloc}"] if external.netloc else []
     app.add_middleware(
@@ -170,21 +214,84 @@ def create_app(db_path=None):
         if valid_e164(number):
             reference = app.state.relay.db.save_briefing(briefing)
             url = public_url(request, path=f"/twiml/handoff/briefing/{reference}")
-            dial = SubElement(root, "Dial", answerOnBridge="true")
+            action = public_url(request, path="/twilio/dial-status") if external.netloc else "/twilio/dial-status"
+            dial = SubElement(root, "Dial", answerOnBridge="true", action=action, method="POST")
             SubElement(dial, "Number", url=url, method="POST").text = number
+            app.state.relay.set_handoff_status(form.get("CallSid"), "bridging")
         else:
             SubElement(root, "Say").text = briefing
+            app.state.relay.set_handoff_status(form.get("CallSid"), "no_number")
         return twiml(root)
 
     @app.post("/twiml/handoff/briefing/{reference}")
     async def supervisor_briefing(request: Request, reference: str):
-        await twilio_form(request)
+        form = await twilio_form(request)
         summary = app.state.relay.db.handoff_briefing(reference)
         if not summary:
             raise HTTPException(404, "Handoff briefing expired or unavailable")
+        # Twilio fetches this once the supervisor's leg picks up.
+        app.state.relay.set_handoff_status(form.get("ParentCallSid"), "answered")
         root = Element("Response")
         SubElement(root, "Say").text = summary
         return twiml(root)
+
+    @app.post("/twilio/dial-status")
+    async def dial_status(request: Request):
+        """Twilio's <Dial action>: what became of the supervisor leg."""
+        form = await twilio_form(request)
+        root = Element("Response")
+        if form.get("DialCallStatus") in {"completed", "answered"}:
+            app.state.relay.set_handoff_status(form.get("CallSid"), "completed")
+            return twiml(root)
+        call = app.state.relay.set_handoff_status(form.get("CallSid"), "unavailable")
+        # After a restart the call is unknown, so assume the most urgent case.
+        language = call.state.language if call else "en-US"
+        emergency = not call or not call.handoff or call.handoff["severity"] == "EMERGENCY"
+        voice = "Google.es-US-Neural2-A" if language == "es-US" else "Google.en-US-Neural2-F"
+        SubElement(root, "Say", language=language, voice=voice).text = dial_fallback(language, emergency)
+        SubElement(root, "Hangup")
+        return twiml(root)
+
+    @app.post("/twilio/vendor-reply")
+    async def vendor_reply(request: Request):
+        """Inbound SMS from a vendor: ACCEPT or DECLINE."""
+        form = await twilio_form(request)
+        relay = app.state.relay
+        root = Element("Response")
+
+        def answer(text):
+            SubElement(root, "Message").text = text
+            return twiml(root)
+
+        sender = str(form.get("From", ""))
+        registered = vendor_number()
+        if registered and sender != registered:
+            return answer("This number is not registered as the Yardline vendor phone.")
+        # Without a registered phone the code is the only proof, so guesses are limited.
+        if not registered and not relay.db.allow_outbound(sender, None, 30, scope="vendor-reply"):
+            return answer("Too many replies from this number. Try again in an hour.")
+        reply = parse_reply(str(form.get("Body", ""))[:320])
+        if not reply:
+            return answer("Reply ACCEPT <code> <minutes> or DECLINE <code>.")
+        offers = find_offers(relay.db, reply, registered=bool(registered))
+        if not offers:
+            return answer("No job matches that reply. Check the code on the Yardline console.")
+        if len(offers) > 1:
+            codes = " or ".join(f"ACCEPT {offer['code']}" for offer in offers[:4])
+            return answer(f"{len(offers)} jobs are waiting. Add the code: {codes}.")
+        outcome, offer = await relay.vendor_reply(offers[0]["id"], reply.decision, reply.eta_min, "sms")
+        return answer(vendor_answer(outcome, offer))
+
+    @app.post("/twilio/sms-status")
+    async def sms_status(request: Request, kind: str, id: int):
+        """Twilio's delivery report for a text Yardline sent."""
+        form = await twilio_form(request)
+        status = {"delivered": "delivered", "sent": "sent", "undelivered": "sms_failed", "failed": "sms_failed"}.get(
+            form.get("MessageStatus"))
+        if status and kind in SMS_TABLES:
+            record_sms_status(app.state.relay.db, kind, id, status)
+            app.state.relay.publish_caller(app.state.relay.db.sms_owner(SMS_TABLES[kind], id))
+        return Response(status_code=204)
 
     @app.websocket("/ws/relay")
     async def relay_socket(ws: WebSocket):
@@ -210,6 +317,14 @@ def create_app(db_path=None):
             return
         await app.state.relay.console(ws, session_id)
 
+    @app.websocket("/ws/live")
+    async def live_socket(ws: WebSocket):
+        # "Watch Live Calls". Phone calls only, under the same rules as the session console.
+        if not trusted_origin(ws) or not console_access(ws):
+            await ws.close(code=1008)
+            return
+        await app.state.relay.watch(ws)
+
     @app.get("/api/shifts")
     async def shifts(request: Request):
         if not console_access(request):
@@ -221,10 +336,34 @@ def create_app(db_path=None):
         check_session(request, session_id)
         return app.state.relay.snapshot(session_id)
 
+    @app.post("/api/session/{session_id}/vendor-reply")
+    async def simulated_vendor_reply(request: Request, session_id: str, data: SimulatedReply):
+        """The console's stand-in for the vendor's text, for simulator calls (or the operator)."""
+        check_session(request, session_id)
+        relay = app.state.relay
+        call = relay.hub.sessions.get(session_id)
+        operator = check_key(request, "CONSOLE_API_KEY", "X-Console-Api-Key", required=True)
+        if call and not call.simulated and not operator:
+            raise HTTPException(403, "Protected: a live call's vendor answers by text message.")
+        snapshot = relay.snapshot(session_id)
+        ticket = snapshot["activeTicket"]
+        rev = data.rev or (ticket and ticket["rev"])
+        offer_id = ticket and relay.db.offer_id(ticket["ticketId"], rev)
+        if not offer_id:
+            raise HTTPException(409, "No dispatch is waiting for a vendor")
+        outcome, _ = await relay.vendor_reply(offer_id, data.decision, data.etaMin, "console")
+        return {"outcome": outcome, "snapshot": relay.snapshot(session_id)}
+
     @app.post("/api/session/{session_id}/reset")
     async def reset(request: Request, session_id: str):
         check_session(request, session_id)
-        return await app.state.relay.reset(session_id)
+        # Without a configured key nobody is the operator, and only simulator calls can be reset.
+        operator = check_key(request, "CONSOLE_API_KEY", "X-Console-Api-Key", required=True)
+        try:
+            return await app.state.relay.reset(session_id, operator=operator)
+        except LiveCallProtected:
+            raise HTTPException(403, "Protected: a live Twilio call and its records can only be reset with the "
+                                     "operator console key (CONSOLE_API_KEY).") from None
 
     @app.get("/api/session/{session_id}/audit")
     async def audit(request: Request, session_id: str):

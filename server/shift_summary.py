@@ -17,7 +17,8 @@ MANUAL_DISPATCH_MIN = 15
 INTERPRETER_HOLD_MIN = 5
 ASSUMPTIONS = (
     f"Shift window: tickets touched in the last {SHIFT_HOURS} hours, one incident per unit (its latest ticket).",
-    "Dispatch resolved: a vendor is booked on the ticket. Completion of the roadside repair is not tracked.",
+    "Dispatch resolved: a vendor is booked on the ticket. Each unit lists whether that vendor has accepted. "
+    "Completion of the roadside repair is not tracked.",
     f"SLA minutes saved: a {MANUAL_DISPATCH_MIN}-minute manual booking, plus {INTERPRETER_HOLD_MIN} minutes of "
     "interpreter hold on calls that needed Spanish, minus the measured time from answer to booking (rounded up).",
     "Load value protected: the declared manifest value of a spoil-risk load whose vendor is due inside the SLA, "
@@ -69,8 +70,10 @@ def _dispatch(row):
     # Without a measured booking time there is nothing to claim.
     saved = 0 if booked_in is None else max(0, baseline - max(1, math.ceil(booked_in / 60)))
 
-    # Same arithmetic as the console's SLA clock: promised arrival against the deadline.
-    margin = (opened + ticket["slaMinutes"] * 60 - ticket["dispatchedAt"] - ticket["etaMin"] * 60) // 60
+    # Same arithmetic as the console's SLA clock: promised arrival against the deadline. A vendor's ETA
+    # runs from the moment of acceptance.
+    promised = ticket.get("acceptedAt") or ticket["dispatchedAt"]
+    margin = (opened + ticket["slaMinutes"] * 60 - promised - ticket["etaMin"] * 60) // 60
     over_limit = cold_chain_breach(ticket.get("reeferTempF"))
     certified = REEFER_SPECIALIST in VENDORS[ticket["vendorId"]]["services"]
     covered = margin >= 0 and (certified or not over_limit)
@@ -81,6 +84,7 @@ def _dispatch(row):
         "corridor": ticket["corridor"], "mileposts": mileposts or [ticket["milepost"]],
         "direction": ticket["direction"], "fault": ticket["issueType"], "reeferTempF": ticket.get("reeferTempF"),
         "vendorName": ticket["vendorName"], "certifiedTech": certified,
+        "vendorStatus": ticket.get("vendorStatus"), "secondaryServices": ticket.get("secondaryServices", []),
         "etaMin": ticket["etaMin"], "slaMinutes": ticket["slaMinutes"], "slaMarginMin": margin,
         "bookedInSec": booked_in, "baselineMin": baseline, "minutesSaved": saved,
         "languages": languages, "languageSwitches": _language_switches(row["events"]),

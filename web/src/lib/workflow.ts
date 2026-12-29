@@ -4,7 +4,7 @@ import type { DispatchTicket } from '../types';
 /** Cargo at or above this needs a certified reefer technician. Mirrors server/fleet.py. */
 export const REEFER_LIMIT_F = 40;
 
-export const WORKFLOW_LABELS = ['Verify PIN', 'Locate milepost', 'Lock vendor', 'Dispatch & whisper'] as const;
+export const WORKFLOW_LABELS = ['Verify PIN', 'Locate milepost', 'Vendor accepts', 'Dispatch & whisper'] as const;
 
 export type StepState = 'done' | 'now' | 'next';
 
@@ -17,6 +17,7 @@ export interface WorkflowFacts {
   verified: boolean;
   /** The driver reported a milepost, or a ticket already pins one. */
   located: boolean;
+  /** The booked vendor accepted the current revision. */
   vendorLocked: boolean;
   /** The supervisor whisper brief was issued. */
   whispered: boolean;
@@ -51,7 +52,7 @@ export function formatCountdown(totalSeconds: number): string {
 }
 
 export function slaClock(
-  ticket: Pick<DispatchTicket, 'openedAt' | 'dispatchedAt' | 'slaMinutes' | 'etaMin'> | null,
+  ticket: (Pick<DispatchTicket, 'openedAt' | 'dispatchedAt' | 'slaMinutes' | 'etaMin'> & { acceptedAt?: number | null }) | null,
   nowMs: number,
   fallbackMinutes: number,
 ): SlaClock {
@@ -60,7 +61,8 @@ export function slaClock(
     return { status: 'waiting', clock: formatCountdown(minutes * 60), minutes, dueAt: null, arrivalAt: null, marginMin: null };
   }
   const dueAt = ticket.openedAt + minutes * 60;
-  const arrivalAt = (ticket.dispatchedAt ?? ticket.openedAt) + ticket.etaMin * 60;
+  // A vendor's ETA runs from the moment they accept.
+  const arrivalAt = (ticket.acceptedAt ?? ticket.dispatchedAt ?? ticket.openedAt) + ticket.etaMin * 60;
   const left = Math.min(minutes * 60, Math.ceil(dueAt - nowMs / 1000));
   const marginMin = Math.floor((dueAt - arrivalAt) / 60);
   const status: SlaStatus = left < 0 ? 'breached' : arrivalAt <= dueAt ? 'on-track' : 'at-risk';

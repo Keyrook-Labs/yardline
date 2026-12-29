@@ -45,6 +45,18 @@ CREATE TABLE IF NOT EXISTS protocol_events (
     id INTEGER PRIMARY KEY, caller_hash TEXT NOT NULL, call_sid TEXT NOT NULL,
     type TEXT NOT NULL, data_json TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS vendor_offers (
+    id INTEGER PRIMARY KEY, caller_hash TEXT NOT NULL, call_sid TEXT NOT NULL, ticket_id TEXT NOT NULL,
+    rev INTEGER NOT NULL, vendor_id TEXT NOT NULL, vendor_name TEXT NOT NULL, status TEXT NOT NULL,
+    quoted_eta_min INTEGER NOT NULL, eta_min INTEGER, code TEXT NOT NULL, superseded_by_rev INTEGER,
+    replied_via TEXT, offered_at INTEGER NOT NULL, replied_at INTEGER, UNIQUE(ticket_id, rev)
+);
+-- Texts that follow the dispatch card: offers and cancellations to vendors, answers to the driver.
+CREATE TABLE IF NOT EXISTS sms_notices (
+    id INTEGER PRIMARY KEY, caller_hash TEXT NOT NULL, ticket_id TEXT NOT NULL, rev INTEGER NOT NULL,
+    audience TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(ticket_id, rev, audience, kind)
+);
 CREATE TABLE IF NOT EXISTS handoff_briefings (
     id TEXT PRIMARY KEY, summary TEXT NOT NULL, expires_at REAL NOT NULL
 );
@@ -56,6 +68,8 @@ CREATE INDEX IF NOT EXISTS tool_calls_call ON tool_calls(caller_hash, call_sid, 
 CREATE INDEX IF NOT EXISTS protocol_events_call ON protocol_events(caller_hash, call_sid, id);
 CREATE INDEX IF NOT EXISTS rate_limits_age ON rate_limits(created_at);
 CREATE INDEX IF NOT EXISTS sms_caller ON sms_log(caller_hash, id);
+CREATE INDEX IF NOT EXISTS offers_caller ON vendor_offers(caller_hash, id);
+CREATE INDEX IF NOT EXISTS notices_caller ON sms_notices(caller_hash, id);
 """
 
 
@@ -139,9 +153,21 @@ class Database:
                 "SELECT ticket_id, rev, changes_json, snapshot_json, created_at FROM ticket_revisions"
                 " WHERE caller_hash=? ORDER BY rev", (caller_hash,),
             ).fetchall()
+            # The driver's texts: each dispatch card, then what followed it.
             sms = conn.execute(
-                "SELECT ticket_id, rev, body, status, created_at FROM sms_log WHERE caller_hash=? ORDER BY id",
-                (caller_hash,),
+                "SELECT ticket_id, rev, body, status, created_at, 'dispatch' AS kind, 0 AS later, id FROM sms_log"
+                " WHERE caller_hash=?1 UNION ALL"
+                " SELECT ticket_id, rev, body, status, created_at, kind, 1 AS later, id FROM sms_notices"
+                " WHERE caller_hash=?1 AND audience='driver' ORDER BY rev, later, id", (caller_hash,),
+            ).fetchall()
+            offers = conn.execute(
+                "SELECT ticket_id, rev, vendor_id, vendor_name, status, quoted_eta_min, eta_min,"
+                " code AS reply_code, superseded_by_rev, replied_via, offered_at, replied_at FROM vendor_offers"
+                " WHERE caller_hash=? ORDER BY id", (caller_hash,),
+            ).fetchall()
+            vendor_sms = conn.execute(
+                "SELECT ticket_id, rev, body, status, created_at, kind FROM sms_notices"
+                " WHERE caller_hash=? AND audience='vendor' ORDER BY id", (caller_hash,),
             ).fetchall()
             tools = conn.execute(
                 "SELECT name, args_json, result_json, status, latency_ms, created_at FROM tool_calls"
@@ -161,6 +187,8 @@ class Database:
             for row in rows:
                 record = {}
                 for key in row.keys():
+                    if key in ("later", "id"):
+                        continue
                     first, *rest = key.removesuffix("_json").split("_")
                     name = first + "".join(piece.title() for piece in rest)
                     record[name] = json.loads(row[key]) if key.endswith("_json") else row[key]
@@ -172,6 +200,7 @@ class Database:
             "revisions": serialize(revisions), "smsLog": serialize(sms),
             "toolCalls": serialize(tools), "transcripts": serialize(transcripts),
             "protocolEvents": serialize(events),
+            "vendorOffers": serialize(offers), "vendorMessages": serialize(vendor_sms),
         }
 
     def shift_records(self, since):
@@ -207,6 +236,17 @@ class Database:
             ]
         return {"tickets": tickets, "escalations": escalations}
 
+    def offer_id(self, ticket_id, rev):
+        with self.connection() as conn:
+            row = conn.execute("SELECT id FROM vendor_offers WHERE ticket_id=? AND rev=?", (ticket_id, rev)).fetchone()
+        return row["id"] if row else None
+
+    def sms_owner(self, table, row_id):
+        """The caller a text belongs to. `table` is one of fleet.SMS_TABLES' values."""
+        with self.connection() as conn:
+            row = conn.execute(f"SELECT caller_hash FROM {table} WHERE id=?", (row_id,)).fetchone()
+        return row["caller_hash"] if row else None
+
     def save_briefing(self, summary):
         reference = secrets.token_hex(24)
         now = time.time()
@@ -225,7 +265,8 @@ class Database:
 
     def reset_caller(self, caller_hash):
         with self.connection(write=True) as conn:
-            for table in ("tickets", "ticket_revisions", "tool_calls", "sms_log", "transcripts", "protocol_events", "callers"):
+            for table in ("tickets", "ticket_revisions", "tool_calls", "sms_log", "sms_notices", "vendor_offers",
+                          "transcripts", "protocol_events", "callers"):
                 conn.execute(f"DELETE FROM {table} WHERE caller_hash=?", (caller_hash,))
 
     def allow_outbound(self, ip, destination, limit, *, window=3600, scope="ip"):

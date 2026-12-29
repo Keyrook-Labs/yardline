@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="600" viewBox="0 0 1120 600" role="img" aria-labelledby="t d" font-family="'IBM Plex Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" fill="#16181c">
   <title id="t">Yardline architecture</title>
-  <desc id="d">Phone and browser callers reach Twilio ConversationRelay, which connects to the Yardline FastAPI orchestrator. A local simulator connects to its own socket, /ws/sim, which accepts only SIM- IDs. The orchestrator runs six audited dispatch tools, streams replies through an LLM or mock, and stores state in SQLite. SMS goes out through Twilio, and handoffs dial a supervisor who hears a private briefing.</desc>
+  <desc id="d">Phone and browser callers reach Twilio ConversationRelay, which connects to the Yardline FastAPI orchestrator. A local simulator connects to its own socket, /ws/sim, which accepts only SIM- IDs. The orchestrator runs seven audited dispatch tools, streams replies through an LLM or mock, and stores state in SQLite. SMS goes out through Twilio to the driver and the vendor, the vendor answers ACCEPT or DECLINE by text, and handoffs dial a supervisor who hears a private briefing. Consoles can watch live phone calls on /ws/live.</desc>
   <defs>
     <marker id="ak" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#16181c"/></marker>
     <marker id="ao" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#e8541e"/></marker>
@@ -50,8 +50,9 @@
   <text class="s" x="40" y="434">Hears the briefing first,</text>
   <text class="s" x="40" y="448">then bridges to the driver</text>
   <rect class="b" x="28" y="478" width="200" height="58"/>
-  <text class="n" x="40" y="502">Driver SMS</text>
-  <text class="s" x="40" y="520">Dispatch card per ticket revision</text>
+  <text class="n" x="40" y="496">Driver + vendor SMS</text>
+  <text class="s" x="40" y="512">Driver: card per revision</text>
+  <text class="s" x="40" y="527">Vendor: texts ACCEPT / DECLINE</text>
 
   <!-- Twilio edge -->
   <rect class="b" x="284" y="108" width="224" height="160"/>
@@ -71,38 +72,42 @@
   <rect class="b" x="284" y="388" width="224" height="74" style="stroke:#e8541e"/>
   <text class="m" x="296" y="408">&lt;Connect</text>
   <text class="m" x="296" y="423"> action="/twiml/handoff"&gt;</text>
-  <text class="s" x="296" y="441">&lt;Dial&gt; + private supervisor</text>
-  <text class="s" x="296" y="454">whisper briefing</text>
+  <text class="s" x="296" y="441">&lt;Dial action&gt; + private</text>
+  <text class="s" x="296" y="454">supervisor whisper briefing</text>
 
   <rect class="b" x="284" y="482" width="224" height="50" style="stroke:#15803d"/>
   <text class="n" x="296" y="504">Twilio SMS API</text>
-  <text class="s" x="296" y="521">One send attempt per revision</text>
+  <text class="s" x="296" y="521">Offers out, replies in</text>
 
   <!-- Orchestrator -->
-  <rect class="b" x="564" y="104" width="272" height="124"/>
-  <text class="m" x="576" y="122">POST /twiml/voice</text>
-  <text class="m" x="576" y="138">POST /twiml/handoff</text>
-  <text class="m" x="576" y="154">WSS  /ws/relay</text>
-  <text class="m" x="576" y="170">WSS  /ws/sim</text>
-  <text class="m" x="576" y="186">WSS  /ws/console/{sessionId}</text>
-  <text class="m" x="576" y="202">GET  /api/shift/summary</text>
-  <text class="s" x="576" y="220">One worker. Call state lives in memory.</text>
+  <rect class="b" x="564" y="104" width="272" height="142"/>
+  <text class="m" x="576" y="121" xml:space="preserve">POST /twiml/voice</text>
+  <text class="m" x="576" y="135" xml:space="preserve">POST /twiml/handoff</text>
+  <text class="m" x="576" y="149" xml:space="preserve">WSS  /ws/relay</text>
+  <text class="m" x="576" y="163" xml:space="preserve">WSS  /ws/sim</text>
+  <text class="m" x="576" y="177" xml:space="preserve">WSS  /ws/console · /ws/live</text>
+  <text class="m" x="576" y="191" xml:space="preserve">POST /twilio/vendor-reply</text>
+  <text class="m" x="576" y="205" xml:space="preserve">POST /twilio/dial-status</text>
+  <text class="m" x="576" y="219" xml:space="preserve">GET  /api/shift/summary</text>
+  <text class="s" x="576" y="238">One worker. Call state lives in memory.</text>
 
-  <text class="h" x="564" y="244">6 AUDITED DISPATCH TOOLS</text>
+  <text class="h" x="564" y="262">7 AUDITED DISPATCH TOOLS</text>
   <g class="b">
-    <rect x="564" y="254" width="272" height="30"/>
-    <rect x="564" y="290" width="272" height="30"/>
-    <rect x="564" y="326" width="272" height="30"/>
-    <rect x="564" y="362" width="272" height="30"/>
-    <rect x="564" y="410" width="272" height="34" style="stroke:#e8541e"/>
+    <rect x="564" y="270" width="272" height="24"/>
+    <rect x="564" y="298" width="272" height="24"/>
+    <rect x="564" y="326" width="272" height="24"/>
+    <rect x="564" y="354" width="272" height="24"/>
+    <rect x="564" y="382" width="272" height="24"/>
+    <rect x="564" y="412" width="272" height="32" style="stroke:#e8541e"/>
     <rect x="564" y="490" width="272" height="34" style="stroke:#15803d"/>
   </g>
   <g class="m">
-    <text x="576" y="273">verify_driver</text>
-    <text x="576" y="309">lookup_unit_telemetry</text>
-    <text x="576" y="345">find_nearest_vendors</text>
-    <text x="576" y="381">create_or_update_dispatch</text>
-    <text x="576" y="431">escalate_warm_handoff</text>
+    <text x="576" y="286">verify_driver</text>
+    <text x="576" y="314">lookup_unit_telemetry</text>
+    <text x="576" y="342">find_nearest_vendors</text>
+    <text x="576" y="370">create_or_update_dispatch</text>
+    <text x="576" y="398">record_vendor_reply</text>
+    <text x="576" y="432">escalate_warm_handoff</text>
     <text x="576" y="511">send_sms_dispatch_card</text>
   </g>
   <text class="s" x="576" y="465">Python rules choose every tool.</text>
@@ -125,6 +130,7 @@
   <text class="s" x="904" y="394">SMS log</text>
   <text class="s" x="904" y="414">rate_limits</text>
   <text class="s" x="904" y="434">Redacted transcripts</text>
+  <text class="s" x="904" y="452">Vendor offers</text>
 
   <!-- Paths -->
   <path class="o" d="M228 137H284" marker-end="url(#ao)"/>
@@ -136,8 +142,8 @@
   <path class="g" d="M508 331H536V206H564" marker-end="url(#ag)"/>
   <path class="o" d="M564 427H508" marker-end="url(#ao)"/>
   <path class="o" d="M284 425H228" marker-end="url(#ao)"/>
-  <path class="g" d="M564 507H508" marker-end="url(#ag)"/>
-  <path class="g" d="M284 507H228" marker-end="url(#ag)"/>
+  <path class="g" d="M564 507H508" marker-start="url(#ag)" marker-end="url(#ag)"/>
+  <path class="g" d="M284 507H228" marker-start="url(#ag)" marker-end="url(#ag)"/>
   <path class="k" d="M836 164H892" marker-start="url(#ak)" marker-end="url(#ak)"/>
   <path class="k" d="M836 372H892" marker-start="url(#ak)" marker-end="url(#ak)"/>
 

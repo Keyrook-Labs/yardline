@@ -1,6 +1,19 @@
 // Wire contract shared with the Yardline server (server/).
 
 export type LanguageCode = 'en-US' | 'es-US';
+/** A booking is an offer until the vendor accepts that revision. */
+export type VendorStatus = 'awaiting_acceptance' | 'accepted' | 'declined';
+export type OfferStatus = VendorStatus | 'superseded';
+/** Where the warm transfer stands. `answered` means the supervisor's phone picked up. */
+export type HandoffStatus =
+  | 'announcing'
+  | 'bridging'
+  | 'answered'
+  | 'completed'
+  | 'unavailable'
+  | 'no_number'
+  | 'simulated'
+  | 'follow_up';
 export type Direction = 'EB' | 'WB';
 export type SlaPriority = 'CRITICAL' | 'STANDARD';
 
@@ -29,7 +42,8 @@ export interface CallState {
   callCount: number;
   interruptionCount: number;
   handoffTriggered: boolean;
-  pinBuffer?: string;
+  /** Keypad digits received toward a PIN. The digits themselves never leave the server. */
+  pinDigitsEntered: number;
   /** Failed PINs left before a lockout (server allows 5 in a row). */
   pinAttemptsRemaining: number;
   /** Epoch seconds when a PIN lockout ends; null when not locked. */
@@ -41,6 +55,8 @@ export interface CallState {
   locationReported: boolean;
   /** Latest reefer reading in °F, from telematics or the driver. */
   reeferTempF: number | null;
+  /** The reefer alarm is on, per telematics or the driver. Only certified technicians are booked. */
+  reeferAlarm: boolean;
 }
 
 export interface FleetUnit {
@@ -89,6 +105,11 @@ export interface DispatchTicket {
   openedAt: number | null;
   dispatchedAt: number | null;
   reeferTempF: number | null;
+  vendorStatus: VendorStatus | null;
+  /** Epoch seconds; the vendor's ETA runs from here. */
+  acceptedAt: number | null;
+  /** Faults the booked vendor cannot fix. A second unit is needed; none is booked. */
+  secondaryServices: string[];
 }
 
 export interface TicketRevision {
@@ -108,6 +129,24 @@ export interface SmsRecord {
   body: string;
   status: string;
   createdAt: string;
+  /** `dispatch` for the card, or the follow-up: `accepted`, `declined`, `offer`, `cancel`. */
+  kind: string;
+}
+
+export interface VendorOffer {
+  ticketId: string;
+  rev: number;
+  vendorId: string;
+  vendorName: string;
+  status: OfferStatus;
+  quotedEtaMin: number;
+  etaMin: number | null;
+  /** The code an unregistered phone must quote; null when a vendor phone is registered. */
+  replyCode: string | null;
+  supersededByRev: number | null;
+  repliedVia: string | null;
+  offeredAt: number | null;
+  repliedAt: number | null;
 }
 
 export interface ToolCall {
@@ -178,6 +217,11 @@ export interface StateSnapshot {
   latency: LatencyStats;
   /** The call's relay socket passed X-Twilio-Signature verification. */
   hmacVerified: boolean;
+  vendorOffers: VendorOffer[];
+  /** Offers and cancellations texted (or, without a vendor phone, only recorded) to vendors. */
+  vendorMessages: SmsRecord[];
+  vendorPhoneRegistered: boolean;
+  handoffStatus: HandoffStatus | null;
 }
 
 /** One demo shift as `/api/shifts` describes it. */
@@ -203,6 +247,7 @@ export interface RollbackNotice {
 
 export type ConsoleMessage =
   | { type: 'state'; snapshot: StateSnapshot }
+  | { type: 'live'; snapshot: StateSnapshot | null; caller: string | null }
   | { type: 'tool'; toolCall: ToolCall }
   | { type: 'rollback'; rollback: RollbackNotice }
   | { type: 'protocol'; event: ProtocolEvent };

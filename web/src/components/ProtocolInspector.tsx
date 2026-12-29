@@ -70,7 +70,7 @@ function AuditExport({ sessionId }: { sessionId: string }) {
   };
   return (
     <section className="drawer-section audit">
-      <button type="button" className="dbtn dbtn-ink audit-btn" onClick={() => void run()} disabled={busy}>
+      <button type="button" className="dbtn dbtn-ink audit-btn" onClick={() => void run()} disabled={busy || !sessionId}>
         <Download size={14} /> Export Audit Log (.json)
       </button>
       <p className={`audit-note${result ? (result.ok ? ' ok' : ' failed') : ''}`} role="status">

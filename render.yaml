@@ -32,5 +32,9 @@ services:
         sync: false
       - key: SUPERVISOR_TRANSFER_NUMBER
         sync: false
+      - key: BACKUP_DISPATCH_NUMBER
+        sync: false
+      - key: VENDOR_SMS_NUMBER
+        sync: false
       - key: OPENAI_API_KEY
         sync: false

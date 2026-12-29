@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import threading
+import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -22,14 +23,16 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 from twilio.base.exceptions import TwilioRestException
 
+from server.acceptance import parse_reply
 from server.app import create_app
 from server.audit import INVISIBLE, redact_text, redact_value, wire_record
 from server.db import Database
 from server.fleet import (
-    DispatchState, create_or_update_dispatch, find_nearest_vendors, lookup_unit_telemetry,
-    plan_turn, send_sms_dispatch_card, verify_driver,
+    SEGMENTS, DispatchState, create_or_update_dispatch, find_nearest_vendors, lookup_unit_telemetry,
+    plan_turn, protect_transcript, send_sms_dispatch_card, verify_driver,
 )
 from server.llm import PROVIDERS, StreamingLLM, select_provider
+from server.redaction import visible
 from server.shift_summary import build_shift_summary
 from server.twilio_security import valid_e164
 
@@ -46,10 +49,12 @@ def clean_env(monkeypatch):
         "TWILIO_API_KEY_SID", "TWILIO_API_KEY_SECRET", "TWILIO_TWIML_APP_SID",
         "SUPERVISOR_TRANSFER_NUMBER", "ENFORCE_TWILIO_SIGNATURE", "OUTBOUND_CALL_ENABLED",
         "OUTBOUND_API_KEY", "OUTBOUND_RATE_LIMIT_PER_HOUR", "CONSOLE_API_KEY", "VOICE_TOKEN_RATE_LIMIT_PER_HOUR",
-        "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+        "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "VENDOR_SMS_NUMBER", "BACKUP_DISPATCH_NUMBER",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LLM_PROVIDER", "auto")
+    # The handoff waits for its notice to play before `end`; test_end_waits_for_the_notice covers that wait.
+    monkeypatch.setattr("server.relay.playback_seconds", lambda text: 0)
 
 
 @pytest.fixture
@@ -71,6 +76,15 @@ def sign(url, params=None):
 def without_clocks(text):
     """Epoch timestamps can contain any four digits, so PIN-leak checks look past them."""
     return re.sub(r'(openedAt|dispatchedAt|verifiedAt)\\?":\s*[0-9]+', "", text)
+
+
+def operator_reset(client, monkeypatch, session="test"):
+    """Reset as the operator: the only way to reset a call that came in on a Twilio socket."""
+    monkeypatch.setenv("CONSOLE_API_KEY", "test-console")
+    response = client.post(f"/api/session/{session}/reset", headers={"X-Console-Api-Key": "test-console"})
+    monkeypatch.delenv("CONSOLE_API_KEY")
+    assert response.status_code == 200
+    return response
 
 
 def speech(ws):
@@ -115,7 +129,7 @@ def dispatch(ws, text="My tire blew out at milepost 142 eastbound"):
 def test_health_and_default_snapshot(client):
     assert client.get("/api/health").json() == {
         "status": "ok",
-        "version": "2.5.0",
+        "version": "2.6.0",
         "llmProvider": "mock",
         "twilioConfigured": False,
         "voiceSdkConfigured": False,
@@ -131,6 +145,7 @@ def test_health_and_default_snapshot(client):
     assert set(snapshot) == {
         "sessionId", "active", "state", "unit", "vendors", "activeTicket", "revisions", "smsLog",
         "toolCalls", "transcripts", "protocolEvents", "handoffPacket", "latency", "hmacVerified",
+        "vendorOffers", "vendorMessages", "handoffStatus", "vendorPhoneRegistered",
     }
     assert snapshot["state"]["milepost"] == 142
     assert not snapshot["active"]
@@ -311,7 +326,7 @@ def test_breakdown_dispatch_and_simulated_sms(client):
         assert snap["smsLog"][0]["status"] == "simulated_sms"
         assert snap["smsLog"][0]["body"] == (
             "YARDLINE DSP-8421 Rev 1 | UNIT-418 | I-80 MP 142 EB | tire | "
-            "Prairie Rapid Tire & Reefer | ETA 19 min | CRITICAL"
+            "Prairie Rapid Tire & Reefer | ETA 19 min | CRITICAL | Awaiting vendor accept"
         )
         assert [item["name"] for item in snap["toolCalls"]][-3:] == [
             "find_nearest_vendors", "create_or_update_dispatch", "send_sms_dispatch_card",
@@ -447,7 +462,7 @@ def test_returning_caller_persistence_across_instances(db_path):
         assert "4812" not in without_clocks("\n".join(conn.iterdump()))
 
 
-def test_console_live_fanout_and_reset(client):
+def test_console_live_fanout_and_reset(client, monkeypatch):
     with client.websocket_connect("/ws/console/test") as first, client.websocket_connect("/ws/console/test") as second:
         assert not first.receive_json()["active"] and not second.receive_json()["active"]
         with call(client) as ws:
@@ -462,7 +477,7 @@ def test_console_live_fanout_and_reset(client):
                         break
                 else:
                     pytest.fail("Ticket never reached console")
-            response = client.post("/api/session/test/reset")
+            response = operator_reset(client, monkeypatch)
             assert response.json()["activeTicket"] is None
             assert ws.receive()["type"] == "websocket.close"
         for console in (first, second):
@@ -742,7 +757,7 @@ def test_pin_lockout_after_five_failures(client):
         assert (snap["pinAttemptsRemaining"], snap["pinLockedUntil"], snap["verified"]) == (5, None, True)
 
 
-def test_valid_pin_and_reset_clear_failed_attempts(client):
+def test_valid_pin_and_reset_clear_failed_attempts(client, monkeypatch):
     with call(client) as ws:
         verify(ws, "1111")
         verify(ws, "2222")
@@ -752,7 +767,7 @@ def test_valid_pin_and_reset_clear_failed_attempts(client):
         for pin in ("1111", "2222", "3333", "4444", "5555"):
             verify(ws, pin)
         assert state(client)["state"]["pinLockedUntil"] is not None
-        client.post("/api/session/test/reset")
+        operator_reset(client, monkeypatch)
     with call(client, sid="CA-after-reset") as ws:
         assert state(client)["state"]["pinLockedUntil"] is None
         assert "Unit 418 verified" in verify(ws)
@@ -994,9 +1009,13 @@ def test_reefer_demo_replay_escalates_to_a_thermoking_technician(client, db_path
         rev1 = dispatch(ws, demo["report"]["text"])
         first = state(client, "SIM-reefer")
         opened = first["activeTicket"]
+        # An active reefer alarm: only a certified technician, even below the temperature limit.
         assert (opened["rev"], opened["vendorId"], opened["etaMin"], opened["reeferTempF"]) == (
-            1, "VND-SANDHILLS", 23, 38,
+            1, "VND-THERMOKING", 31, 38,
         )
+        assert "envío un técnico certificado" in rev1 and "pendiente de su confirmación" in rev1
+        assert client.post("/api/session/SIM-reefer/vendor-reply", json={"decision": "accept"}).status_code == 200
+        assert opened["vendorStatus"] == "awaiting_acceptance" and opened["secondaryServices"] == []
         assert (opened["milepost"], opened["direction"], opened["priority"], opened["slaMinutes"]) == (
             184, "WB", "CRITICAL", 45,
         )
@@ -1007,18 +1026,22 @@ def test_reefer_demo_replay_escalates_to_a_thermoking_technician(client, db_path
         ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": heard, "durationUntilInterruptMs": 3000})
         rev2 = dispatch(ws, demo["correction"]["text"])
         assert rev2.startswith("Me interrumpió. Ajusto el reporte. La carga llegó a 42 grados y el límite es 40.")
+        # The same vendor said yes to Rev 1, so Rev 2 is asked for again.
+        assert "pendiente de nueva confirmación" in rev2
         assert "Platte Valley ThermoKing Mobile" in rev2 and "revisión 2" in rev2
         second = state(client, "SIM-reefer")
         ticket = second["activeTicket"]
         assert second["revisions"][-1]["changes"] == [
-            "vendor: Sandhills -> ThermoKing", "reeferTemp: +38°F -> +42°F",
+            "issueType: reefer -> reefer_and_tire", "secondUnit: none -> tire", "reeferTemp: +38°F -> +42°F",
         ]
-        assert (ticket["vendorId"], ticket["etaMin"], ticket["poNumber"]) == ("VND-THERMOKING", 31, "PO-8421-2")
+        assert (ticket["vendorId"], ticket["etaMin"], ticket["poNumber"]) == ("VND-THERMOKING", 31, "PO-8421-1")
+        assert ticket["secondaryServices"] == ["tire"] and "Sandhills" not in rev2
+        assert "Falta otra unidad para la llanta, aún sin reservar." in rev2
         assert ticket["openedAt"] == opened["openedAt"] and ticket["dispatchedAt"] >= opened["dispatchedAt"]
         assert ticket["etaMin"] < ticket["slaMinutes"]
         assert [sms["body"] for sms in second["smsLog"]][-1] == (
-            "YARDLINE DSP-8421 Rev 2 | UNIT-205 | I-80 MP 184 WB | reefer (cargo +42F) | "
-            "Platte Valley ThermoKing Mobile | ETA 31 min | CRITICAL"
+            "YARDLINE DSP-8421 Rev 2 | UNIT-205 | I-80 MP 184 WB | reefer and tire (cargo +42F) | "
+            "Platte Valley ThermoKing Mobile | ETA 31 min | CRITICAL | Awaiting vendor accept | 2nd unit still needed: tire"
         )
 
         packet = handoff_packet(ws, demo["escalation"]["text"])
@@ -1069,7 +1092,7 @@ def test_keypad_pin_applies_the_driver_language_until_the_caller_speaks(client):
         prompt(ws, "This is unit 205, my reefer is warm")
         speech(ws)
         keypad(ws, "7390")
-        assert speech(ws).startswith("Dispatch DSP-")
+        assert "Dispatch DSP-" in speech(ws)
         assert state(client, "spoke")["state"]["language"] == "en-US"
 
 
@@ -1259,7 +1282,7 @@ def test_audit_export_of_the_unit_418_replay(client, monkeypatch):
     assert response.headers["Content-Type"] == "application/json"
     assert response.headers["Cache-Control"] == "no-store"
     doc = response.json()
-    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.5.0"
+    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.6.0"
     assert doc["session"]["pinMethod"] == "keypad" and doc["session"]["unitId"] == "UNIT-418"
 
     frames = doc["frames"]
@@ -1321,10 +1344,11 @@ def test_audit_export_strips_spoken_pins_phones_and_tokens(client):
     doc = audit(client)
     assert leaked(
         doc, "7390", "seven three", "7 3 9 0", PHONE, "555-01", TWILIO_ACCOUNT, TWILIO_KEY, LLM_KEY, JWT, "NE765",
+        "CA" + "1" * 32,
     ) == []
     setup = doc["frames"][0]["data"]
     assert (setup["from"], setup["to"], setup["accountSid"]) == ("•••• 0123", "•••• 0100", "AC••••")
-    assert setup["callSid"] == "CA" + "1" * 32
+    assert setup["callSid"] == "CA••••"
     said = [f["data"]["voicePrompt"] for f in doc["frames"] if f["type"] == "prompt"]
     assert said[0] == "My PIN is ••••, call •••• 0123. Keys sk-•••• SK•••• and my [redacted]"
     assert said[1] == "The reefer is at 42 degrees at milepost 184. My number is •••• 0144, PIN ••••"
@@ -1344,7 +1368,7 @@ def test_audit_export_requires_the_console_key(client, monkeypatch):
     assert client.get("/api/session/bad%20id/audit", headers={"X-Console-Api-Key": "test-console"}).status_code == 400
 
 
-def test_audit_export_is_empty_for_an_unknown_or_reset_session(client):
+def test_audit_export_is_empty_for_an_unknown_or_reset_session(client, monkeypatch):
     def empty(session):
         response = client.get(f"/api/session/{session}/audit")
         assert response.headers["Content-Disposition"] == f'attachment; filename="yardline-audit-{session}.json"'
@@ -1357,7 +1381,7 @@ def test_audit_export_is_empty_for_an_unknown_or_reset_session(client):
         verify(ws)
         dispatch(ws)
         assert audit(client)["ticket"]["ticketId"] == "DSP-8421"
-        client.post("/api/session/test/reset")
+        operator_reset(client, monkeypatch)
     empty("test")
 
 
@@ -1650,7 +1674,7 @@ def test_shift_summary_of_a_quiet_shift(client):
     response = client.get("/api/shift/summary")
     assert response.headers["Cache-Control"] == "no-store"
     summary = response.json()
-    assert summary["schema"] == "yardline.shift/v1" and summary["server"] == {"version": "2.5.0"}
+    assert summary["schema"] == "yardline.shift/v1" and summary["server"] == {"version": "2.6.0"}
     assert summary["window"] == {"hours": 12} and summary["assumptions"]
     assert set(summary["totals"].values()) == {0}
     assert [(i["unitId"], i["status"], i["dispatch"], i["loadValueUsd"]) for i in summary["incidents"]] == [
@@ -1678,6 +1702,7 @@ def test_shift_summary_rolls_up_both_demo_incidents(client):
         "ticketId": "DSP-8421", "rev": 2, "poNumber": "PO-8421-2", "corridor": "I-80", "mileposts": [142, 146],
         "direction": "EB", "fault": "reefer_and_tire", "reeferTempF": None,
         "vendorName": "Prairie Rapid Tire & Reefer", "certifiedTech": False, "etaMin": 19, "slaMinutes": 60,
+        "vendorStatus": "awaiting_acceptance", "secondaryServices": [],
         "baselineMin": 20, "minutesSaved": 19, "languages": ["en-US", "es-US"],
         "languageSwitches": 1, "risk": "spoilage", "valueProtectedUsd": 240_000, "valueAtRiskUsd": 0,
         "detentionAvoidedUsd": 24,
@@ -1734,7 +1759,7 @@ def test_shift_summary_redacts_every_string():
         }}],
     }
     caller = SimpleNamespace(caller_hash="h1", active=False, state=DispatchState(), caller=OTHER, simulated=False)
-    summary = build_shift_summary(records, [caller], version="2.5.0", now=datetime(2027, 1, 15, 9, tzinfo=timezone.utc))
+    summary = build_shift_summary(records, [caller], version="2.6.0", now=datetime(2027, 1, 15, 9, tzinfo=timezone.utc))
     tire = incident(summary, "UNIT-418")
     assert tire["dispatch"]["vendorName"] == "Call •••• 0199 key sk-••••"
     assert tire["escalation"]["reason"] == "Bearer [redacted] SK•••• •••• 0124"
@@ -1810,7 +1835,7 @@ def test_shift_summary_counts_a_profile_language_switch(client):
     assert incident(summary, "UNIT-205")["dispatch"]["baselineMin"] == 20
 
 
-def test_shift_summary_drops_reset_old_and_pre_sla_tickets(client, db_path):
+def test_shift_summary_drops_reset_old_and_pre_sla_tickets(client, db_path, monkeypatch):
     with call(client) as ws:
         verify(ws)
         dispatch(ws)
@@ -1824,5 +1849,525 @@ def test_shift_summary_drops_reset_old_and_pre_sla_tickets(client, db_path):
         conn.execute("UPDATE tickets SET updated_at=datetime('now'),"
                      " data_json=json_remove(data_json, '$.openedAt', '$.dispatchedAt', '$.slaMinutes')")
     assert shift(client)["totals"]["dispatches"] == 0
-    client.post("/api/session/test/reset")
+    operator_reset(client, monkeypatch)
     assert incident(shift(client), "UNIT-418")["status"] == "no_dispatch"
+
+
+# v2.6: PIN digits stay on the server, and only the operator resets a phone caller.
+
+ZWJ, VS16, HANGUL_FILLER, TAG_A = "\u200d", "\ufe0f", "\u3164", "\U000e0041"
+VENDOR = "+13085550188"
+
+
+def until(check, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not (value := check()):
+        assert time.monotonic() < deadline, "condition never held"
+        time.sleep(0.01)
+    return value
+
+
+def strings(document):
+    return [value for value in leaves(document) if isinstance(value, str)]
+
+
+def test_snapshot_reports_a_pin_digit_count_and_never_the_digits(client):
+    with client.websocket_connect("/ws/console/test") as console:
+        assert console.receive_json()["state"]["pin_digits_entered"] == 0
+        with call(client) as ws:
+            for digit in "937":
+                ws.send_json({"type": "dtmf", "digit": digit})
+            while (pushed := console.receive_json())["state"]["pin_digits_entered"] < 3:
+                pass
+            polled = state(client)
+            exported = audit(client)
+    for snapshot in (pushed, polled):
+        assert snapshot["state"]["pin_digits_entered"] == 3 and "pinBuffer" not in snapshot["state"]
+        assert not [text for text in strings(snapshot) if re.search(r"937|9\D?3\D?7", without_clocks(text))
+                    and not re.match(r"\d{4}-\d\d-\d\d", text)]
+        keys = [event["data"] for event in snapshot["protocolEvents"] if event["type"] == "dtmf"]
+        assert keys == [{"digit": "•"}] * 3
+    assert [frame["data"]["digit"] for frame in exported["frames"] if frame["type"] == "dtmf"] == ["•"] * 3
+
+
+def test_public_reset_cannot_end_or_erase_a_live_phone_call(client, monkeypatch):
+    with call(client) as ws:
+        verify(ws)
+        dispatch(ws)
+        before = state(client)
+        for session in ("test", "CA-test", "VX-test"):
+            refused = client.post(f"/api/session/{session}/reset")
+            assert refused.status_code == 403 and "live Twilio call" in refused.json()["detail"]
+        assert client.post("/api/session/test/reset", headers={"X-Console-Api-Key": "guess"}).status_code == 403
+        after = state(client)
+        assert after["active"] and after["activeTicket"] == before["activeTicket"]
+        assert after["transcripts"] == before["transcripts"]
+        # The caller is still on the line.
+        assert "revision 2" in dispatch(ws, "Actually I'm at milepost 146")
+    # The records of a real caller stay protected after the hang-up.
+    assert client.post("/api/session/test/reset").status_code == 403
+    assert state(client)["activeTicket"]["rev"] == 2
+    assert operator_reset(client, monkeypatch).json()["activeTicket"] is None
+
+
+def test_public_reset_protects_a_webrtc_call_even_under_a_sim_session(client):
+    with call(client, session="SIM-webrtc", number="client:yardline-browser") as ws:
+        verify(ws)
+        assert client.post("/api/session/SIM-webrtc/reset").status_code == 403
+        assert state(client, "SIM-webrtc")["active"]
+
+
+def test_public_reset_still_clears_a_simulator_call(client):
+    with demo_call(client, "SIM-mine", "SIM-MINE") as ws:
+        verify(ws)
+        dispatch(ws)
+        response = client.post("/api/session/SIM-mine/reset")
+        assert response.status_code == 200 and response.json()["activeTicket"] is None
+        assert ws.receive()["type"] == "websocket.close"
+
+
+def test_invisible_unicode_splits_are_masked_in_live_snapshots_and_exports(client):
+    call_sid = "CA" + "0f1e2d3c" * 4
+    split_sid = f"C{ZWSP}A{call_sid[2:12]}{TAG_A}{call_sid[12:20]}{ZWJ}{call_sid[20:]}"
+    said = [
+        f"My number is 30{ZWSP}8-55{VS16}5-01{HANGUL_FILLER}99 and the call is {split_sid}",
+        f"The code is 7{ZWSP}3{ZWJ}9{HANGUL_FILLER}0",
+        f"Or in words, seven{VS16} three{TAG_A} nine zero. PIN is four{ZWJ}eight",
+    ]
+    with call(client, sid=call_sid) as ws:
+        for text in said:
+            prompt(ws, text)
+            speech(ws)
+        snapshot, exported = state(client), audit(client)
+    # The vendor catalog's own demo phone numbers are not caller data.
+    for document in ({**snapshot, "vendors": []}, exported):
+        text = visible(" ".join(strings(document))).lower()
+        for secret in (call_sid[2:], call_sid, "555-01", "308", "7390", "seven three", "four eight", "foureight"):
+            assert secret.lower() not in text, secret
+        assert not any(INVISIBLE.search(value) for value in strings(document))
+    heard = [turn["text"] for turn in snapshot["transcripts"] if turn["role"] == "user"]
+    assert heard == [
+        "My number is [redacted] and the call is CA••••",
+        "The code is [redacted]",
+        "Or in words, [redacted]. PIN is [redacted]",
+    ]
+    prompts = [frame["data"]["voicePrompt"] for frame in exported["frames"] if frame["type"] == "prompt"]
+    assert prompts[0] == "My number is •••• 0199 and the call is CA••••"
+    assert exported["session"]["callSid"] == "CA••••" == exported["frames"][0]["data"]["callSid"]
+    # A console that watches by CallSid gets no SID in the download's name either.
+    named = client.get(f"/api/session/{call_sid}/audit").headers["Content-Disposition"]
+    assert named == 'attachment; filename="yardline-audit-session.json"'
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("sid " + "CA" + ZWSP + "ab12" * 8, "sid CA••••"),
+    ("my PIN is 481, unit 418 at milepost 142", "my PIN is [redacted], unit 418 at milepost 142"),
+    ("mi clave es 4 8 1", "mi clave es [redacted]"),
+    (f"call{ZWSP}3085550123", "call[redacted]"),
+    ("Tire blew at milepost 142, DSP-8421, -4 degrees", "Tire blew at milepost 142, DSP-8421, -4 degrees"),
+])
+def test_live_filter(text, expected):
+    assert protect_transcript(text) == expected
+
+
+# v2.6: a cold-chain dispatch never fails open to an uncertified vendor.
+
+
+def test_unit_205_reefer_and_tire_at_42_degrees_never_books_an_uncertified_vendor(client, db_path):
+    with reefer_call(client, session="SIM-cold", sid="SIM-COLD", language="en-US") as ws:
+        keypad(ws, "7390")
+        speech(ws)
+        reply = dispatch(ws, "My reefer quit and a tire blew at milepost 184 westbound, it is 42 degrees")
+        assert "ThermoKing" in reply and "Sandhills" not in reply
+        assert "A second unit is still needed for the tire; it isn't booked yet." in reply
+        for text in ("Send Sandhills instead", "Send whoever is fastest", "Switch vendor", "Send Overland"):
+            assert "Sandhills Road" not in dispatch(ws, text)
+        ticket = state(client, "SIM-cold")["activeTicket"]
+    assert (ticket["vendorId"], ticket["issueType"], ticket["secondaryServices"], ticket["reeferTempF"]) == (
+        "VND-THERMOKING", "reefer_and_tire", ["tire"], 42,
+    )
+    with Database(db_path).connection() as conn:
+        booked = {json.loads(row[0])["vendorId"] for row in conn.execute("SELECT snapshot_json FROM ticket_revisions")}
+    assert booked == {"VND-THERMOKING"}
+
+
+def test_warm_cargo_makes_the_reefer_a_fault_even_when_only_a_tire_is_reported(client):
+    with demo_call(client, "SIM-warm", "SIM-WARM") as ws:
+        verify(ws)
+        dispatch(ws, "My tire blew at milepost 142 eastbound and the box reads 45 degrees")
+        ticket = state(client, "SIM-warm")["activeTicket"]
+    assert (ticket["vendorId"], ticket["issueType"], ticket["secondaryServices"]) == (
+        "VND-APEX", "reefer_and_tire", ["tire"],
+    )
+
+
+def test_no_certified_technician_in_range_escalates_instead_of_booking(client, monkeypatch):
+    uncertified = {"startMp": 171, "endMp": 200, "vendorIds": ("VND-SANDHILLS", "VND-OVERLAND")}
+    monkeypatch.setattr("server.fleet.SEGMENTS", (SEGMENTS[0], uncertified))
+    with reefer_call(client, session="SIM-none", sid="SIM-NONE", language="en-US") as ws:
+        keypad(ws, "7390")
+        speech(ws)
+        packet = handoff_packet(ws, "Reefer and a flat tire at milepost 184, 42 degrees")
+    assert packet["severity"] == "URGENT" and "no certified reefer technician" in packet["reason"]
+    snapshot = state(client, "SIM-none")
+    assert snapshot["activeTicket"] is None and not snapshot["vendorOffers"]
+    assert "create_or_update_dispatch" not in [tool["name"] for tool in snapshot["toolCalls"]]
+
+
+# v2.6: the safety notice plays out, and a fallback is spoken only when the supervisor does not answer.
+
+
+def test_end_waits_for_the_notice_and_nothing_cuts_it_short(client, monkeypatch):
+    monkeypatch.setattr("server.relay.playback_seconds", lambda text: 0.5)
+    with demo_call(client, "SIM-hold", "SIM-HOLD") as ws:
+        started = time.monotonic()
+        prompt(ws, "There is smoke coming off my trailer")
+        frames = []
+        while not frames or not frames[-1]["last"]:
+            frames.append(ws.receive_json())
+        notice = "".join(frame["token"] for frame in frames)
+        assert "call 911" in notice
+        # The caller cannot interrupt or replace the safety notice.
+        assert all(frame["interruptible"] is False and frame["preemptible"] is False for frame in frames)
+        assert state(client, "SIM-hold")["handoffStatus"] == "announcing"
+        prompt(ws, "Okay, okay")
+        ws.send_json({"type": "dtmf", "digit": "1"})
+        ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": "If there", "durationUntilInterruptMs": 200})
+        end = ws.receive_json()
+        assert end["type"] == "end" and time.monotonic() - started >= 0.5
+        snapshot = state(client, "SIM-hold")
+    assert snapshot["handoffStatus"] == "simulated"
+    assert [event["type"] for event in snapshot["protocolEvents"]].count("end") == 1
+    assert [turn["text"] for turn in snapshot["transcripts"] if turn["role"] == "assistant"][-1] == notice
+
+
+def transfer(client, monkeypatch, *, language="en-US", text="There is smoke coming off my trailer"):
+    """A phone call up to the point where Twilio is dialing the supervisor."""
+    monkeypatch.setenv("SUPERVISOR_TRANSFER_NUMBER", OTHER)
+    with call(client, sid="CA-transfer", session="transfer") as ws:
+        if language == "es-US":
+            prompt(ws, "Hola, sale humo del tráiler")
+            assert ws.receive_json()["type"] == "language"
+        else:
+            prompt(ws, text)
+        speech(ws)
+        end = ws.receive_json()
+    assert state(client, "transfer")["handoffStatus"] == "bridging"
+    response = client.post("/twiml/handoff", data={"CallSid": "CA-transfer", "HandoffData": end["handoffData"]})
+    return ElementTree.fromstring(response.text).find("Dial")
+
+
+def dialed(client, status):
+    response = client.post("/twilio/dial-status", data={"CallSid": "CA-transfer", "DialCallStatus": status})
+    assert response.status_code == 200
+    return ElementTree.fromstring(response.text)
+
+
+def test_dial_action_and_answered_supervisor_skip_the_fallback(client, monkeypatch):
+    dial = transfer(client, monkeypatch)
+    assert dial.attrib == {"answerOnBridge": "true", "action": "/twilio/dial-status", "method": "POST"}
+    briefing = dial.find("Number").get("url")
+    client.post(briefing, data={"CallSid": "CA-supervisor", "ParentCallSid": "CA-transfer"})
+    assert state(client, "transfer")["handoffStatus"] == "answered"
+    for status in ("completed", "answered"):
+        reply = dialed(client, status)
+        assert reply.find("Say") is None and "911" not in ElementTree.tostring(reply, encoding="unicode")
+        assert state(client, "transfer")["handoffStatus"] == "completed"
+    assert audit(client, "transfer")["supervisorBriefing"]["transferStatus"] == "completed"
+
+
+@pytest.mark.parametrize("status", ["busy", "no-answer", "failed", "canceled"])
+def test_unanswered_supervisor_gets_the_spoken_fallback(client, monkeypatch, status):
+    monkeypatch.setenv("BACKUP_DISPATCH_NUMBER", "+18005550100")
+    transfer(client, monkeypatch)
+    said = dialed(client, status).findtext("Say")
+    assert said.startswith("The supervisor did not answer.") and "call 911" in said and "1 8 0 0 5 5 5" in said
+    assert state(client, "transfer")["handoffStatus"] == "unavailable"
+
+
+def test_unanswered_transfer_fallback_speaks_the_call_language(client, monkeypatch):
+    transfer(client, monkeypatch, language="es-US")
+    say = dialed(client, "no-answer").find("Say")
+    assert say.get("language") == "es-US" and "llame al 911" in say.text
+
+
+def test_urgent_fallback_keeps_911_for_an_emergency_only(client, monkeypatch):
+    transfer(client, monkeypatch, text="I want to talk to a supervisor")
+    said = dialed(client, "busy").findtext("Say")
+    assert "If this becomes an emergency, call 911." in said and "hang up and call 911 now" not in said
+
+
+def test_dial_status_and_vendor_reply_require_the_twilio_signature(client, monkeypatch):
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", SECRET)
+    assert client.post("/twilio/dial-status", data={"DialCallStatus": "busy"}).status_code == 403
+    assert client.post("/twilio/vendor-reply", data={"From": VENDOR, "Body": "ACCEPT"}).status_code == 403
+    assert client.post("/twilio/sms-status?kind=card&id=1", data={"MessageStatus": "sent"}).status_code == 403
+
+
+def test_handoff_without_a_supervisor_number_says_so(client):
+    with call(client, sid="CA-alone", session="alone") as ws:
+        packet = handoff_packet(ws, "Get me a supervisor")
+    client.post("/twiml/handoff", data={"CallSid": "CA-alone", "HandoffData": json.dumps(packet)})
+    assert state(client, "alone")["handoffStatus"] == "no_number"
+
+
+# v2.6: nobody waits on Twilio to hear the dispatch.
+
+
+def slow_twilio(monkeypatch, *, failure=False):
+    """A sender that stalls until released, then takes another half second."""
+    release, sent = threading.Event(), []
+
+    def create(**message):
+        sent.append(message)
+        assert release.wait(10)
+        time.sleep(0.5)
+        if failure:
+            raise TwilioRestException(400, "/Messages.json")
+
+    monkeypatch.setattr("server.fleet.twilio_client", lambda: (SimpleNamespace(messages=SimpleNamespace(create=create)), OTHER))
+    return release, sent
+
+
+@pytest.mark.parametrize(("failure", "final"), [(False, "sent"), (True, "sms_failed")])
+def test_dispatch_is_spoken_without_waiting_for_a_slow_sms(client, monkeypatch, failure, final):
+    monkeypatch.setenv("PUBLIC_BASE_URL", BASE)
+    release, sent = slow_twilio(monkeypatch, failure=failure)
+    with call(client) as ws:
+        verify(ws)
+        started = time.monotonic()
+        reply = dispatch(ws)
+        assert time.monotonic() - started < 2
+        assert "pending their acceptance. I'm texting you the dispatch card." in reply
+        assert state(client)["smsLog"][0]["status"] == "sending"
+        release.set()
+        until(lambda: state(client)["smsLog"][0]["status"] == final)
+        snapshot = until(lambda: (snap := state(client)) and any(
+            event["type"] == "sms_status" for event in snap["protocolEvents"]) and snap)
+    assert [tool["status"] for tool in snapshot["toolCalls"] if tool["name"] == "send_sms_dispatch_card"] == [final]
+    assert audit(client)["smsDispatchCards"][0]["status"] == final
+    assert sent[0]["to"] == PHONE and sent[0]["status_callback"] == f"{BASE}/twilio/sms-status?kind=card&id=1"
+
+
+def test_delivery_reports_move_a_text_forward_only(client, monkeypatch):
+    monkeypatch.setattr("server.fleet.twilio_client", lambda: (
+        SimpleNamespace(messages=SimpleNamespace(create=lambda **message: None)), OTHER))
+    with call(client) as ws:
+        verify(ws)
+        dispatch(ws)
+        until(lambda: state(client)["smsLog"][0]["status"] == "sent")
+        for report, shown in (("delivered", "delivered"), ("sent", "delivered"), ("failed", "delivered")):
+            assert client.post("/twilio/sms-status?kind=card&id=1", data={"MessageStatus": report}).status_code == 204
+            assert state(client)["smsLog"][0]["status"] == shown
+
+
+# v2.6: a booking is an offer until that vendor accepts that revision.
+
+
+def vendor(client, session, decision, **data):
+    response = client.post(f"/api/session/{session}/vendor-reply", json={"decision": decision, **data})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def texted(client, body, sender=VENDOR):
+    response = client.post("/twilio/vendor-reply", data={"From": sender, "Body": body})
+    assert response.status_code == 200
+    return ElementTree.fromstring(response.text).findtext("Message")
+
+
+def test_barge_in_revision_voids_the_acceptance_and_asks_again(client):
+    with demo_call(client, "SIM-accept", "SIM-ACCEPT") as ws:
+        for digit in DEMO["digits"]:
+            ws.send_json({"type": "dtmf", "digit": digit})
+        speech(ws)
+        rev1 = dispatch(ws, DEMO["report"]["text"])
+        assert "pending their acceptance" in rev1
+        snapshot = state(client, "SIM-accept")
+        assert snapshot["activeTicket"]["vendorStatus"] == "awaiting_acceptance"
+        assert snapshot["smsLog"][0]["body"].endswith("Awaiting vendor accept")
+        offer = snapshot["vendorOffers"][0]
+        assert (offer["rev"], offer["status"], offer["vendorId"]) == (1, "awaiting_acceptance", "VND-MILLER")
+        assert re.fullmatch(r"[BCDFGHJKLMNPQRSTVWXZ]{4}", offer["replyCode"])
+
+        accepted = vendor(client, "SIM-accept", "accept", etaMin=42)
+        ticket = accepted["snapshot"]["activeTicket"]
+        assert (accepted["outcome"], ticket["vendorStatus"], ticket["etaMin"]) == ("accepted", "accepted", 42)
+        assert type(ticket["acceptedAt"]) is int
+        assert accepted["snapshot"]["smsLog"][-1]["body"] == (
+            "YARDLINE DSP-8421 Rev 1: Miller Heavy Wrecker accepted. ETA 42 min.")
+
+        heard = rev1[:rev1.index(DEMO["bargeInAfter"]) + len(DEMO["bargeInAfter"])]
+        ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": heard, "durationUntilInterruptMs": 2000})
+        prompt(ws, DEMO["correction"]["text"])
+        assert ws.receive_json()["ttsLanguage"] == "es-US"
+        rev2 = speech(ws)
+        assert "La revisión 1 de Miller queda cancelada." in rev2
+        snapshot = state(client, "SIM-accept")
+        first, second = snapshot["vendorOffers"]
+        assert (first["status"], first["supersededByRev"]) == ("superseded", 2)
+        assert (second["rev"], second["status"], second["vendorId"]) == (2, "awaiting_acceptance", "VND-PRAIRIE")
+        assert snapshot["activeTicket"]["vendorStatus"] == "awaiting_acceptance"
+        kinds = [(message["rev"], message["kind"]) for message in snapshot["vendorMessages"]]
+        assert kinds == [(1, "offer"), (1, "cancel"), (2, "offer")]
+        assert "Do not roll on Rev 1" in snapshot["vendorMessages"][1]["body"]
+
+        # A late reply for Rev 1 changes nothing.
+        stale = vendor(client, "SIM-accept", "accept", rev=1)
+        assert stale["outcome"] == "superseded"
+        assert stale["snapshot"]["activeTicket"]["vendorStatus"] == "awaiting_acceptance"
+        fresh = vendor(client, "SIM-accept", "accept")
+        assert fresh["outcome"] == "accepted" and fresh["snapshot"]["activeTicket"]["etaMin"] == 19
+    exported = audit(client, "SIM-accept")
+    assert [(item["rev"], item["status"]) for item in exported["vendorOffers"]] == [(1, "superseded"), (2, "accepted")]
+    assert exported["vendorOffers"][1]["repliedAt"].endswith("Z")
+    assert "replyCode" not in exported["vendorOffers"][0]
+    assert offer["replyCode"] not in json.dumps(exported["vendorMessages"])
+    assert [item.get("outcome") for item in exported["vendorLedger"] if item["type"] == "vendor_reply"] == [
+        "accepted", "superseded", "accepted"]
+
+
+def test_a_decline_cascades_and_then_reaches_a_supervisor(client):
+    with demo_call(client, "SIM-decline", "SIM-DECLINE") as ws:
+        verify(ws)
+        dispatch(ws, DEMO["report"]["text"])
+        declined = vendor(client, "SIM-decline", "decline")["snapshot"]
+        ticket = declined["activeTicket"]
+        assert (ticket["rev"], ticket["vendorId"], ticket["vendorStatus"]) == (2, "VND-PRAIRIE", "awaiting_acceptance")
+        assert ticket["declinedVendorIds"] == ["VND-MILLER"]
+        assert [offer["status"] for offer in declined["vendorOffers"]] == ["declined", "awaiting_acceptance"]
+        assert "Miller already declined this job." == dispatch(ws, "Send Miller anyway")
+        vendor(client, "SIM-decline", "decline")
+        assert "declined and no other vendor qualifies" in speech(ws)
+        assert ws.receive_json()["type"] == "end"
+        snapshot = state(client, "SIM-decline")
+    assert snapshot["handoffPacket"]["reason"] == "Every qualified vendor declined"
+    assert snapshot["activeTicket"]["vendorStatus"] == "declined"
+
+
+def test_a_cold_chain_decline_never_falls_back_to_an_uncertified_vendor(client):
+    with reefer_call(client, session="SIM-only", sid="SIM-ONLY", language="en-US") as ws:
+        keypad(ws, "7390")
+        speech(ws)
+        dispatch(ws, "Reefer and a flat tire at milepost 184, 42 degrees")
+        vendor(client, "SIM-only", "decline")
+        assert "supervisor" in speech(ws)
+        assert ws.receive_json()["type"] == "end"
+        snapshot = state(client, "SIM-only")
+    assert snapshot["activeTicket"]["vendorId"] == "VND-THERMOKING" and snapshot["activeTicket"]["rev"] == 1
+    assert "Cold-chain breach" in snapshot["handoffPacket"]["reason"]
+    assert [offer["vendorId"] for offer in snapshot["vendorOffers"]] == ["VND-THERMOKING"]
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ("ACCEPT", ("accept", None, None, None)),
+    ("accept 22", ("accept", 22, None, None)),
+    ("ACCEPT ETA 22m", ("accept", 22, None, None)),
+    ("Accept, eta: 1 hr.", ("accept", 60, None, None)),
+    ("ACCEPT KMTQ 35 mins", ("accept", 35, None, "KMTQ")),
+    ("ACCEPT R2 DSP-8421 18", ("accept", 18, 2, None)),
+    ("ACCEPT 1:30", ("accept", None, None, None)),
+    ("decline KMTQ", ("decline", None, None, "KMTQ")),
+])
+def test_vendor_reply_parsing(body, expected):
+    reply = parse_reply(body)
+    assert (reply.decision, reply.eta_min, reply.rev, reply.code) == expected
+
+
+@pytest.mark.parametrize("body", ["", "Yes", "on my way", "UNACCEPTABLE", "22"])
+def test_vendor_reply_parsing_ignores_other_texts(body):
+    assert parse_reply(body) is None
+
+
+def test_only_the_registered_vendor_phone_can_answer_by_text(client, monkeypatch):
+    monkeypatch.setenv("VENDOR_SMS_NUMBER", VENDOR)
+    with call(client) as ws:
+        verify(ws)
+        dispatch(ws)
+        snapshot = state(client)
+        assert snapshot["vendorPhoneRegistered"] and snapshot["vendorOffers"][0]["replyCode"] is None
+        assert "not registered" in texted(client, "ACCEPT", sender="+13085550999")
+        assert state(client)["activeTicket"]["vendorStatus"] == "awaiting_acceptance"
+        assert texted(client, "ACCEPT ETA 22m") == "Confirmed: DSP-8421 Rev 1 accepted, ETA 22 min."
+        assert state(client)["activeTicket"]["etaMin"] == 22
+        assert texted(client, "ACCEPT") == "DSP-8421 Rev 1 was already accepted."
+        # The simulator button never answers for a live call.
+        assert client.post("/api/session/test/vendor-reply", json={"decision": "accept"}).status_code == 403
+
+
+def test_a_decline_never_cuts_off_a_redialed_unverified_caller(client, monkeypatch):
+    monkeypatch.setenv("VENDOR_SMS_NUMBER", VENDOR)
+    with call(client, sid="CA-first", session="first") as ws:
+        verify(ws)
+        dispatch(ws, DEMO["report"]["text"])
+        # Prairie Rapid is the only other tire vendor, and it declines too.
+        texted(client, "DECLINE")
+    with call(client, sid="CA-again", session="again") as ws:
+        texted(client, "DECLINE")
+        assert "PIN" in dispatch(ws, "Hello, it is me again")
+        assert state(client, "again")["active"] and state(client, "again")["handoffPacket"] is None
+    assert "escalate_warm_handoff" in [
+        tool["name"] for tool in state(client, "first")["toolCalls"]]
+
+
+def test_a_bare_reply_ignores_offers_left_unanswered_for_hours(client, db_path, monkeypatch):
+    monkeypatch.setenv("VENDOR_SMS_NUMBER", VENDOR)
+    with call(client, sid="CA-old", session="old") as ws:
+        verify(ws)
+        dispatch(ws)
+    with Database(db_path).connection(write=True) as conn:
+        conn.execute("UPDATE vendor_offers SET offered_at = offered_at - 86400")
+    with call(client, sid="CA-new", session="new", number=OTHER) as ws:
+        verify(ws, "My PIN is 7390")
+        dispatch(ws, "Reefer alarm at milepost 184 westbound")
+        assert texted(client, "ACCEPT").startswith("Confirmed: DSP-8422 Rev 1 accepted")
+
+
+def test_an_unregistered_phone_needs_the_offer_code(client):
+    with call(client) as ws:
+        verify(ws)
+        dispatch(ws)
+        code = state(client)["vendorOffers"][0]["replyCode"]
+        assert "No job matches" in texted(client, "ACCEPT 22")
+        assert state(client)["activeTicket"]["vendorStatus"] == "awaiting_acceptance"
+        assert texted(client, f"accept {code.lower()} 22") == "Confirmed: DSP-8421 Rev 1 accepted, ETA 22 min."
+        assert texted(client, f"DECLINE {code}") == "DSP-8421 Rev 1 was already accepted."
+        assert state(client)["activeTicket"]["vendorStatus"] == "accepted"
+
+
+def test_code_guessing_from_one_phone_is_limited(client):
+    replies = [texted(client, "ACCEPT BBBB", sender="+13085550777") for _ in range(31)]
+    assert "No job matches" in replies[29] and replies[30].startswith("Too many replies")
+
+
+# v2.6: "Watch Live Calls" follows phone calls, never the simulator or a browser call.
+
+
+def test_watch_live_calls_follows_only_phone_calls(client, monkeypatch):
+    call_sid = "CA" + "5e" * 16
+    with client.websocket_connect("/ws/live") as watcher:
+        assert watcher.receive_json() == {"type": "live", "snapshot": None, "caller": None}
+        with demo_call(client, "SIM-quiet", "SIM-QUIET") as ws:
+            verify(ws)
+        with call(client, sid=call_sid, session="pstn") as ws:
+            message = watcher.receive_json()
+            assert message["caller"] == "•••• 0123" and message["snapshot"]["sessionId"].startswith("LIVE-")
+            with call(client, sid="CA-web", session="web", number="client:yardline-web"):
+                pass
+            verify(ws)
+            while not (message := watcher.receive_json())["snapshot"]["state"]["verified"]:
+                assert message["caller"] == "•••• 0123"
+            assert call_sid not in json.dumps(message)
+            live_id = message["snapshot"]["sessionId"]
+            assert state(client, live_id)["active"]
+            operator_reset(client, monkeypatch, live_id)
+        while (message := watcher.receive_json())["snapshot"] is not None:
+            pass
+
+
+def test_watch_live_calls_needs_the_console_key_when_set(client, monkeypatch):
+    monkeypatch.setenv("CONSOLE_API_KEY", "test-console")
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect("/ws/live"):
+        pytest.fail("Live feed opened without the key")
+    with client.websocket_connect("/ws/live", subprotocols=["yardline", "auth.test-console"]) as watcher:
+        assert watcher.receive_json()["snapshot"] is None

@@ -195,8 +195,8 @@ describe('shift selection and ?demo=2', () => {
 const REPLIES = {
   greeting: 'Central de flota Yardline. Diga o marque su PIN de cuatro dígitos, o dígame si es una emergencia.',
   verified: 'Unidad 205 verificada. La telemetría marca una alarma del refrigerador a 38 grados. ¿Qué pasó y en qué milla está?',
-  rev1: 'Reporte DSP-8421, revisión 1. Sandhills Road & Tire, llegada estimada en 23 minutos a I-80, milla 184 WB. La tarjeta está en la consola.',
-  rev2: 'Me interrumpió. Ajusto el reporte. La carga llegó a 42 grados y el límite es 40. Envío un técnico certificado. Reporte DSP-8421, revisión 2. Platte Valley ThermoKing Mobile, llegada estimada en 31 minutos a I-80, milla 184 WB. La tarjeta está en la consola.',
+  rev1: 'Alarma del refrigerador activa: envío un técnico certificado. Reporte DSP-8421, revisión 1. Platte Valley ThermoKing Mobile, llegada estimada en 31 minutos a I-80, milla 184 WB, pendiente de su confirmación. La tarjeta está en la consola.',
+  rev2: 'Me interrumpió. Ajusto el reporte. La carga llegó a 42 grados y el límite es 40. Reporte DSP-8421, revisión 2. Platte Valley ThermoKing Mobile, llegada estimada en 31 minutos a I-80, milla 184 WB, pendiente de nueva confirmación. Falta otra unidad para la llanta, aún sin reservar. La tarjeta está en la consola.',
   notice: 'Voy a pasar el reporte al supervisor.',
 };
 
@@ -290,6 +290,7 @@ describe('Unit 205 guided replay', () => {
       verified: () => state.verified,
       ticketRev: () => state.rev,
       handedOff: () => state.handedOff,
+      vendorReply: async () => true,
       show: () => undefined,
       step: () => undefined,
     };
@@ -308,7 +309,8 @@ describe('Unit 205 guided replay', () => {
       prompt(REEFER_DEMO_SCRIPT.report),
       {
         type: 'interrupt',
-        utteranceUntilInterrupt: 'Reporte DSP-8421, revisión 1. Sandhills Road & Tire,',
+        utteranceUntilInterrupt:
+          'Alarma del refrigerador activa: envío un técnico certificado. Reporte DSP-8421, revisión 1. Platte Valley ThermoKing Mobile,',
         durationUntilInterruptMs: expect.any(Number),
       },
       prompt(REEFER_DEMO_SCRIPT.correction),
@@ -348,7 +350,7 @@ describe('dispatch workflow steps', () => {
   const none = { verified: false, located: false, vendorLocked: false, whispered: false };
 
   it('walks verify, locate, lock, then whisper', () => {
-    expect(workflowSteps(none).map((s) => s.label)).toEqual(['Verify PIN', 'Locate milepost', 'Lock vendor', 'Dispatch & whisper']);
+    expect(workflowSteps(none).map((s) => s.label)).toEqual(['Verify PIN', 'Locate milepost', 'Vendor accepts', 'Dispatch & whisper']);
     expect(states(none)).toEqual(['now', 'next', 'next', 'next']);
     expect(states({ ...none, verified: true })).toEqual(['done', 'now', 'next', 'next']);
     expect(states({ ...none, verified: true, located: true })).toEqual(['done', 'done', 'now', 'next']);

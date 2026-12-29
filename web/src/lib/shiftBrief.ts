@@ -22,6 +22,10 @@ export interface ShiftDispatch {
   reeferTempF: number | null;
   vendorName: string;
   certifiedTech: boolean;
+  /** `awaiting_acceptance`, `accepted` or `declined`; absent on tickets booked before it was tracked. */
+  vendorStatus?: string | null;
+  /** Faults that need a second unit, which is not booked. */
+  secondaryServices?: string[];
   etaMin: number;
   slaMinutes: number;
   /** Negative when the vendor is due after the deadline. */
@@ -101,6 +105,12 @@ export function milepostTrail(mileposts: number[], direction: string): string {
   return `${mileposts.map((mp) => `MP ${mp}`).join(' → ')} ${direction}`;
 }
 
+export const VENDOR_STATUS_LABEL: Record<string, string> = {
+  awaiting_acceptance: 'awaiting acceptance',
+  accepted: 'accepted',
+  declined: 'declined',
+};
+
 export function marginText(marginMin: number, slaMinutes: number): string {
   return marginMin >= 0
     ? `${marginMin} min inside the ${slaMinutes}-min SLA`
@@ -116,7 +126,7 @@ const INVISIBLE = /(?![\t\n\v\f\r])[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}
 const ODD_SPACE = /[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g;
 /* Each SPLIT_ pattern is used on text with its invisible characters taken out. That can glue a word, or a
    second number, onto a match, so none of them lets a neighboring letter excuse it. */
-const CREDENTIAL_SHAPES = String.raw`(?:(AC|SK)(?=[A-Za-z]{0,64}[0-9])[A-Za-z0-9]{16,}|(sk-)[A-Za-z0-9_-]{8,}|(AIza)[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{4,1024})`;
+const CREDENTIAL_SHAPES = String.raw`(?:(AC|SK|CA)(?=[A-Za-z]{0,64}[0-9])[A-Za-z0-9]{16,}|(sk-)[A-Za-z0-9_-]{8,}|(AIza)[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{4,1024})`;
 const SPLIT_CREDENTIAL = new RegExp(CREDENTIAL_SHAPES, 'g');
 const CREDENTIAL = new RegExp(`(?<![A-Za-z0-9])${CREDENTIAL_SHAPES}`, 'g');
 const SPLIT_BEARER = /(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
@@ -202,6 +212,14 @@ function followUps({ incidents, totals }: ShiftSummary): string[] {
       lines.push(`- ${unit}: ${md(vendorName)} is booked but ${why}${value}.`);
     }
     if (incident.status === 'escalated') lines.push(`- ${unit}: no vendor is booked.`);
+    const { dispatch } = incident;
+    if (dispatch?.vendorStatus && dispatch.vendorStatus !== 'accepted') {
+      const state = dispatch.vendorStatus === 'declined' ? 'has declined' : 'has not accepted yet';
+      lines.push(`- ${unit}: ${md(dispatch.vendorName)} ${state}.`);
+    }
+    if (dispatch?.secondaryServices?.length) {
+      lines.push(`- ${unit}: a second unit for the ${md(dispatch.secondaryServices.join(' and '))} is not booked.`);
+    }
     if (incident.live) lines.push(`- ${unit}: a call was still on the line when this brief was made.`);
   }
   if (totals.unverifiedEscalations) {
@@ -224,6 +242,7 @@ function incidentSection(incident: ShiftIncident): string[] {
       `- Fault: ${md(sentence(d.fault))}${temp}`,
       `- Vendor: ${md(d.vendorName)} · ETA ${d.etaMin} min · ${marginText(d.slaMarginMin, d.slaMinutes)}`,
     );
+    if (d.vendorStatus) lines.push(`- Vendor acceptance: ${md(VENDOR_STATUS_LABEL[d.vendorStatus] ?? d.vendorStatus)}`);
   }
   const outcome = !d || d.risk === 'detention' ? '' : d.valueAtRiskUsd ? ' · **at risk**' : ' · protected';
   const risk = d ? ` · ${d.risk} risk` : '';

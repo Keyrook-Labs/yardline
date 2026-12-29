@@ -2,6 +2,7 @@
 
 import hmac
 import json
+import os
 import re
 import time
 import unicodedata
@@ -11,6 +12,7 @@ from twilio.base.exceptions import TwilioException
 from requests import RequestException
 
 from .db import elapsed_ms, encode
+from .redaction import INVISIBLE, ODD_SPACE, mask, mask_credentials
 from .twilio_security import twilio_client, valid_e164
 
 UNITS = {
@@ -111,6 +113,23 @@ def cold_chain_breach(temp_f):
     return temp_f is not None and temp_f >= REEFER_LIMIT_F
 
 
+def eligible_vendors(ranked, *, cold_chain, declined=()):
+    """Who may be booked, best first, out of find_nearest_vendors(milepost, issue) rows.
+
+    A cold-chain dispatch never fails open: a certified reefer technician or nobody, even when an
+    uncertified vendor would cover every fault. Faults the technician cannot fix go to a second unit.
+    """
+    rows = [vendor for vendor in ranked if vendor["vendorId"] not in declined]
+    if cold_chain:
+        return [vendor for vendor in rows if REEFER_SPECIALIST in vendor["services"]]
+    return [vendor for vendor in rows if vendor["fullMatch"]]
+
+
+def uncovered_services(issue_type, vendor_id):
+    """The faults the booked vendor cannot fix."""
+    return sorted(set(issue_type.split("_and_")) - set(VENDORS[vendor_id]["services"]))
+
+
 def merge_issues(*issues):
     parts = {part for issue in issues if issue for part in issue.split("_and_")}
     return "_and_".join(sorted(parts)) or None
@@ -123,15 +142,46 @@ def normalize(text):
     )
 
 
+SPOKEN_DIGITS = (
+    "zero oh cero", "one uno", "two dos", "three tres", "four cuatro", "five cinco",
+    "six seis", "seven siete", "eight ocho", "nine nueve",
+)
+DIGITS = {word: str(digit) for digit, names in enumerate(SPOKEN_DIGITS) for word in names.split()}
+DIGIT_PHRASE = re.compile(r"\b(" + "|".join(DIGITS) + r")\b")
+
 LICENSE_FIELD = re.compile(r"\b(?:CDL|licen[cs]e|licencia|permiso de conducir)\b", re.I)
+LICENSE_TAIL = re.compile(f"(?:{LICENSE_FIELD.pattern}).*", re.I | re.S)
+# Numbers are bounded by digits only, so a word welded onto one cannot excuse it.
+NUMBER_RULES = (
+    (re.compile(r"(?<!\d)\+?\d(?:[ ().-]*\+?\d){6,}(?!\d)"), "[redacted]"),
+    (re.compile(r"(?<!DSP-)(?<!\d)\d{4}(?!\d)"), "[redacted]"),
+    (re.compile(r"(?<!\d)(?:\d[ -]+){3}\d(?!\d)"), "[redacted]"),
+)
+_WORD = "(?:" + "|".join(DIGITS) + ")"
+# Whatever follows "my PIN is" is PIN material, even a partial entry. Group 1 is the lead-in.
+PIN_MENTION = re.compile(
+    r"(?<![A-Za-z])((?:pin|clave|c[oó]digo)(?:\s+(?:number|n[uú]mero))?(?:\s+(?:is|es))?[\s:#=,-]*)"
+    rf"(?:\d|{_WORD}\b)(?:[ .-]*(?:\d|{_WORD}\b)|,\s*(?:\d(?!\d)|{_WORD}\b))*", re.I,
+)
+# What a caller says, on top of the number rules: four spoken digits, and a named PIN.
+SPEECH_RULES = (
+    (re.compile(rf"\b(?:{_WORD}[ ,.-]+){{3}}{_WORD}\b", re.I), "[redacted]"),
+    (PIN_MENTION, r"\1[redacted]"),
+)
+
+
+def _scrub(text, rules):
+    """Masks SIDs, keys and `rules` across invisible characters, then drops those characters."""
+    text = mask_credentials(ODD_SPACE.sub(" ", text))
+    # License/CDL fields are never forwarded, even when their formatting is ambiguous.
+    text = mask(LICENSE_TAIL, "", text)
+    for pattern, replace in rules:
+        text = mask(pattern, replace, text)
+    return INVISIBLE.sub("", text)
 
 
 def redact(text):
-    # License/CDL fields are never forwarded, even when their formatting is ambiguous.
-    text = LICENSE_FIELD.split(text, maxsplit=1)[0]
-    text = re.sub(r"(?<!\w)(?:\+?\d[ ().-]*){7,}\d?(?!\w)", "[redacted]", text)
-    text = re.sub(r"(?<!DSP-)(?<!\d)\d{4}(?!\d)", "[redacted]", text)
-    return re.sub(r"(?<!\d)(?:\d[ -]+){3}\d(?!\d)", "[redacted]", text)
+    return _scrub(text, NUMBER_RULES)
 
 
 def whisper_briefing(summary):
@@ -143,13 +193,7 @@ def whisper_briefing(summary):
 
 def protect_transcript(text):
     """A separate store policy keeps recognized spoken PIN phrases out of logs."""
-    text = redact(text)
-    return re.sub(
-        r"\b(?:(?:zero|oh|one|two|three|four|five|six|seven|eight|nine|cero|uno|dos|tres|cuatro|"
-        r"cinco|seis|siete|ocho|nueve)[ ,.-]+){3}(?:zero|oh|one|two|three|four|five|six|seven|eight|"
-        r"nine|cero|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)\b",
-        "[redacted]", text, flags=re.I,
-    )
+    return _scrub(text, NUMBER_RULES + SPEECH_RULES)
 
 
 def verify_driver(pin, unit_hint=None):
@@ -202,7 +246,7 @@ def fleet_shifts():
 
 
 def create_or_update_dispatch(db, caller_hash, unit_id, milepost, direction, issue_type, vendor_id, priority,
-                              *, reefer_temp=None):
+                              *, reefer_temp=None, reefer_alarm=False):
     start = time.perf_counter()
     vendor = VENDORS[vendor_id]
     fields = {
@@ -210,6 +254,8 @@ def create_or_update_dispatch(db, caller_hash, unit_id, milepost, direction, iss
         "direction": direction, "issueType": issue_type, "vendorId": vendor_id,
         "vendorName": vendor["name"], "priority": priority,
         "etaMin": vendor["baseEtaMin"] + round(abs(vendor["milepost"] - milepost) * 1.4),
+        # Faults this vendor cannot fix. A second unit is needed for them; none is booked here.
+        "secondaryServices": uncovered_services(issue_type, vendor_id),
     }
     changes = []
     with db.connection(write=True) as conn:
@@ -228,6 +274,10 @@ def create_or_update_dispatch(db, caller_hash, unit_id, milepost, direction, iss
                     changes.append(f"vendor: {VENDOR_LABELS[previous[key]]} -> {VENDOR_LABELS[vendor_id]}")
                 else:
                     changes.append(f"{key}: {previous[key]} -> {fields[key]}")
+            flagged = previous.get("secondaryServices", [])
+            if flagged != fields["secondaryServices"]:
+                changes.append(f"secondUnit: {' + '.join(flagged) or 'none'} -> "
+                               f"{' + '.join(fields['secondaryServices']) or 'none'}")
             before = previous.get("reeferTempF")
             if reefer_temp is not None and reefer_temp != before:
                 arrow = "" if before is None else f"{format_temp(before)} -> "
@@ -250,9 +300,14 @@ def create_or_update_dispatch(db, caller_hash, unit_id, milepost, direction, iss
             "ticketId": ticket_id, "rev": rev, **fields, "poNumber": order,
             "slaMinutes": UNITS[unit_id]["slaMinutes"],
             "openedAt": (same_unit and previous.get("openedAt")) or now, "dispatchedAt": now,
+            # A booking is an offer until this vendor accepts this revision.
+            "vendorStatus": "awaiting_acceptance", "quotedEtaMin": fields["etaMin"],
+            "declinedVendorIds": previous.get("declinedVendorIds", []) if same_unit else [],
         }
         if reefer_temp is not None:
             ticket["reeferTempF"] = reefer_temp
+        if reefer_alarm:
+            ticket["reeferAlarm"] = True
         conn.execute(
             "INSERT INTO tickets(caller_hash, ticket_id, rev, data_json) VALUES (?, ?, ?, ?)"
             " ON CONFLICT(caller_hash) DO UPDATE SET rev=excluded.rev, data_json=excluded.data_json,"
@@ -265,21 +320,36 @@ def create_or_update_dispatch(db, caller_hash, unit_id, milepost, direction, iss
     return {**ticket, "changes": changes, "changed": True, "latencyMs": elapsed_ms(start)}
 
 
-def send_sms_dispatch_card(db, caller_hash, ticket, to_number=None):
-    start = time.perf_counter()
+# Texts live in two tables: the driver's dispatch card per revision, and everything that follows it.
+SMS_TABLES = {"card": "sms_log", "notice": "sms_notices"}
+
+
+def sms_card_body(ticket):
     fault = ticket["issueType"].replace("_", " ")
     if ticket.get("reeferTempF") is not None:
         # "F" without a degree sign keeps the message in the GSM-7 character set.
         fault += f" (cargo {ticket['reeferTempF']:+d}F)"
-    body = (
+    second = ""
+    if ticket.get("secondaryServices"):
+        second = f" | 2nd unit still needed: {' '.join(ticket['secondaryServices'])}"
+    return (
         f"YARDLINE {ticket['ticketId']} Rev {ticket['rev']} | {ticket['unitId']} | "
         f"{ticket['corridor']} MP {ticket['milepost']} {ticket['direction']} | "
         f"{fault} | {ticket['vendorName']} | "
-        f"ETA {ticket['etaMin']} min | {ticket['priority']}"
+        f"ETA {ticket['etaMin']} min | {ticket['priority']} | Awaiting vendor accept{second}"
     )
-    client, sender = twilio_client()
-    live = bool(client and valid_e164(to_number))
-    status = "sending" if live else "simulated_sms"
+
+
+def _queued_status(to_number):
+    client, _ = twilio_client()
+    return "sending" if client and valid_e164(to_number) else "simulated_sms"
+
+
+def queue_sms_card(db, caller_hash, ticket, to_number=None):
+    """Records the revision's dispatch card without waiting on Twilio. A revision gets one card."""
+    start = time.perf_counter()
+    body = sms_card_body(ticket)
+    status = _queued_status(to_number)
     with db.connection(write=True) as conn:
         inserted = conn.execute(
             "INSERT OR IGNORE INTO sms_log(caller_hash, ticket_id, rev, body, status) VALUES (?, ?, ?, ?, ?)",
@@ -289,20 +359,60 @@ def send_sms_dispatch_card(db, caller_hash, ticket, to_number=None):
             existing = conn.execute(
                 "SELECT body, status FROM sms_log WHERE ticket_id=? AND rev=?", (ticket["ticketId"], ticket["rev"]),
             ).fetchone()
-            return {"body": existing["body"], "status": existing["status"], "latencyMs": elapsed_ms(start)}
-        row_id = inserted.lastrowid
-    if live:
-        try:
-            client.messages.create(to=to_number, from_=sender, body=body)
-            status = "sent"
-        except (TwilioException, RequestException):
-            status = "sms_failed"
-        with db.connection(write=True) as conn:
-            conn.execute(
-                "UPDATE sms_log SET status=? WHERE id=? AND ticket_id=? AND rev=?",
-                (status, row_id, ticket["ticketId"], ticket["rev"]),
-            )
-    return {"body": body, "status": status, "latencyMs": elapsed_ms(start)}
+            return {"table": "card", "rowId": None, "body": existing["body"], "status": existing["status"],
+                    "latencyMs": elapsed_ms(start)}
+    return {"table": "card", "rowId": inserted.lastrowid, "body": body, "status": status,
+            "latencyMs": elapsed_ms(start)}
+
+
+def queue_sms_notice(db, caller_hash, ticket_id, rev, audience, kind, body, to_number=None):
+    """A follow-up text, recorded once per revision, audience and kind. Returns None for a repeat."""
+    start = time.perf_counter()
+    status = _queued_status(to_number)
+    with db.connection(write=True) as conn:
+        inserted = conn.execute(
+            "INSERT OR IGNORE INTO sms_notices(caller_hash, ticket_id, rev, audience, kind, body, status)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)", (caller_hash, ticket_id, rev, audience, kind, body, status),
+        )
+    if not inserted.rowcount:
+        return None
+    return {"table": "notice", "rowId": inserted.lastrowid, "body": body, "status": status,
+            "latencyMs": elapsed_ms(start)}
+
+
+def record_sms_status(db, table, row_id, status):
+    """Delivery reports can arrive out of order, so a final state is never overwritten."""
+    with db.connection(write=True) as conn:
+        conn.execute(
+            f"UPDATE {SMS_TABLES[table]} SET status=? WHERE id=? AND status NOT IN ('delivered', 'sms_failed')",
+            (status, row_id),
+        )
+
+
+def deliver_sms(db, card, to_number):
+    """Blocking. Sends a queued text and records whether Twilio took it."""
+    if card["status"] != "sending" or card["rowId"] is None:
+        return card
+    start = time.perf_counter()
+    client, sender = twilio_client()
+    message = {"to": to_number, "from_": sender, "body": card["body"]}
+    base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if base:
+        # Twilio reports delivery here. Without a public URL a text can only be known as "sent".
+        message["status_callback"] = f"{base}/twilio/sms-status?kind={card['table']}&id={card['rowId']}"
+    try:
+        client.messages.create(**message)
+        status = "sent"
+    except (TwilioException, RequestException):
+        status = "sms_failed"
+    record_sms_status(db, card["table"], card["rowId"], status)
+    return {**card, "status": status, "latencyMs": elapsed_ms(start)}
+
+
+def send_sms_dispatch_card(db, caller_hash, ticket, to_number=None):
+    """Queues and delivers in one blocking call."""
+    card = deliver_sms(db, queue_sms_card(db, caller_hash, ticket, to_number), to_number)
+    return {"body": card["body"], "status": card["status"], "latencyMs": card["latencyMs"]}
 
 
 @dataclass
@@ -325,6 +435,8 @@ class DispatchState:
     verifiedAt: int | None = None
     reeferTempF: int | None = None
     reeferTech: bool = False
+    # From telematics, or the driver saying the reefer alarm is on.
+    reeferAlarm: bool = False
 
 
 def escalate_warm_handoff(ticket, state, reason, severity):
@@ -371,14 +483,6 @@ EMERGENCIES = {
     "Reported injury": r"\b(injur(?:y|ed|ies)|herid[oa]s?)\b",
     "Reported emergency": r"\b(emergency|emergencia)\b",
 }
-SPOKEN_DIGITS = (
-    "zero oh cero", "one uno", "two dos", "three tres", "four cuatro", "five cinco",
-    "six seis", "seven siete", "eight ocho", "nine nueve",
-)
-DIGITS = {word: str(digit) for digit, names in enumerate(SPOKEN_DIGITS) for word in names.split()}
-DIGIT_PHRASE = re.compile(r"\b(" + "|".join(DIGITS) + r")\b")
-
-
 # A reefer reading needs its unit: "+42°F", "42 degrees", "menos 4 grados".
 TEMPERATURE = re.compile(
     r"(?<![\w.])(?:(menos|minus|negative)\s+)?([+-]?[0-9]{1,3})\s*(?:°(?:\s*f\b)?|degrees?\b|grados?\b|fahrenheit\b)"
@@ -422,6 +526,7 @@ class TurnPlan:
     severity: str | None = None
     reefer_temp: int | None = None
     reefer_tech: bool = False
+    reefer_alarm: bool = False
 
 
 def plan_turn(text, state, *, dtmf=None):
@@ -471,4 +576,5 @@ def plan_turn(text, state, *, dtmf=None):
         handoff_reason=reason, severity=severity,
         reefer_temp=readings[-1] if readings and -60 <= readings[-1] <= 150 else None,
         reefer_tech=bool(re.search(REEFER_TECH, normalized)),
+        reefer_alarm="reefer" in found and bool(re.search(r"\b(alarm|alarma)\b", normalized)),
     )
