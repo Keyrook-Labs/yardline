@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { ArrowUp, Check } from 'lucide-react';
+import { ArrowUp, Check, MapPin, PhoneForwarded, ShieldCheck } from 'lucide-react';
 import type { DispatchController, ScenarioCue } from '../useDispatch';
 import { REEFER_CUES, SCENARIO_CUES, SPANISH_CORRECTION_CUE } from '../useDispatch';
 import { RadioHeader } from './RadioHeader';
@@ -46,6 +46,7 @@ export const REEFER_CUE_STEPS: readonly CueStep[] = [
 ];
 
 const CUES_BY_SHIFT: Record<ShiftId, readonly CueStep[]> = { 'UNIT-418': CUE_STEPS, 'UNIT-205': REEFER_CUE_STEPS };
+const CUE_ICONS = [ShieldCheck, MapPin, PhoneForwarded];
 
 function Cues({ ctl }: { ctl: DispatchController }) {
   const [busy, setBusy] = useState(false);
@@ -70,7 +71,7 @@ function Cues({ ctl }: { ctl: DispatchController }) {
         <span className="cue-num">
           <Check size={11} strokeWidth={3} />
         </span>
-        Demo call complete. Reset to replay all three cues.
+        Demo call complete
       </div>
     );
   }
@@ -78,14 +79,12 @@ function Cues({ ctl }: { ctl: DispatchController }) {
     <ol className="cues" aria-label="Demo call cues">
       {cues.map((s, i) => {
         const state = i < next ? 'done' : i === next ? 'now' : 'later';
+        const Icon = state === 'done' ? Check : CUE_ICONS[i];
         return (
           <li key={s.label} className={`cue cue-${state}`}>
-            <button type="button" className="cue-main" onClick={() => void run(s.cue)} disabled={busy} title={s.cue.text}>
-              <span className="cue-num">{state === 'done' ? <Check size={11} strokeWidth={3} /> : i + 1}</span>
-              <span className="cue-copy">
-                <span className="cue-label">{s.label}</span>
-                {state === 'now' && <span className="cue-detail">{s.detail}</span>}
-              </span>
+            <button type="button" className="cue-main" onClick={() => void run(s.cue)} disabled={busy} title={s.detail}>
+              <span className="cue-num"><Icon size={13} aria-hidden="true" /></span>
+              <span className="cue-label">{s.label}</span>
             </button>
             {s.alt && state === 'now' && (
               <button type="button" className="cue-alt" onClick={() => void run(s.alt!.cue)} disabled={busy} title={s.alt.cue.text}>

@@ -1,5 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowDownLeft, ArrowUpRight, Check, Download, KeyRound, Lock, PhoneOutgoing, RefreshCw, ShieldCheck, Unlock, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import {
+  ArrowDownLeft, ArrowUpRight, AudioLines, Check, ChevronDown, CircleAlert, CircleCheck,
+  CircleX, Download, KeyRound, Languages, Lock, PhoneOutgoing, RefreshCw, Scissors,
+  ShieldCheck, Terminal, Unlock, X,
+} from 'lucide-react';
 import type { HealthResponse, LatencyStats, LinkStatus, ProtocolEvent, TranscriptEntry } from '../types';
 import { E164_PATTERN, isValidConsoleKey } from '../relayClient';
 import { fmtClock, fmtMs, prettyJson } from '../format';
@@ -58,16 +62,19 @@ function Telemetry({ latency, events, transcripts }: Pick<Props, 'latency' | 'ev
   return (
     <section className="telemetry" aria-label="Live ConversationRelay telemetry">
       <div className="metric">
+        <AudioLines className="metric-icon" size={16} aria-hidden="true" />
         <span className="metric-label">TTFT</span>
         <span className="mono metric-value">{fmtMs(latency?.lastTtftMs)}</span>
         <span className="mono metric-note">avg {fmtMs(latency?.averageTtftMs)}</span>
       </div>
       <div className="metric">
+        <Scissors className="metric-icon" size={16} aria-hidden="true" />
         <span className="metric-label">Barge-in Rollbacks</span>
         <span className="mono metric-value">{countRollbacks(transcripts)}</span>
         <span className="mono metric-note">unheard tails</span>
       </div>
       <div className="metric">
+        <Languages className="metric-icon" size={16} aria-hidden="true" />
         <span className="metric-label">Language Switches</span>
         <span className="mono metric-value">{switches.count}</span>
         <span className="mono metric-note">{switches.route}</span>
@@ -88,7 +95,7 @@ function AuditExport({ sessionId, onSimulateGlitch, onSimulateSilenceNudge, onSi
   };
   return (
     <section className="drawer-section audit">
-      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+      <div className="audit-actions">
         <button type="button" className="dbtn dbtn-ink audit-btn" onClick={() => void run()} disabled={busy || !sessionId}>
           <Download size={14} /> Export Audit Log (.json)
         </button>
@@ -131,7 +138,7 @@ function AuditExport({ sessionId, onSimulateGlitch, onSimulateSilenceNudge, onSi
       </div>
       <p className={`audit-note${result ? (result.ok ? ' ok' : ' failed') : ''}`} role="status">
         {result?.ok && <Check size={13} strokeWidth={2.6} />}
-        {result ? result.message : 'Frames, tools, revisions, SMS and whisper brief, redacted on the server.'}
+        {result ? result.message : 'Call data redacted on the server'}
       </p>
     </section>
   );
@@ -155,7 +162,7 @@ function ConsoleKeyForm({ consoleKey, setConsoleKey }: Pick<Props, 'consoleKey' 
           className="mono"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
-          placeholder={consoleKey ? '•••••••• stored for this tab' : 'CONSOLE_API_KEY (optional)'}
+          placeholder={consoleKey ? '••••••••' : 'CONSOLE_API_KEY (optional)'}
           aria-label="Operator console key"
           aria-invalid={invalid}
           type="password"
@@ -168,14 +175,66 @@ function ConsoleKeyForm({ consoleKey, setConsoleKey }: Pick<Props, 'consoleKey' 
           Clear
         </button>
       </form>
-      <div className={`mono dial-result${consoleKey ? ' ok-text' : ''}`}>
+      <div className={`mono dial-result${consoleKey && !invalid ? ' ok-text' : ''}`}>
         {invalid
-          ? 'Use letters, digits and - . _ ~ only; the key travels as a WebSocket subprotocol.'
+          ? 'Allowed characters: letters, digits, - . _ ~'
           : consoleKey
-            ? 'Key set. Sent as X-Console-Api-Key on REST and auth.<key> on /ws/console, this tab only.'
-            : 'No key. Needed only when the server sets CONSOLE_API_KEY.'}
+            ? 'Saved for this tab'
+            : 'Required on protected consoles'}
       </div>
     </section>
+  );
+}
+
+function InspectorMeta({ health, latency, sessionId, hmacVerified, consoleStatus, relayStatus }:
+  Pick<Props, 'health' | 'latency' | 'sessionId' | 'hmacVerified' | 'consoleStatus' | 'relayStatus'>) {
+  const signed = health?.signatureEnforced === true;
+  const fields = [
+    ['Session', sessionId],
+    ['Number', health?.phoneNumber || '—'],
+    ['LLM', health?.llmProvider ?? '—'],
+    ['Voice SDK', health?.voiceSdkConfigured ? 'Configured' : 'Off'],
+    ['SMS', health?.smsEnabled ? 'Enabled' : 'Preview only'],
+    ['Sockets', `console ${consoleStatus} · relay ${relayStatus}`],
+    ['Build', health?.version ?? '—'],
+    ['TTFT samples', latency?.samples ?? 0],
+    ['Active calls', health?.activeCalls ?? '—'],
+  ];
+  return (
+    <details className="inspector-meta">
+      <summary>
+        <span className="inspector-meta-label">Session details</span>
+        <HmacBadge verified={hmacVerified} enforced={signed} />
+        <span className="inspector-sockets" title={`Console ${consoleStatus} · Relay ${relayStatus}`}>
+          <span className={`socket-dot ${consoleStatus}`} />
+          <span className={`socket-dot ${relayStatus}`} />
+          <span className="sr-only">Console {consoleStatus} · Relay {relayStatus}</span>
+        </span>
+        <ChevronDown className="detail-chevron" size={14} aria-hidden="true" />
+      </summary>
+      <div className={`security${signed ? ' on' : ''}`}>
+        {signed ? <Lock size={13} aria-hidden="true" /> : <Unlock size={13} aria-hidden="true" />}
+        {signed ? 'X-Twilio-Signature HMAC-SHA1 enforced' : 'Local simulator · unsigned frames'}
+      </div>
+      <dl className="kv">
+        {fields.map(([label, value]) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd>{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  );
+}
+
+function ReadinessCell({ tone, children }: { tone: 'ok' | 'warn' | 'bad'; children: ReactNode }) {
+  const Icon = tone === 'ok' ? CircleCheck : tone === 'warn' ? CircleAlert : CircleX;
+  return (
+    <li className={`is-${tone}`}>
+      <Icon size={14} aria-hidden="true" />
+      <span>{children}</span>
+    </li>
   );
 }
 
@@ -191,6 +250,7 @@ function Frame({ ev }: { ev: ProtocolEvent }) {
         <span className="mono frame-type">{ev.frame_type}</span>
         <span className="mono dim frame-who">{inbound ? 'Twilio → app' : 'App → Twilio'}</span>
         <span className="mono dim frame-time">{fmtClock(ev.created_at)}</span>
+        <ChevronDown className="detail-chevron" size={12} aria-hidden="true" />
       </button>
       {open && <pre className="mono frame-json">{prettyJson({ type: ev.frame_type, ...ev.payload })}</pre>}
     </li>
@@ -240,7 +300,6 @@ export function ProtocolInspector(props: Props) {
     [events],
   );
 
-  const signed = health?.signatureEnforced === true;
   const validTo = E164_PATTERN.test(to.trim());
 
   const dial = async (e: FormEvent) => {
@@ -254,14 +313,11 @@ export function ProtocolInspector(props: Props) {
   return (
     <>
       <div className={`scrim${open ? ' open' : ''}`} onClick={onClose} aria-hidden="true" />
-      <aside className={`drawer${open ? ' open' : ''}`} inert={!open} aria-label="Protocol Inspector">
+      <aside className={`drawer protocol-drawer${open ? ' open' : ''}`} inert={!open} aria-label="Protocol Inspector">
         <header className="drawer-head">
           <div>
             <div className="drawer-kicker">Twilio ConversationRelay</div>
-            <div className="drawer-title-row">
-              <h2>Protocol Inspector</h2>
-              <HmacBadge verified={props.hmacVerified} enforced={signed} />
-            </div>
+            <h2>Protocol Inspector</h2>
           </div>
           <button type="button" className="icon-btn" ref={closeRef} onClick={onClose} aria-label="Close inspector (Esc)">
             <X size={16} />
@@ -270,18 +326,9 @@ export function ProtocolInspector(props: Props) {
 
         <Telemetry latency={latency} events={events} transcripts={props.transcripts} />
 
-        <AuditExport
-          key={props.sessionId}
-          sessionId={props.sessionId}
-          onSimulateGlitch={props.onSimulateGlitch}
-          onSimulateSilenceNudge={props.onSimulateSilenceNudge}
-          onSimulatePartialCaption={props.onSimulatePartialCaption}
-          simulatorOpen={props.relayStatus === 'open'}
-        />
-
         <section className="drawer-section" id="preflight-card" aria-label="Twilio live preflight readiness">
           <div className="preflight-head">
-            <h3 className="drawer-h" style={{ margin: 0 }}>Twilio Preflight (/api/preflight)</h3>
+            <h3 className="drawer-h">Twilio Preflight <span>(/api/preflight)</span></h3>
             <div className="preflight-head-right">
               {preflight && (
                 <span className={`preflight-pill${preflight.liveReady ? ' is-ready' : ' is-demo'}`}>
@@ -295,81 +342,73 @@ export function ProtocolInspector(props: Props) {
           </div>
           {preflight && (
             <ul className="preflight-grid mono">
-              <li className={preflight.checks.twilioWebhookSignature.ready ? 'is-ok' : 'is-warn'}>
+              <ReadinessCell tone={preflight.checks.twilioWebhookSignature.ready ? 'ok' : 'warn'}>
                 HMAC · {preflight.checks.twilioWebhookSignature.enforced ? 'enforced' : 'off (sim)'}
-              </li>
-              <li className={preflight.checks.conversationRelayWss.registered ? 'is-ok' : 'is-bad'}>
+              </ReadinessCell>
+              <ReadinessCell tone={preflight.checks.conversationRelayWss.registered ? 'ok' : 'bad'}>
                 WSS · {preflight.checks.conversationRelayWss.path} {preflight.checks.conversationRelayWss.httpsConfigured ? 'HTTPS' : 'local'}
-              </li>
-              <li className={preflight.checks.sqliteWrite.ready ? 'is-ok' : 'is-bad'}>
+              </ReadinessCell>
+              <ReadinessCell tone={preflight.checks.sqliteWrite.ready ? 'ok' : 'bad'}>
                 SQLite WAL · {preflight.checks.sqliteWrite.ready ? 'ok' : 'failed'}
-              </li>
-              <li className={preflight.checks.llmProvider.ready ? 'is-ok' : 'is-warn'}>
+              </ReadinessCell>
+              <ReadinessCell tone={preflight.checks.llmProvider.ready ? 'ok' : 'warn'}>
                 LLM · {preflight.checks.llmProvider.provider} ({preflight.checks.llmProvider.mode})
-              </li>
-              <li className={preflight.checks.voiceSdkBrowserToken.ready ? 'is-ok' : 'is-warn'}>
+              </ReadinessCell>
+              <ReadinessCell tone={preflight.checks.voiceSdkBrowserToken.ready ? 'ok' : 'warn'}>
                 Voice SDK · {preflight.checks.voiceSdkBrowserToken.configured ? 'ready' : 'off'}
-              </li>
-              <li className={preflight.checks.smsVendorAcceptWebhook.registered ? 'is-ok' : 'is-warn'}>
+              </ReadinessCell>
+              <ReadinessCell tone={preflight.checks.smsVendorAcceptWebhook.registered ? 'ok' : 'warn'}>
                 Vendor SMS · {preflight.checks.smsVendorAcceptWebhook.registered ? 'route ok' : 'missing'}
-              </li>
+              </ReadinessCell>
             </ul>
           )}
         </section>
 
-        <section className="drawer-section">
-          <div className={`security${signed ? ' on' : ''}`}>
-            {signed ? <Lock size={14} /> : <Unlock size={14} />}
-            <div>
-              <div className="security-title">{signed ? 'X-Twilio-Signature HMAC-SHA1 enforced' : 'Local simulator · unsigned frames'}</div>
-              <div className="mono dim">
-                {signed
-                  ? 'Webhook and relay upgrade requests are validated against the account auth token.'
-                  : 'Signature checks are off. /ws/sim takes simulator calls under SIM- IDs only.'}
-              </div>
+        <section className="drawer-section drawer-frames" aria-labelledby="frames-title">
+          <div className="frames-head">
+            <h3 className="drawer-h" id="frames-title"><Terminal size={15} aria-hidden="true" /> Frames</h3>
+            <div className="seg-ctl" role="group" aria-label="Frame direction">
+              {(['all', 'inbound', 'outbound'] as Filter[]).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  aria-pressed={filter === f}
+                  className={filter === f ? 'on' : ''}
+                  onClick={() => setFilter(f)}
+                >
+                  {f === 'all' ? `All ${events.length}` : f === 'inbound' ? `In ${counts.inbound}` : `Out ${counts.outbound}`}
+                </button>
+              ))}
             </div>
           </div>
-          <dl className="kv">
-            <div>
-              <dt>Session</dt>
-              <dd>{props.sessionId}</dd>
-            </div>
-            <div>
-              <dt>Number</dt>
-              <dd>{health?.phoneNumber || '—'}</dd>
-            </div>
-            <div>
-              <dt>LLM</dt>
-              <dd>{health?.llmProvider ?? '—'}</dd>
-            </div>
-            <div>
-              <dt>Voice SDK</dt>
-              <dd>{health?.voiceSdkConfigured ? 'Configured' : 'Off'}</dd>
-            </div>
-            <div>
-              <dt>SMS</dt>
-              <dd>{health?.smsEnabled ? 'Enabled' : 'Preview only'}</dd>
-            </div>
-            <div>
-              <dt>Sockets</dt>
-              <dd>
-                console {props.consoleStatus} · relay {props.relayStatus}
-              </dd>
-            </div>
-            <div>
-              <dt>Build</dt>
-              <dd>{health?.version ?? '—'}</dd>
-            </div>
-            <div>
-              <dt>TTFT samples</dt>
-              <dd>{latency?.samples ?? 0}</dd>
-            </div>
-            <div>
-              <dt>Active calls</dt>
-              <dd>{health?.activeCalls ?? '—'}</dd>
-            </div>
-          </dl>
+          {shown.length === 0 ? (
+            <p className="frames-empty">{events.length ? 'No frames in this direction' : 'Waiting for relay frames'}</p>
+          ) : (
+            <ol className="frames">
+              {shown.map((ev) => (
+                <Frame key={String(ev.id)} ev={ev} />
+              ))}
+            </ol>
+          )}
         </section>
+
+        <InspectorMeta
+          health={health}
+          latency={latency}
+          sessionId={props.sessionId}
+          hmacVerified={props.hmacVerified}
+          consoleStatus={props.consoleStatus}
+          relayStatus={props.relayStatus}
+        />
+
+        <AuditExport
+          key={props.sessionId}
+          sessionId={props.sessionId}
+          onSimulateGlitch={props.onSimulateGlitch}
+          onSimulateSilenceNudge={props.onSimulateSilenceNudge}
+          onSimulatePartialCaption={props.onSimulatePartialCaption}
+          simulatorOpen={props.relayStatus === 'open'}
+        />
 
         <ConsoleKeyForm consoleKey={props.consoleKey} setConsoleKey={props.setConsoleKey} />
 
@@ -402,35 +441,6 @@ export function ProtocolInspector(props: Props) {
             {dialResult && <div className={`mono dial-result${dialResult.ok ? ' ok-text' : ''}`}>{dialResult.message}</div>}
           </section>
         )}
-
-        <section className="drawer-frames">
-          <div className="frames-head">
-            <h3 className="drawer-h">Frames</h3>
-            <div className="seg-ctl" role="tablist">
-              {(['all', 'inbound', 'outbound'] as Filter[]).map((f) => (
-                <button
-                  key={f}
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === f}
-                  className={filter === f ? 'on' : ''}
-                  onClick={() => setFilter(f)}
-                >
-                  {f === 'all' ? `All ${events.length}` : f === 'inbound' ? `In ${counts.inbound}` : `Out ${counts.outbound}`}
-                </button>
-              ))}
-            </div>
-          </div>
-          {shown.length === 0 ? (
-            <p className="empty">setup, prompt, dtmf, interrupt, text, language and end frames are logged here.</p>
-          ) : (
-            <ol className="frames">
-              {shown.map((ev) => (
-                <Frame key={String(ev.id)} ev={ev} />
-              ))}
-            </ol>
-          )}
-        </section>
       </aside>
     </>
   );

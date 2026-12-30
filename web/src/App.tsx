@@ -92,7 +92,6 @@ export function LiveBanner({
           <>
             <strong>{state}</strong>
             {caller && <span className="mono">{caller}</span>}
-            {!active && !moving && <span>Listening for the next one…</span>}
           </>
         ) : (
           <>
@@ -173,7 +172,6 @@ export default function App() {
         <CorridorMap snapshot={snapshot} handoff={ctl.handoff} preview={ctl.preview} watching={ctl.watching} />
         <DispatchDock ctl={ctl} />
 
-        {/* The extra Twilio button takes the room the session ID uses; the Protocol Inspector still shows it. */}
         <nav className={`topbar${twilioReady && !ctl.lineLive ? ' crowded' : ''}`} aria-label="Map controls">
           <span className="topbar-place">
             <svg className="topbar-shield" width="18" height="19" viewBox="0 0 24 25" aria-hidden="true">
@@ -185,10 +183,6 @@ export default function App() {
             <span className="mono">
               MP {segment.startMp}–{segment.endMp}
             </span>
-          </span>
-          <span className="topbar-sep" />
-          <span className="mono topbar-session" title="Console session">
-            {ctl.sessionId}
           </span>
           <span className="topbar-sep" />
           <WatchButton watching={ctl.watching} onWatch={ctl.actions.watchLive} onStop={ctl.actions.stopWatching} />

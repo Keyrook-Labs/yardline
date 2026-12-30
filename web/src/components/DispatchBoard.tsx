@@ -1,11 +1,15 @@
 import type { ReactNode } from 'react';
-import { Check, MessageSquareText, PhoneForwarded, X } from 'lucide-react';
+import {
+  AudioLines, Check, CheckCheck, ChevronDown, CircleAlert, Clock3, History, MapPin, MessageSquareText, PhoneForwarded,
+  Radio, Send, ShieldAlert, Truck, Wrench, X,
+} from 'lucide-react';
 import type {
   DispatchTicket, HandoffPacket, HandoffStatus, SmsRecord, StateSnapshot, TicketRevision, ToolCall, Vendor, VendorOffer,
   VendorStatus,
 } from '../types';
-import { fmtClock } from '../format';
+import { fmtClock, formatReading } from '../format';
 import { coldChainImpact, type ColdChainImpact } from '../lib/impact';
+import { slaClock } from '../lib/workflow';
 import { ImpactStrip } from './ImpactStrip';
 
 /** Splits "field: old -> new" style change strings into diff parts. */
@@ -69,10 +73,10 @@ export function etaChange(calls: Pick<ToolCall, 'name' | 'result'>[]): { from: n
 const DISPATCHED = /dispatch|confirm|en.?route|assigned|booked/i;
 
 /** A booking is an offer until the vendor accepts that revision. */
-export const ACCEPTANCE: Record<VendorStatus, { pill: string; line: string; tone: string }> = {
-  awaiting_acceptance: { pill: 'Awaiting', line: 'Dispatched · Awaiting Vendor Acceptance', tone: 'risk' },
-  accepted: { pill: 'Accepted', line: 'Vendor Accepted · ETA Confirmed', tone: 'ok' },
-  declined: { pill: 'Declined', line: 'Vendor Declined', tone: 'live' },
+export const ACCEPTANCE: Record<VendorStatus, { line: string; tone: string }> = {
+  awaiting_acceptance: { line: 'Dispatched · Awaiting Vendor Acceptance', tone: 'risk' },
+  accepted: { line: 'Vendor Accepted · ETA Confirmed', tone: 'ok' },
+  declined: { line: 'Vendor Declined', tone: 'live' },
 };
 
 /** What became of an earlier revision's offer. */
@@ -105,13 +109,15 @@ export function VendorLoop({
   const mine = offers.filter((o) => o.ticketId === ticket.ticketId);
   const current = mine.find((o) => o.rev === ticket.rev);
   const past = mine.filter((o) => o.rev !== ticket.rev).sort((a, b) => b.rev - a.rev);
+  const previous = past[0];
   const name = (o: VendorOffer) => vendors.find((v) => v.id === o.vendorId)?.shortName ?? o.vendorName;
+  const StatusIcon = ticket.vendorStatus === 'accepted' ? CheckCheck : ticket.vendorStatus === 'declined' ? X : Clock3;
   // A vendor's own estimate usually differs a little from the quote.
   const eta = current ? current.quotedEtaMin + 3 : 0;
   return (
     <div className="loop">
       <p className={`loop-state ${state.tone}`} role="status">
-        <span className="loop-dot" aria-hidden="true" />
+        <StatusIcon size={15} aria-hidden="true" />
         {state.line}
         {current?.repliedAt && (
           <span
@@ -122,11 +128,6 @@ export function VendorLoop({
           </span>
         )}
       </p>
-      {past.map((o) => (
-        <p key={o.rev} className={`loop-past ${o.status}${o.vendorId === ticket.vendorId ? ' same' : ''}`}>
-          <span className="mono">Rev {o.rev}</span> <span className="loop-past-name">{name(o)}</span> · {offerHistory(o)}
-        </p>
-      ))}
       {ticket.vendorStatus === 'awaiting_acceptance' && current && (
         <>
           {onReply && (
@@ -139,25 +140,59 @@ export function VendorLoop({
               </button>
             </div>
           )}
-          <p className="loop-hint">
-            {registeredPhone ? (
-              'Offer texted to the registered vendor phone.'
-            ) : current.replyCode ? (
-              <>
-                Or text <span className="mono">ACCEPT {current.replyCode}</span>
-                {phoneNumber ? (
-                  <>
-                    {' '}
-                    to <span className="mono">{phoneNumber}</span>
-                  </>
-                ) : (
-                  ' to the Yardline number'
-                )}
-              </>
-            ) : null}
-          </p>
+          {(registeredPhone || current.replyCode) && (
+            <p className="loop-hint">
+              <MessageSquareText size={13} aria-hidden="true" />
+              {registeredPhone ? (
+                'Offer texted to the registered vendor phone.'
+              ) : <span>Text <span className="mono">ACCEPT {current.replyCode}</span> to {phoneNumber ?? 'Yardline'}</span>}
+            </p>
+          )}
         </>
       )}
+      {previous && (
+        <details className="loop-history">
+          <summary>
+            <History size={13} aria-hidden="true" />
+            <span>Previous offers</span><span className="mono">{past.length}</span>
+            <span className="loop-history-status mono">
+              Rev {previous.rev} {previous.status === 'superseded' ? 'voided' : offerHistory(previous).toLowerCase()}
+            </span>
+            <ChevronDown className="detail-chevron" size={13} aria-hidden="true" />
+          </summary>
+          {past.map((o) => (
+            <p key={o.rev} className={`loop-past ${o.status}${o.vendorId === ticket.vendorId ? ' same' : ''}`}>
+              <span className="mono">Rev {o.rev}</span> <span className="loop-past-name">{name(o)}</span> · {offerHistory(o)}
+            </p>
+          ))}
+        </details>
+      )}
+    </div>
+  );
+}
+
+function EtaTrack({ ticket }: { ticket: DispatchTicket }) {
+  const { openedAt, slaMinutes, vendorStatus } = ticket;
+  if (slaMinutes === null || openedAt === null || vendorStatus === 'declined') return null;
+  const { dueAt, arrivalAt } = slaClock(ticket, openedAt * 1000, slaMinutes);
+  if (dueAt === null || arrivalAt === null) return null;
+  const late = arrivalAt > dueAt;
+  const scale = Math.max(dueAt, arrivalAt) - openedAt;
+  if (scale <= 0) return null;
+  const position = (seconds: number) => 3 + 114 * Math.max(0, (seconds - openedAt) / scale);
+  const deadline = position(dueAt);
+  const arrival = position(arrivalAt);
+  const quoted = vendorStatus === 'awaiting_acceptance';
+  const label = `${quoted ? 'Quoted' : 'Expected'} arrival ${late ? 'after' : 'within'} the ${slaMinutes}-minute SLA`;
+  return (
+    <div className={`eta-track${late ? ' late' : ''}${quoted ? ' quoted' : ''}`} title={label}>
+      <svg viewBox="0 0 120 12" preserveAspectRatio="none" role="img" aria-label={label}>
+        <path d="M3 6H117" className="eta-track-base" />
+        <path d={`M3 6H${arrival}`} className="eta-track-fill" />
+        <path d={`M${deadline} 1V11`} className="eta-track-deadline" />
+        <path d={`M${arrival} 3V9`} className="eta-track-arrival" />
+      </svg>
+      <span className="mono">{slaMinutes} min SLA</span>
     </div>
   );
 }
@@ -175,7 +210,7 @@ function WorkOrder({
   loop?: ReactNode;
 }) {
   const acceptance = ticket.vendorStatus ? ACCEPTANCE[ticket.vendorStatus] : null;
-  const tone = acceptance?.tone ?? (DISPATCHED.test(ticket.status) ? 'ok' : 'live');
+  const tone = DISPATCHED.test(ticket.status) ? 'ok' : 'live';
   const offered = acceptance !== null && ticket.vendorStatus !== 'accepted';
   const critical = ticket.priority.toUpperCase() === 'CRITICAL';
   return (
@@ -185,10 +220,10 @@ function WorkOrder({
         <span className="mono wo-id">
           {ticket.ticketId} · Rev {ticket.rev}
         </span>
-        <span className={`status ${tone}`}>{acceptance?.pill ?? sentence(ticket.status)}</span>
+        {!acceptance && <span className={`status ${tone}`}>{sentence(ticket.status)}</span>}
       </div>
-      {loop}
       <div className="wo-vendor">
+        <span className="wo-vendor-icon"><Wrench size={17} aria-hidden="true" /></span>
         <div className="wo-vendor-copy">
           <span className="label">{offered ? 'Offered to' : 'Booked vendor'}</span>
           <span className="wo-vendor-name">{ticket.vendorName}</span>
@@ -199,33 +234,34 @@ function WorkOrder({
             {ticket.vendorStatus === 'accepted' ? 'min confirmed' : offered ? 'min quoted' : 'min ETA'}
           </span>
         </div>
+        <EtaTrack ticket={ticket} />
       </div>
+      {loop}
       {ticket.secondaryServices.length > 0 && (
         <p className="wo-second">
-          Second unit needed for the {ticket.secondaryServices.join(' and ')}. <strong>Not booked yet.</strong>
+          <Truck size={15} aria-hidden="true" />
+          <span>Second unit needed for the {ticket.secondaryServices.join(' and ')}. <strong>Not booked yet.</strong></span>
         </p>
       )}
-      {impact && <ImpactStrip impact={impact} />}
+      {impact && <ImpactStrip impact={impact} compact />}
       {diff ?? (
-      <dl className="facts">
-        <div>
-          <dt>Location</dt>
-          <dd className="mono">
-            I-80 · MP {ticket.milepost} {ticket.direction}
-          </dd>
-        </div>
-        <div>
-          <dt>Fault</dt>
-          <dd>
-            {sentence(ticket.issueType)}
-            {ticket.reeferTempF !== null && ` · ${ticket.reeferTempF > 0 ? '+' : ''}${ticket.reeferTempF}°F`}
-          </dd>
-        </div>
-        <div>
-          <dt>Priority</dt>
-          <dd className={critical ? 'critical' : undefined}>{sentence(ticket.priority)}</dd>
-        </div>
-      </dl>
+        <dl className="facts">
+          <div>
+            <dt><MapPin size={12} aria-hidden="true" /> Location</dt>
+            <dd className="mono">I-80 · MP {ticket.milepost} {ticket.direction}</dd>
+          </div>
+          <div>
+            <dt><Wrench size={12} aria-hidden="true" /> Fault</dt>
+            <dd>
+              {sentence(ticket.issueType)}
+              {ticket.reeferTempF !== null && ` · ${formatReading(ticket.reeferTempF)}`}
+            </dd>
+          </div>
+          <div>
+            <dt><ShieldAlert size={12} aria-hidden="true" /> Priority</dt>
+            <dd className={critical ? 'critical' : undefined}>{sentence(ticket.priority)}</dd>
+          </div>
+        </dl>
       )}
     </section>
   );
@@ -290,23 +326,29 @@ export const SMS_LABEL: Record<string, string> = {
 };
 
 function SmsPreview({ sms, total }: { sms: SmsRecord; total: number }) {
-  const tone = sms.status === 'sms_failed' ? 'failed' : sms.status === 'sending' ? 'pending' : 'ok';
+  const tone = sms.status === 'sms_failed' ? 'failed' : sms.status === 'sending' ? 'pending' : sms.status === 'simulated_sms' ? 'preview' : 'ok';
+  const Icon = sms.status === 'delivered' ? CheckCheck : tone === 'failed' ? CircleAlert : tone === 'pending' ? Clock3 : tone === 'preview' ? MessageSquareText : Send;
   return (
-    <section className="sms">
-      <h3>
-        <MessageSquareText size={14} /> Text to driver
-        <span className="muted">{total > 1 ? `${total} texts` : '1 text'}</span>
-      </h3>
+    <details className="sms">
+      <summary>
+        <MessageSquareText size={15} aria-hidden="true" />
+        <span>Text to driver</span>
+        <span className="sms-count mono" aria-label={`${total} ${total === 1 ? 'text' : 'texts'}`}>{total}</span>
+        <span className={`sms-status ${tone}`}>
+          <Icon size={13} aria-hidden="true" />
+          <span className={tone}>{SMS_LABEL[sms.status] ?? sentence(sms.status)}</span>
+        </span>
+        <ChevronDown className="detail-chevron" size={14} aria-hidden="true" />
+      </summary>
       <div className="phone">
         <div className="bubble">{sms.body}</div>
         <div className="bubble-meta">
-          <span className={tone}>{SMS_LABEL[sms.status] ?? sentence(sms.status)}</span>
           <span className="mono">
             {sms.ticketId} · Rev {sms.rev} · {fmtClock(sms.createdAt)}
           </span>
         </div>
       </div>
-    </section>
+    </details>
   );
 }
 
@@ -332,8 +374,7 @@ export function transferLabel(status: HandoffStatus, severity: string): string {
 function Handoff({ packet, briefing, status }: { packet: HandoffPacket; briefing: boolean; status: HandoffStatus | null }) {
   const connected = status === 'answered' || status === 'completed';
   const failed = status === 'unavailable';
-  const audience =
-    status === 'no_number' ? 'Read to the caller' : status === 'simulated' ? 'What a supervisor would hear' : 'Heard by the supervisor only';
+  const audience = status === 'no_number' ? 'Caller' : status === 'simulated' ? 'Simulator' : 'Supervisor only';
   return (
     <section className="handoff" role="alert">
       <div className="handoff-head">
@@ -342,15 +383,10 @@ function Handoff({ packet, briefing, status }: { packet: HandoffPacket; briefing
         </span>
         <div className="handoff-copy">
           <span className="handoff-title">Supervisor Whisper Brief</span>
-          <span className="handoff-sub">{audience}</span>
+          {packet.reason && <span className="handoff-sub">{packet.reason}</span>}
         </div>
         <span className="sev">{sentence(packet.severity)}</span>
       </div>
-      {packet.summary && (
-        <blockquote className="handoff-summary">
-          {BRIEFING_LEAD} {packet.summary}
-        </blockquote>
-      )}
       <div className="handoff-foot">
         <ol className="handoff-steps">
           <li className={briefing ? 'now' : 'done'}>
@@ -360,13 +396,39 @@ function Handoff({ packet, briefing, status }: { packet: HandoffPacket; briefing
             <span>Warm transfer</span>
           </li>
         </ol>
-        <span className="mono handoff-frame">end · handoffData</span>
       </div>
       {status && (
         <p className={`handoff-state${connected ? ' ok' : failed ? ' failed' : ''}`} role="status">
           {transferLabel(status, packet.severity)}
         </p>
       )}
+      {packet.summary && (
+        <details className="handoff-detail">
+          <summary>
+            <AudioLines size={13} aria-hidden="true" />
+            Brief transcript
+            <span className="handoff-audience">{audience}</span>
+            <ChevronDown className="detail-chevron" size={13} aria-hidden="true" />
+          </summary>
+          <blockquote className="handoff-summary">{BRIEFING_LEAD} {packet.summary}</blockquote>
+        </details>
+      )}
+    </section>
+  );
+}
+
+function DispatchStandby({ title, number }: { title: string; number: string | null }) {
+  return (
+    <section className="empty-card">
+      <div className="standby-signal" aria-hidden="true">
+        <span><Radio size={17} /></span>
+        <span className="standby-track" />
+        <span><Truck size={24} /></span>
+        <span className="standby-track" />
+        <span><Wrench size={17} /></span>
+      </div>
+      <span className="empty-title">{title}</span>
+      {number && <span className="mono empty-number">{number}</span>}
     </section>
   );
 }
@@ -420,29 +482,15 @@ export function DispatchBoard({
         />
       }
     />
-  ) : watching ? (
-    <section className="empty-card">
-      <span className="empty-title">
-        {!snapshot ? 'No phone call yet' : snapshot.active ? 'Phone call on the line' : 'No dispatch on this call'}
-      </span>
-      <p>
-        {!snapshot
-          ? `Call ${phoneNumber ?? 'the Yardline number'} from a phone. The dispatch shows up here as it happens.`
-          : snapshot.active
-            ? 'The work order appears as soon as the driver is verified and reports a fault.'
-            : 'The call ended before a work order was opened.'}
-      </p>
-    </section>
   ) : (
-    <section className="empty-card">
-      <span className="empty-title">No work order yet</span>
-      <p>Yardline opens one as soon as the driver is verified and reports a fault. Run the cues below to play the demo call.</p>
-    </section>
+    <DispatchStandby
+      title={!watching ? 'No work order yet' : !snapshot ? 'No phone call yet' : snapshot.active ? 'Phone call on the line' : 'No dispatch on this call'}
+      number={watching && !snapshot ? phoneNumber : null}
+    />
   );
   return (
     <div className={`board${handoff ? ' pinned' : ''}${impact ? ' has-impact' : ''}`}>
       {handoff ? (
-        // The brief and the work order fill the first screen; the SMS card starts below the fold.
         <div className="board-lead">
           <Handoff packet={handoff} briefing={briefing} status={snapshot?.handoffStatus ?? null} />
           {work}

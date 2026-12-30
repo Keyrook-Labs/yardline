@@ -1,3 +1,4 @@
+import { AudioLines, ChevronDown } from 'lucide-react';
 import type { VoiceTelemetry } from '../types';
 import { percentilePair, VOICE_METRICS } from '../lib/telemetry';
 
@@ -14,11 +15,13 @@ export function VoiceTelemetryStrip({ telemetry }: { telemetry: VoiceTelemetry |
   const checkIns = telemetry?.silenceRepromptCount ?? 0;
 
   return (
-    <section className="voice-telemetry" aria-labelledby="voice-telemetry-title">
-      <div className="voice-telemetry-head">
-        <h2 id="voice-telemetry-title">Voice Latency &amp; Barge-In Telemetry</h2>
-        {source && <span>{source}</span>}
-      </div>
+    <details className="voice-telemetry" aria-labelledby="voice-telemetry-title">
+      <summary className="voice-telemetry-head">
+        <AudioLines size={15} aria-hidden="true" />
+        <span id="voice-telemetry-title">Voice Latency &amp; Barge-In Telemetry</span>
+        {turn?.speechEndToFirstTokenMs != null && <span className="voice-quick mono">TTFT {turn.speechEndToFirstTokenMs} ms</span>}
+        <ChevronDown className="detail-chevron" size={13} aria-hidden="true" />
+      </summary>
       <div className="voice-waterfall" aria-hidden="true">
         <div className="voice-lane voice-lane-ttft">
           {turn?.speechEndToFirstTokenMs != null && <i style={segment(0, turn.speechEndToFirstTokenMs)} />}
@@ -46,13 +49,13 @@ export function VoiceTelemetryStrip({ telemetry }: { telemetry: VoiceTelemetry |
         })}
       </dl>
       <div className="voice-telemetry-foot">
-        <span>p50 / p95 · ms</span>
+        <span>{source && `${source} · `}p50 / p95 · ms</span>
         <span>
           Void / re-dispatch {telemetry?.revisionVoidRedispatchCount ?? 0}
           {(telemetry?.errorRecoveryCount ?? 0) > 0 && ` · Error recoveries ${telemetry?.errorRecoveryCount}`}
           {checkIns > 0 && ` · ${checkIns} check-ins`}
         </span>
       </div>
-    </section>
+    </details>
   );
 }

@@ -336,8 +336,9 @@ function offerNotes(snapshot: StateSnapshot | null, ticket: DispatchTicket | nul
   return notes;
 }
 
-export function CorridorMap({ snapshot, handoff, preview = null, watching = false }: Props) {
+export function CorridorMap({ snapshot, handoff, preview: shiftPreview = null, watching = false }: Props) {
   const [ref, size] = useSize<HTMLDivElement>();
+  const preview = watching ? null : shiftPreview;
   const ticket = snapshot?.activeTicket ?? null;
   const unit = snapshot?.unit ?? null;
   const state = snapshot?.state;
@@ -358,7 +359,7 @@ export function CorridorMap({ snapshot, handoff, preview = null, watching = fals
   // A reefer-only fault with a live reading reads better as one phrase than "Reefer · Reefer +42°F".
   const alarm = reading !== null && (issue === null || issue === 'Reefer');
   const sub = handoffActive
-    ? 'Supervisor handoff in progress'
+    ? 'Supervisor handoff'
     : (alarm
         ? REEFER(reading).replace('Reefer', 'Reefer alarm')
         : [issue, reefer !== null ? REEFER(reefer) : null].filter(Boolean).join(' · ')) || 'Location reported';
@@ -531,20 +532,14 @@ export function CorridorMap({ snapshot, handoff, preview = null, watching = fals
           </>
         )}
 
-        {!showUnit && !watching && (
-          <div className="map-hint" style={{ left: (f.x0 + f.x1) / 2, top: f.cy - 150 }}>
-            <span className="map-hint-dot" />
-            {snapshot ? 'No active incident. Answer the line to take a driver call.' : 'Console offline. Waiting for the dispatch server.'}
-          </div>
-        )}
       </div>
 
       <div className="map-legend" aria-hidden="true">
         <span className="lg">
-          <span className="lg-unit" /> Stranded unit
+          <span className="lg-unit" /> Unit
         </span>
         <span className="lg">
-          <span className="lg-vendor" /> Service vendor
+          <span className="lg-vendor" /> Vendor
         </span>
         <span className="lg">
           <span className="lg-route" /> Dispatch route

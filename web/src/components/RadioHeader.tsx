@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
-  ArrowLeft, Bell, BellOff, ChevronDown, KeyRound, Mic, Phone, PhoneOff, Scissors, ShieldCheck, Volume2, VolumeX,
+  ArrowLeft, Bell, BellOff, ChevronDown, KeyRound, Mic, Phone, PhoneOff, Scissors, ShieldCheck, Thermometer, Volume2, VolumeX,
 } from 'lucide-react';
 import type { DispatchController } from '../useDispatch';
 import type { AudioPhase } from '../types';
@@ -80,10 +80,10 @@ function PinDrawer({ ctl }: { ctl: DispatchController }) {
               Locked for {lockLeft} s
             </span>
           ) : ctl.watching ? (
-            <span className="pin-note">{ctl.pinCount ? `${'•'.repeat(ctl.pinCount)} entered` : 'Not verified'}</span>
+            <span className="pin-note">Not verified</span>
           ) : (
             <span className="pin-note">
-              Not verified · demo PIN <span className="mono">{SHIFTS[ctl.shift].pin}</span>
+              Demo PIN <span className="mono">{SHIFTS[ctl.shift].pin}</span>
               {triesLeft < 5 ? ` · ${triesLeft} ${triesLeft === 1 ? 'try' : 'tries'} left` : ''}
             </span>
           )}
@@ -132,13 +132,17 @@ function VerifiedBadge({ ctl }: { ctl: DispatchController }) {
       <div className="verified-copy">
         <span className="verified-name">
           {unit?.driverName ?? state?.driverName ?? 'Driver'} · {unitTitle(unit?.unitId ?? state?.unitId)}
-          {reefer !== null && reefer !== undefined ? ` · Reefer ${formatReading(reefer)}` : ''}
         </span>
         <span className="verified-note">
           PIN verified{unit?.truckModel ? ` · ${unit.truckModel}` : ''}
-          {unit?.slaPriority === 'CRITICAL' ? ' · SLA critical' : ''}
         </span>
       </div>
+      {unit?.slaPriority === 'CRITICAL' && <span className="verified-chip priority" title="SLA critical">Critical</span>}
+      {reefer != null && (
+        <span className="verified-chip mono" title="Reefer temperature">
+          <Thermometer size={13} aria-hidden="true" /> {formatReading(reefer)}
+        </span>
+      )}
     </div>
   );
 }
