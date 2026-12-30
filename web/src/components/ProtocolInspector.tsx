@@ -257,9 +257,10 @@ function Frame({ ev }: { ev: ProtocolEvent }) {
   );
 }
 
-export function ProtocolInspector(props: Props) {
+export function ProtocolInspector(props: Props & { initialHideTokens?: boolean }) {
   const { open, onClose, health, latency, events } = props;
   const [filter, setFilter] = useState<Filter>('all');
+  const [hideTokens, setHideTokens] = useState(Boolean(props.initialHideTokens));
   const [to, setTo] = useState('');
   const [key, setKey] = useState('');
   const [dialResult, setDialResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -288,9 +289,15 @@ export function ProtocolInspector(props: Props) {
   }, [open, props.initialPreflight, loadPreflight]);
 
   const shown = useMemo(() => {
-    const list = filter === 'all' ? events : events.filter((e) => e.direction === filter);
+    const directed = filter === 'all' ? events : events.filter((e) => e.direction === filter);
+    const list = hideTokens ? directed.filter((e) => e.frame_type !== 'text') : directed;
     return [...list].reverse();
-  }, [events, filter]);
+  }, [events, filter, hideTokens]);
+
+  const hiddenTokenCount = useMemo(
+    () => (hideTokens ? events.filter((e) => (filter === 'all' || e.direction === filter) && e.frame_type === 'text').length : 0),
+    [events, filter, hideTokens],
+  );
 
   const counts = useMemo(
     () => ({
@@ -367,22 +374,30 @@ export function ProtocolInspector(props: Props) {
         <section className="drawer-section drawer-frames" aria-labelledby="frames-title">
           <div className="frames-head">
             <h3 className="drawer-h" id="frames-title"><Terminal size={15} aria-hidden="true" /> Frames</h3>
-            <div className="seg-ctl" role="group" aria-label="Frame direction">
-              {(['all', 'inbound', 'outbound'] as Filter[]).map((f) => (
-                <button
-                  key={f}
-                  type="button"
-                  aria-pressed={filter === f}
-                  className={filter === f ? 'on' : ''}
-                  onClick={() => setFilter(f)}
-                >
-                  {f === 'all' ? `All ${events.length}` : f === 'inbound' ? `In ${counts.inbound}` : `Out ${counts.outbound}`}
-                </button>
-              ))}
+            <div className="frames-head-controls">
+              <label className="frame-filter-toggle" title="Hide outbound text token frames to inspect protocol events cleanly">
+                <input type="checkbox" checked={hideTokens} onChange={(e) => setHideTokens(e.target.checked)} />
+                <span>Hide tokens{hiddenTokenCount > 0 ? ` (${hiddenTokenCount})` : ''}</span>
+              </label>
+              <div className="seg-ctl" role="group" aria-label="Frame direction">
+                {(['all', 'inbound', 'outbound'] as Filter[]).map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    aria-pressed={filter === f}
+                    className={filter === f ? 'on' : ''}
+                    onClick={() => setFilter(f)}
+                  >
+                    {f === 'all' ? `All ${events.length}` : f === 'inbound' ? `In ${counts.inbound}` : `Out ${counts.outbound}`}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
           {shown.length === 0 ? (
-            <p className="frames-empty">{events.length ? 'No frames in this direction' : 'Waiting for relay frames'}</p>
+            <p className="frames-empty">
+              {hiddenTokenCount > 0 ? `${hiddenTokenCount} text token frames hidden` : events.length ? 'No frames in this direction' : 'Waiting for relay frames'}
+            </p>
           ) : (
             <ol className="frames">
               {shown.map((ev) => (

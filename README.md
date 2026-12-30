@@ -1,4 +1,4 @@
-# Yardline v2.10.0
+# Yardline v2.11.0
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16181c.svg)](LICENSE)
 
@@ -6,15 +6,9 @@ Hands-free fleet and roadside dispatch over the phone, built on Twilio Conversat
 
 A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a roadside vendor, opens a ticket and texts a dispatch card. The job counts as confirmed only when that vendor texts `ACCEPT`. The driver can interrupt with a correction in English or Spanish, which voids the old acceptance and asks again. An emergency goes to a supervisor who hears a private briefing first.
 
-![Yardline Protocol Inspector after clicking Test Line Glitch: inbound ConversationRelay error frame 64101 redacted, bilingual EN/ES highway dispatch recovery with keypad PIN fallback spoken, and telemetry recovery counter updated](docs/screenshot-glitch-recovery.png)
+![Yardline v2.11 graphic-first I-80 Nebraska corridor dispatch board: live vendor ETA vs 60-min SLA bar, cold-chain -4°F badge, and icon-led workflow steps](docs/screenshot-graphic-dispatch-v211.png)
 
-![Watch Live Calls following a phone call: revision 2 awaits vendor acceptance, Miller's revision 1 is Superseded / Invalidated (Rev 2 Re-Dispatched), and the map strikes through Miller while Prairie Rapid is offered the job](docs/screenshot-live.png)
-
-![End of the guided replay: supervisor whisper brief, revision 2 accepted by Prairie Rapid, Miller's revision 1 voided, and the truck relocated from milepost 142 to 146 on I-80](docs/screenshot-console.png)
-
-![Printable A4 Fleet Breakdown Dispatch Work Order for UNIT-205 (Elena Morales, I-80 MP 184 WB, +38°F -> +42°F reefer alarm, certified ThermoKing accepted, a second unit needed for the tire, 13 min SLA margin, and bilingual English/Spanish call summary)](docs/screenshot-workorder.png)
-
-![Shift operations & ROI brief drawer: $308,000 cold-chain load value protected, 38 SLA minutes saved, 2 dispatches, 1 EN↔ES mid-call handoff, then Unit 418 and Unit 205 ledger rows with vendor acceptance and the Export Shift Brief (.md) button](docs/screenshot-shift-brief.png)
+![Yardline v2.11 Protocol Inspector: live Twilio Preflight readiness card, Voice Latency waterfall, Hide tokens toggle, and 1-click Glitch / Silence / Live Caption drills](docs/screenshot-inspector-clean-v211.png)
 
 ![Yardline Twilio ConversationRelay and Two-Way SMS Dispatch Architecture](docs/architecture-diagram.png)
 
