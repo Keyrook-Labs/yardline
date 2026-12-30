@@ -114,7 +114,35 @@ describe('relay telemetry', () => {
     expect(html).toContain('id="preflight-refresh"');
     expect(html).toContain('DEMO MODE');
     expect(html).toContain('SQLite WAL · ok');
+    expect(html).toContain('Hide tokens');
     expect(inspector(true, true, true)).toContain('LIVE READY');
+  });
+
+  it('filters verbose outbound text tokens when initialHideTokens is enabled', () => {
+    const html = renderToStaticMarkup(
+      createElement(ProtocolInspector, {
+        open: true,
+        onClose: () => undefined,
+        sessionId: final.sessionId,
+        health: null,
+        latency: final.latency,
+        events: [
+          { id: 1, direction: 'inbound', frame_type: 'prompt', payload: { voicePrompt: 'Unit 418 blowout' }, created_at: '2026-12-30T10:00:00Z' },
+          { id: 2, direction: 'outbound', frame_type: 'text', payload: { token: 'Dispatching' }, created_at: '2026-12-30T10:00:01Z' },
+        ],
+        transcripts: final.transcripts,
+        hmacVerified: false,
+        consoleStatus: 'open',
+        relayStatus: 'open',
+        placeOutbound: async () => ({ ok: true, message: '' }),
+        consoleKey: '',
+        setConsoleKey: () => undefined,
+        initialHideTokens: true,
+      }),
+    );
+    expect(html).toContain('Hide tokens (1)');
+    expect(html).toContain('prompt');
+    expect(html).not.toContain('>text<');
   });
 
   it('claims HMAC Verified only for a verified call', () => {
