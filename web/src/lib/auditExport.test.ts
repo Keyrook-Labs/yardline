@@ -51,6 +51,24 @@ describe('audit export', () => {
     expect(result.message).toBe('Saved yardline-audit-YL-ABCDEFGH.json · PINs redacted');
   });
 
+  it('appends the truncated SHA-256 integrity seal when the server seals the audit', async () => {
+    const sha = 'b1c2d3e4' + '0'.repeat(56);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({ schema: 'yardline.audit/v1', integrity: { algorithm: 'SHA-256', canonicalSha256: sha } }),
+          { status: 200, headers: { 'Content-Disposition': `attachment; filename="${NAME}"` } },
+        ),
+      ),
+    );
+    const save = vi.fn();
+    await expect(exportAuditLog('YL-SEAL-1', { key: '', save })).resolves.toEqual({
+      ok: true,
+      message: `Saved ${NAME} · PINs redacted · SHA-256 b1c2d3e4…`,
+    });
+  });
+
   it('saves nothing and says why on a refusal, a server error or a dead network', async () => {
     const save = vi.fn();
     server(401);

@@ -37,8 +37,19 @@ export async function exportAuditLog(
     }
     if (!res.ok) return { ok: false, message: `Export failed with status ${res.status}.` };
     const filename = auditFilename(res.headers.get('Content-Disposition'), `yardline-audit-${sessionId}.json`);
-    save(await res.blob(), filename);
-    return { ok: true, message: `Saved ${filename} · PINs redacted` };
+    const raw = await res.text();
+    let seal = '';
+    try {
+      const parsed = JSON.parse(raw) as { integrity?: { canonicalSha256?: unknown } } | null;
+      const digest = parsed?.integrity?.canonicalSha256;
+      if (typeof digest === 'string' && /^[0-9a-f]{64}$/i.test(digest)) {
+        seal = ` · SHA-256 ${digest.slice(0, 8)}…`;
+      }
+    } catch {
+      /* non-JSON body passes through untouched */
+    }
+    save(new Blob([raw], { type: 'application/json' }), filename);
+    return { ok: true, message: `Saved ${filename} · PINs redacted${seal}` };
   } catch {
     return { ok: false, message: 'Export failed. The dispatch server is unreachable.' };
   }
