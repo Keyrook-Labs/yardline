@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProtocolInspector } from '../components/ProtocolInspector';
 import { auditFilename, exportAuditLog, saveBlob } from './auditExport';
+import { canonicalAuditJson, sha256Hex } from './auditSeal';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -51,21 +52,28 @@ describe('audit export', () => {
     expect(result.message).toBe('Saved yardline-audit-YL-ABCDEFGH.json · PINs redacted');
   });
 
-  it('appends the truncated SHA-256 integrity seal when the server seals the audit', async () => {
-    const sha = 'b1c2d3e4' + '0'.repeat(56);
+  it('independently verifies a genuine SHA-256 seal with WebCrypto and catches 1-byte tampering', async () => {
+    const base = { schema: 'yardline.audit/v1', ticket: { ticketId: 'DSP-8421', etaMin: 19 } };
+    const sha = await sha256Hex(canonicalAuditJson(JSON.stringify(base)));
+    const sealed = JSON.stringify({ ...base, integrity: { algorithm: 'SHA-256', canonicalSha256: sha } });
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () =>
-        new Response(
-          JSON.stringify({ schema: 'yardline.audit/v1', integrity: { algorithm: 'SHA-256', canonicalSha256: sha } }),
-          { status: 200, headers: { 'Content-Disposition': `attachment; filename="${NAME}"` } },
-        ),
-      ),
+      vi.fn(async () => new Response(sealed, { status: 200, headers: { 'Content-Disposition': `attachment; filename="${NAME}"` } })),
     );
     const save = vi.fn();
     await expect(exportAuditLog('YL-SEAL-1', { key: '', save })).resolves.toEqual({
       ok: true,
-      message: `Saved ${NAME} · PINs redacted · SHA-256 b1c2d3e4…`,
+      message: `Saved ${NAME} · PINs redacted · SHA-256 ${sha.slice(0, 8)}… ✓`,
+    });
+
+    const tampered = sealed.replace('"etaMin":19', '"etaMin":18');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(tampered, { status: 200, headers: { 'Content-Disposition': `attachment; filename="${NAME}"` } })),
+    );
+    await expect(exportAuditLog('YL-SEAL-2', { key: '', save })).resolves.toEqual({
+      ok: true,
+      message: `Saved ${NAME} · PINs redacted · SHA-256 ${sha.slice(0, 8)}… SEAL MISMATCH`,
     });
   });
 
