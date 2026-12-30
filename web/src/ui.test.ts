@@ -85,6 +85,8 @@ describe('relay telemetry', () => {
         placeOutbound: async () => ({ ok: true, message: '' }),
         consoleKey: '',
         setConsoleKey: () => undefined,
+        onSimulateGlitch: () => undefined,
+        onSimulateSilenceNudge: () => true,
       }),
     );
 
@@ -92,6 +94,7 @@ describe('relay telemetry', () => {
     const html = inspector(false, false);
     expect(html).toContain('Protocol Inspector');
     for (const text of ['TTFT', '18 ms', 'Barge-in Rollbacks', 'Language Switches', 'en-US → es-US']) expect(html).toContain(text);
+    expect(html).toMatch(/id="sim-line-glitch"[^>]*>Test Line Glitch<\/button><button[^>]*id="sim-silence-nudge"[^>]*>Test Silence Nudge/);
   });
 
   it('claims HMAC Verified only for a verified call', () => {
@@ -106,11 +109,21 @@ describe('relay telemetry', () => {
 describe('replay surfaces', () => {
   it('strikes the unheard tail and stamps it ROLLED BACK', () => {
     const html = renderToStaticMarkup(
-      createElement(CallTranscript, { transcripts: final.transcripts, streaming: null, interruptions: 1 }),
+      createElement(CallTranscript, { transcripts: final.transcripts, streaming: null, interruptions: 1, partialPrompt: null }),
     );
     expect(html).toContain(`class="rolled" title="Rolled back by barge-in, never heard by the driver">${TAIL.trim()}<`);
     expect(html).toContain('ROLLED BACK');
     expect(html).toContain('utteranceUntilInterrupt');
+  });
+
+  it('renders redacted interim speech before any finalized turns', () => {
+    const { partialPrompt } = normalizeSnapshot({ partialPrompt: 'Driver PIN ••' });
+    const html = renderToStaticMarkup(
+      createElement(CallTranscript, { transcripts: [], streaming: null, interruptions: 0, partialPrompt }),
+    );
+    expect(html).toContain('Driver speaking…');
+    expect(html).toContain('Driver PIN ••');
+    expect(normalizeSnapshot({}).partialPrompt).toBeNull();
   });
 
   it('shows one copy of a reply while it is voiced, then the stored rollback', () => {

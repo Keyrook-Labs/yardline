@@ -11,6 +11,7 @@ export function VoiceTelemetryStrip({ telemetry }: { telemetry: VoiceTelemetry |
     left: `${(100 * offsetMs) / scale}%`, width: `${(100 * durationMs) / scale}%`,
   });
   const source = telemetry?.source === 'conversationRelay' ? 'Twilio relay' : telemetry?.source === 'simulator' ? 'Simulator' : null;
+  const checkIns = telemetry?.silenceRepromptCount ?? 0;
 
   return (
     <section className="voice-telemetry" aria-labelledby="voice-telemetry-title">
@@ -49,6 +50,7 @@ export function VoiceTelemetryStrip({ telemetry }: { telemetry: VoiceTelemetry |
         <span>
           Void / re-dispatch {telemetry?.revisionVoidRedispatchCount ?? 0}
           {(telemetry?.errorRecoveryCount ?? 0) > 0 && ` · Error recoveries ${telemetry?.errorRecoveryCount}`}
+          {checkIns > 0 && ` · ${checkIns} check-ins`}
         </span>
       </div>
     </section>

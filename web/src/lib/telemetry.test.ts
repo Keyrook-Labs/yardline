@@ -16,6 +16,8 @@ const snapshot = normalizeSnapshot({
     }],
     bargeIns: [{ turnIndex: 1, bargeInCutoverMs: 5 }],
     revisionVoidRedispatchCount: 1,
+    silenceRepromptCount: 1,
+    silenceReprompts: [{ trigger: 'simulator', context: 'ticket', language: 'es-US', consecutiveCount: 1 }],
     summary: {
       speechEndToFirstTokenMs: { samples: 2, p50Ms: 62, p95Ms: 80 },
       toolExecMs: { samples: 2, p50Ms: 0, p95Ms: 10 },
@@ -36,6 +38,10 @@ describe('voice telemetry in the dock and work order', () => {
     expect(html).toContain('voice-lane-ttft"><i style="left:0%;width:80%');
     expect(html).toContain('voice-lane-tool"><i style="left:10%;width:10%');
     expect(html).toContain('voice-lane-cutover"><i style="left:0%;width:5%');
+    expect(html).toContain('· 1 check-ins');
+    expect(snapshot.voiceTelemetry?.silenceReprompts).toEqual([
+      { trigger: 'simulator', context: 'ticket', language: 'es-US', consecutiveCount: 1 },
+    ]);
   });
 
   it('uses the server summary for the printable footer', () => {

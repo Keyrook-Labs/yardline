@@ -17,7 +17,7 @@ from anyio import CancelScope
 from fastapi import WebSocket, WebSocketDisconnect
 
 from .acceptance import answer_offer, cancel_text, offer_text, open_offer, vendor_number
-from .audit import WIRE_LIMIT, build_audit, redact_text, wire_record
+from .audit import MAX_FRAME, WIRE_LIMIT, build_audit, redact_partial_prompt, redact_text, wire_record
 from .db import elapsed_ms, encode
 from .fleet import (
     COVERAGE, PIN_LOCKOUT_SECONDS, PIN_MAX_ATTEMPTS, REEFER_LIMIT_F, REEFER_SPECIALIST, UNITS, VENDOR_LABELS,
@@ -47,6 +47,22 @@ ERROR_RECOVERIES = {
 }
 ERROR_RECOVERY_COOLDOWN_S = 3.0
 MAX_CONSECUTIVE_ERROR_RECOVERIES = 3
+DEFAULT_SILENCE_REPROMPT_SEC = 14.0
+MAX_CONSECUTIVE_SILENCE_REPROMPTS = 2
+SILENCE_REPROMPTS = {
+    "unverified": {
+        "en-US": "Dispatch checking in. Are you still on the shoulder? Key in your four-digit driver PIN, or tell me if this is an emergency.",
+        "es-US": "Aquí la central. ¿Sigue en el acotamiento? Marque su PIN de conductor de cuatro dígitos o dígame si es una emergencia.",
+    },
+    "verified": {
+        "en-US": "Driver, are you still with me? Tell me your I-80 milepost, which way you're headed, and what broke down.",
+        "es-US": "Conductor, ¿sigue en línea? Dígame en qué milla de la I-80 está, en qué dirección va y qué avería tiene.",
+    },
+    "ticket": {
+        "en-US": "Your dispatch is logged. Do you need an update, a different vendor, or a supervisor?",
+        "es-US": "Su despacho ya está registrado. ¿Necesita saber cómo va, cambiar de proveedor o hablar con un supervisor?",
+    },
+}
 # How long after booking the driver's number may still be used to text a vendor's answer. Memory only.
 REPLY_NUMBER_TTL_SECONDS = 2 * 60 * 60
 # How a fault that needs a second unit is named aloud, in English and Spanish.
@@ -113,6 +129,7 @@ class Call:
     # When the speech already sent should have finished playing (time.monotonic()).
     audio_until: float = field(default=0.0, repr=False)
     transcript: list = field(default_factory=list)
+    partial_prompt: str | None = field(default=None, repr=False)
     hint: str | None = None
     # The caller's setup frame named a language, so the driver profile must not override it.
     language_requested: bool = False
@@ -125,6 +142,8 @@ class Call:
     frame_count: int = 0
     last_error_recovery_at: float = field(default=-1e9, repr=False)
     consecutive_error_recoveries: int = field(default=0, repr=False)
+    consecutive_silence_reprompts: int = field(default=0, repr=False)
+    silence_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
 
 
 class LiveCallProtected(Exception):
@@ -193,6 +212,11 @@ class Relay:
         # Driver numbers that may still be texted a vendor's answer, with their expiry.
         self.reply_numbers = {}
         self.clock = time.time
+        try:
+            timeout = float(os.getenv("YARDLINE_SILENCE_REPROMPT_SEC", DEFAULT_SILENCE_REPROMPT_SEC))
+        except ValueError:
+            timeout = DEFAULT_SILENCE_REPROMPT_SEC
+        self.silence_reprompt_sec = timeout if math.isfinite(timeout) and timeout >= 0 else DEFAULT_SILENCE_REPROMPT_SEC
 
     def sync_pin(self, call):
         guard = self.pin_guard.get(call.caller_hash, {})
@@ -235,6 +259,7 @@ class Relay:
         offers = [{**offer, "replyCode": None if registered else offer["replyCode"]} for offer in logs["vendorOffers"]]
         return {
             "sessionId": session_id, "active": bool(call and call.active), "state": state_dict,
+            "partialPrompt": call.partial_prompt if call else None,
             "unit": call.unit if call else None, "vendors": find_nearest_vendors(state.milepost)["vendors"],
             **logs, "vendorOffers": offers, "vendorPhoneRegistered": registered,
             "handoffPacket": call.handoff if call else None, "handoffStatus": call.handoff_status if call else None,
@@ -277,6 +302,9 @@ class Relay:
             calls = [item for item in self.connections.values() if item.caller_hash == caller_hash]
             for current in calls:
                 current.active = False
+                current.partial_prompt = None
+                self.stop_silence_timer(current)
+            for current in calls:
                 await self.cancel(current)
                 with suppress(RuntimeError, WebSocketDisconnect):
                     await current.ws.close(code=1000)
@@ -420,6 +448,53 @@ class Relay:
         self.event(call, "error_recovery", code=code, reason=reason, recoveryMs=elapsed_ms(started))
         await self.speak(call, line, started, deterministic=True)
 
+    @staticmethod
+    def stop_silence_timer(call):
+        if call.silence_timer is not None:
+            call.silence_timer.cancel()
+            call.silence_timer = None
+
+    def can_reprompt(self, call):
+        return (
+            call.active and call.handoff is None and not self.transfer_pending(call)
+            and call.partial_prompt is None and (call.task is None or call.task.done())
+            and call.consecutive_silence_reprompts < MAX_CONSECUTIVE_SILENCE_REPROMPTS
+        )
+
+    def arm_silence_timer(self, call):
+        if not self.silence_reprompt_sec or call.silence_timer is not None or not self.can_reprompt(call):
+            return
+        # The caller gets the full quiet interval after the queued reply finishes playing.
+        delay = max(0.0, call.audio_until - time.monotonic()) + self.silence_reprompt_sec
+
+        def expired():
+            call.silence_timer = None
+            self.check_in(call, "timer")
+
+        call.silence_timer = asyncio.get_running_loop().call_later(delay, expired)
+
+    def check_in(self, call, trigger):
+        if not self.can_reprompt(call):
+            return
+        if trigger == "simulator":
+            # The drill advances past estimated playback and the quiet interval.
+            call.audio_until = 0
+        self.start(call, self.idle_reprompt, call, trigger)
+
+    async def idle_reprompt(self, call, trigger):
+        if not call.active or call.handoff or call.partial_prompt is not None:
+            return
+        context = "unverified"
+        if call.state.verified:
+            ticket = self.db.ticket(call.caller_hash)
+            context = "ticket" if ticket and ticket["unitId"] == call.state.unitId else "verified"
+        language = call.state.language
+        call.consecutive_silence_reprompts += 1
+        self.event(call, "idle_reprompt", trigger=trigger, context=context, language=language,
+                   consecutiveCount=call.consecutive_silence_reprompts)
+        await self.speak(call, SILENCE_REPROMPTS[context][language], time.perf_counter(),
+                         deterministic=True, idle_reprompt=True)
+
     def append(self, call, role, text, latency=None):
         index = len(call.transcript)
         self.db.transcript(call.caller_hash, call.call_sid, index, role, text, call.state.language, latency)
@@ -427,7 +502,7 @@ class Relay:
         call.transcript.append(entry)
         return entry
 
-    async def speak(self, call, text, started, *, deterministic=False, interruptible=True):
+    async def speak(self, call, text, started, *, deterministic=False, interruptible=True, idle_reprompt=False):
         timing = call.turn_timing
         call.audio_until = max(time.monotonic(), call.audio_until) + playback_seconds(text)
         first = True
@@ -439,6 +514,8 @@ class Relay:
             async def send(token, last):
                 nonlocal first, entry, frames
                 frame = {"type": "text", "token": token, "last": last}
+                if first and call.simulated and idle_reprompt:
+                    frame["idleReprompt"] = True
                 if not interruptible:
                     frame.update(interruptible=False, preemptible=False)
                 await self.send(call, frame)
@@ -468,6 +545,7 @@ class Relay:
                 self.event(call, "text", token=entry["text"], last=True, frames=frames)
 
     async def cancel(self, call):
+        self.stop_silence_timer(call)
         if call.task:
             task, call.task = call.task, None
             task.cancel()
@@ -1047,9 +1125,15 @@ class Relay:
         self.event(call, "setup", sessionId=mask_credentials(session_id), reconnected=call is previous)
         if not call.transcript:
             self.start(call, self.greet, call)
+        else:
+            self.arm_silence_timer(call)
         return call
 
     def start(self, call, handler, *args, **kwargs):
+        if not call.active:
+            return
+        self.stop_silence_timer(call)
+
         async def run():
             try:
                 await handler(*args, **kwargs)
@@ -1059,6 +1143,10 @@ class Relay:
                 # Provider and Twilio exceptions can embed request URLs or credentials.
                 logger.error("ConversationRelay turn failed")
                 self.event(call, "turn_error")
+            finally:
+                if call.task is asyncio.current_task():
+                    call.task = None
+                    self.arm_silence_timer(call)
         call.task = asyncio.create_task(run())
 
     async def handle(self, ws, *, hmac_verified=False, simulated=False):
@@ -1087,10 +1175,24 @@ class Relay:
                         await ws.close(code=1008)
                         return
                     continue
+                driver_input = kind in ("dtmf", "interrupt") or (kind == "prompt" and frame.get("last", True) is True)
+                if driver_input:
+                    self.stop_silence_timer(call)
+                    call.consecutive_silence_reprompts = 0
+                    if call.partial_prompt is not None:
+                        call.partial_prompt = None
+                        self.hub.publish_call(call)
                 self.record(call, "in", frame)
                 if not call.active:
                     continue
-                if kind == "prompt" and frame.get("last", True) is True:
+                if kind == "prompt" and frame.get("last") is False:
+                    utterance = frame.get("voicePrompt")
+                    if isinstance(utterance, str) and utterance.strip():
+                        self.stop_silence_timer(call)
+                        call.partial_prompt = (redact_partial_prompt(utterance).strip() or None
+                                               if len(utterance) <= MAX_FRAME else "[redacted]")
+                        self.hub.publish_call(call)
+                elif kind == "prompt" and driver_input:
                     utterance = frame.get("voicePrompt")
                     if isinstance(utterance, str) and utterance.strip():
                         call.consecutive_error_recoveries = 0
@@ -1128,6 +1230,8 @@ class Relay:
                             self.start(call, self.turn, call, "", received_at=received_at, dtmf=pin)
                 elif kind == "interrupt":
                     await self.interrupt(call, frame, received_at=received_at)
+                elif call.simulated and kind == "info" and frame.get("event") == "silence_timeout":
+                    self.check_in(call, "simulator")
                 elif kind == "error":
                     code = frame.get("code")
                     safe_code = code if type(code) is int else None
@@ -1147,10 +1251,12 @@ class Relay:
                         await self.cancel(call)
                         call.audio_until = 0
                         self.start(call, self.recover_from_error, call, safe_code, safe_desc, received_at)
+                self.arm_silence_timer(call)
         except WebSocketDisconnect:
             pass
         finally:
             if call:
+                call.partial_prompt = None
                 with CancelScope(shield=True):
                     await self.cancel(call)
                 call.number = None

@@ -118,10 +118,12 @@ export function CallTranscript({
   transcripts,
   streaming,
   interruptions,
+  partialPrompt,
 }: {
   transcripts: TranscriptEntry[];
   streaming: StreamingTurn | null;
   interruptions: number;
+  partialPrompt: string | null;
 }) {
   const listRef = useRef<HTMLOListElement>(null);
   const { turns, live } = liveView(transcripts, streaming);
@@ -130,9 +132,9 @@ export function CallTranscript({
   useEffect(() => {
     const el = listRef.current?.closest('.dock-scroll');
     if (el) el.scrollTop = el.scrollHeight;
-  }, [transcripts.length, tick, rolled]);
+  }, [transcripts.length, tick, rolled, partialPrompt]);
 
-  if (transcripts.length === 0 && !streaming) {
+  if (transcripts.length === 0 && !streaming && !partialPrompt) {
     return (
       <section className="empty-card">
         <span className="empty-title">No call yet</span>
@@ -150,6 +152,14 @@ export function CallTranscript({
           <Turn key={String(t.id)} entry={t} prevLang={i > 0 ? turns[i - 1].language : null} />
         ))}
         {live && streaming && <Streaming turn={streaming} />}
+        {partialPrompt && (
+          <li className="msg-partial">
+            <div role="status" className="partial-prompt">
+              <strong>Driver speaking…</strong>{' '}
+              <span title={partialPrompt}>{partialPrompt}</span>
+            </div>
+          </li>
+        )}
       </ol>
     </div>
   );

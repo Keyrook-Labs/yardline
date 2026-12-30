@@ -40,7 +40,7 @@ def percentiles(values):
 
 def voice_telemetry(logs, source):
     """One ledger projection for state and audit, including older calls without samples."""
-    turns, cutovers, recoveries = [], [], []
+    turns, cutovers, recoveries, reprompts = [], [], [], []
     for event in logs["protocolEvents"]:
         if event["type"] == "turn_timing":
             turns.append(event["data"])
@@ -48,6 +48,8 @@ def voice_telemetry(logs, source):
             cutovers.append(event["data"])
         elif event["type"] == "error_recovery":
             recoveries.append(event["data"])
+        elif event["type"] == "idle_reprompt":
+            reprompts.append(event["data"])
 
     summary = {key: percentiles(turn[key] for turn in turns) for key in (
         "speechEndToFirstTokenMs", "toolExecMs", "totalTurnMs",
@@ -63,4 +65,6 @@ def voice_telemetry(logs, source):
         "revisionVoidRedispatchCount": redispatches,
         "errorRecoveryCount": len(recoveries),
         "errorRecoveries": recoveries,
+        "silenceRepromptCount": len(reprompts),
+        "silenceReprompts": reprompts,
     }

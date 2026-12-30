@@ -421,6 +421,7 @@ export function useDispatch() {
         void refresh();
         return;
       }
+      if (frame.idleReprompt) suppressRef.current = false;
       if (suppressRef.current) return;
       setAwaiting(false);
       const current = streamingRef.current;
@@ -619,6 +620,11 @@ export function useDispatch() {
     if (engine.isSpeaking) cut();
     return line.sendError('Simulated STT line dropout', 64101);
   }, [cut, engine, ensureLine, takeover]);
+
+  const simulateSilenceNudge = useCallback(() => {
+    takeover();
+    return relayRef.current?.simulateSilenceTimeout() ?? false;
+  }, [takeover]);
 
   const sendText = useCallback(
     async (text: string, lang?: LanguageCode) => {
@@ -974,6 +980,7 @@ export function useDispatch() {
       pressDigit,
       bargeIn,
       simulateGlitch,
+      simulateSilenceNudge,
       pttStart,
       pttStop,
       runCue,

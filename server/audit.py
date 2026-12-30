@@ -26,6 +26,7 @@ MAX_FRAME = 16384
 MAX_DEPTH = 12
 REDACTION_RULES = [
     "DTMF digits, spoken PINs and pin arguments are masked with •",
+    "Partial speech masks numeric digits, spoken digits and URLs",
     "Phone numbers keep their last four digits only",
     "Twilio SIDs (including call SIDs), API keys, access tokens and configured secrets are masked",
     "Text after a license or CDL mention is dropped",
@@ -38,7 +39,7 @@ SPEECH_KEYS = {"voiceprompt"}
 # Opaque IDs can hold any run of digits, so only credential patterns apply to them.
 ID_KEYS = {"sessionid", "callsid", "parentcallsid"}
 # Server counters and durations (any key ending "ms") may equal a PIN by chance.
-COUNTER_KEYS = {"seq", "droppedframes", "turnindex", "samples", "revisionvoidredispatchcount"}
+COUNTER_KEYS = {"seq", "droppedframes", "turnindex", "samples", "revisionvoidredispatchcount", "silencerepromptcount"}
 DIFF_FIELDS = (
     "unitId", "corridor", "milepost", "direction", "issueType", "priority", "reeferTempF",
     "vendorName", "etaMin", "poNumber", "secondaryServices",
@@ -67,6 +68,11 @@ FOUR_DIGITS = re.compile(UNMASKED + r"[0-9]{4}(?![A-Za-z0-9])")
 KNOWN_PIN = re.compile("|".join(PINS.values()))
 # A vendor's reply code is a credential for one offer, so the export leaves it out.
 REPLY_CODE = re.compile(rf"\b(ACCEPT|DECLINE) [{CODE_ALPHABET}]{{4}}\b")
+PARTIAL_URL = re.compile(
+    r"\b(?:[a-z][a-z0-9+.-]{0,31}://|www\.)[^\s<>]*"
+    r"|(?<![a-z0-9.-])(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z]{2,63}\b[^\s<>]*", re.I,
+)
+PARTIAL_DIGIT = re.compile(rf"\d|\b(?:{'|'.join(DIGITS)})\b", re.I)
 
 
 def _mask_phone(match):
@@ -146,6 +152,12 @@ def redact_value(value, key="", depth=0):
     return redact_text(text, speech=name in SPEECH_KEYS)
 
 
+def redact_partial_prompt(text):
+    """A PIN or phone number can arrive as a bare digit before STT provides any context."""
+    text = mask(PARTIAL_URL, "[redacted URL]", text)
+    return PARTIAL_DIGIT.sub("•", mask_credentials(redact_text(text)))
+
+
 def wire_record(seq, elapsed_seconds, direction, frame):
     """One ConversationRelay frame as it crossed the socket, redacted."""
     data = {key: value for key, value in frame.items() if key != "type"}
@@ -155,9 +167,9 @@ def wire_record(seq, elapsed_seconds, direction, frame):
         oversized = True
     if oversized:
         data = {"truncated": True}
-    # A partial transcript can hold part of a PIN, too short for the patterns, so every digit goes.
-    if frame.get("type") == "prompt" and frame.get("last", True) is not True:
-        data["voicePrompt"] = re.sub(ATOM, "•", visible(str(data.get("voicePrompt", ""))), flags=re.I)
+    if frame.get("type") == "prompt" and frame.get("last", True) is not True and "voicePrompt" in data:
+        partial = data["voicePrompt"]
+        data["voicePrompt"] = redact_partial_prompt(partial) if isinstance(partial, str) else None
     return {
         "seq": seq, "offsetMs": round(elapsed_seconds * 1000), "direction": direction,
         "type": redact_text(str(frame.get("type", "")))[:40], "data": redact_value(data),

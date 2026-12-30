@@ -51,6 +51,7 @@ def clean_env(monkeypatch):
         "SUPERVISOR_TRANSFER_NUMBER", "ENFORCE_TWILIO_SIGNATURE", "OUTBOUND_CALL_ENABLED",
         "OUTBOUND_API_KEY", "OUTBOUND_RATE_LIMIT_PER_HOUR", "CONSOLE_API_KEY", "VOICE_TOKEN_RATE_LIMIT_PER_HOUR",
         "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "VENDOR_SMS_NUMBER", "BACKUP_DISPATCH_NUMBER",
+        "YARDLINE_SILENCE_REPROMPT_SEC",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LLM_PROVIDER", "auto")
@@ -130,7 +131,7 @@ def dispatch(ws, text="My tire blew out at milepost 142 eastbound"):
 def test_health_and_default_snapshot(client):
     assert client.get("/api/health").json() == {
         "status": "ok",
-        "version": "2.8.0",
+        "version": "2.9.0",
         "llmProvider": "mock",
         "twilioConfigured": False,
         "voiceSdkConfigured": False,
@@ -146,13 +147,15 @@ def test_health_and_default_snapshot(client):
     assert set(snapshot) == {
         "sessionId", "active", "state", "unit", "vendors", "activeTicket", "revisions", "smsLog",
         "toolCalls", "transcripts", "protocolEvents", "handoffPacket", "latency", "hmacVerified",
-        "vendorOffers", "vendorMessages", "handoffStatus", "vendorPhoneRegistered", "voiceTelemetry",
+        "vendorOffers", "vendorMessages", "handoffStatus", "vendorPhoneRegistered", "voiceTelemetry", "partialPrompt",
     }
     assert snapshot["state"]["milepost"] == 142
     assert not snapshot["active"]
+    assert snapshot["partialPrompt"] is None
     assert snapshot["voiceTelemetry"] == {
         "source": None, "turns": [], "bargeIns": [], "revisionVoidRedispatchCount": 0,
         "errorRecoveryCount": 0, "errorRecoveries": [],
+        "silenceRepromptCount": 0, "silenceReprompts": [],
         "summary": {metric: {"samples": 0, "p50Ms": None, "p95Ms": None} for metric in (
             "speechEndToFirstTokenMs", "toolExecMs", "totalTurnMs", "bargeInCutoverMs",
         )},
@@ -178,6 +181,7 @@ def test_twiml_voice(client):
     relay = connect.find("ConversationRelay")
     assert relay.get("url") == "wss://testserver/ws/relay"
     assert relay.get("dtmfDetection") == relay.get("interruptible") == "true"
+    assert relay.get("partialPrompts") == "true"
     assert relay.get("welcomeGreeting") == ""
     assert {language.get("code") for language in relay.findall("Language")} == {"en-US", "es-US"}
 
@@ -592,7 +596,7 @@ VOICE_SDK_ENV = {
 def test_preflight_defaults_and_probe_leaves_no_rows(client):
     response = client.get("/api/preflight")
     assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
-    assert response.json() == {"version": "2.8.0", "liveReady": False, "checks": {
+    assert response.json() == {"version": "2.9.0", "liveReady": False, "checks": {
         "twilioWebhookSignature": {"enforced": False, "ready": False},
         "conversationRelayWss": {"path": "/ws/relay", "registered": True, "voiceWebhookRegistered": True,
                                  "httpsConfigured": False, "ready": False},
@@ -1358,7 +1362,7 @@ def test_audit_export_of_the_unit_418_replay(client, monkeypatch):
     assert response.headers["Content-Type"] == "application/json"
     assert response.headers["Cache-Control"] == "no-store"
     doc = response.json()
-    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.8.0"
+    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.9.0"
     assert doc["session"]["pinMethod"] == "keypad" and doc["session"]["unitId"] == "UNIT-418"
 
     frames = doc["frames"]
@@ -1750,7 +1754,7 @@ def test_shift_summary_of_a_quiet_shift(client):
     response = client.get("/api/shift/summary")
     assert response.headers["Cache-Control"] == "no-store"
     summary = response.json()
-    assert summary["schema"] == "yardline.shift/v1" and summary["server"] == {"version": "2.8.0"}
+    assert summary["schema"] == "yardline.shift/v1" and summary["server"] == {"version": "2.9.0"}
     assert summary["window"] == {"hours": 12} and summary["assumptions"]
     assert set(summary["totals"].values()) == {0}
     assert [(i["unitId"], i["status"], i["dispatch"], i["loadValueUsd"]) for i in summary["incidents"]] == [

@@ -1,4 +1,4 @@
-# Yardline v2.8.0
+# Yardline v2.9.0
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16181c.svg)](LICENSE)
 
@@ -17,6 +17,13 @@ A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a
 ![Shift operations & ROI brief drawer: $308,000 cold-chain load value protected, 38 SLA minutes saved, 2 dispatches, 1 EN↔ES mid-call handoff, then Unit 418 and Unit 205 ledger rows with vendor acceptance and the Export Shift Brief (.md) button](docs/screenshot-shift-brief.png)
 
 ![Yardline Architecture](docs/architecture.svg)
+
+## New in v2.9.0
+
+- **Live turn-taking.** The Transcript shows “Driver speaking…” as interim speech arrives. Yardline masks numeric digits, spoken digits, URLs and credentials before showing it. A final prompt clears the preview and starts the dispatch turn.
+- **Driver silence check-ins.** After the dispatcher finishes speaking, Yardline waits `YARDLINE_SILENCE_REPROMPT_SEC` seconds (default `14.0`, `0` disables the timer). It checks in up to twice between driver inputs, in English or Spanish, based on PIN verification and dispatch status. Use **Protocol → Test Silence Nudge** on an open simulator call to trigger a check-in immediately. The telemetry strip and audit JSON record each check-in.
+
+![Yardline v2.9.0 Protocol Inspector after clicking Test Silence Nudge: highway shoulder silence check-in spoken live in Transcript with 1 check-in telemetry count and Build 2.9.0](docs/screenshot-silence-nudge.png)
 
 ## New in v2.8.0
 

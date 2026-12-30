@@ -2141,6 +2141,31 @@ p {
   align-self: flex-start;
 }
 
+.partial-prompt {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  border: 1px solid var(--hair);
+  background: var(--surface-3);
+  padding: 6px 8px;
+  color: var(--ink-2);
+  font: 500 12px/1.4 var(--sans);
+}
+
+.partial-prompt strong {
+  flex: none;
+  color: var(--orange-deep);
+}
+
+.partial-prompt span {
+  min-width: 0;
+  max-height: 2.8em;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
 .msg-agent {
   align-self: flex-end;
   align-items: flex-end;

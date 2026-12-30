@@ -24,6 +24,7 @@ interface Props {
   consoleKey: string;
   setConsoleKey: (key: string) => void;
   onSimulateGlitch?: () => Promise<boolean> | void;
+  onSimulateSilenceNudge?: () => boolean;
 }
 
 /** Only claims verification for a call whose upgrade was actually checked. */
@@ -61,7 +62,8 @@ function Telemetry({ latency, events, transcripts }: Pick<Props, 'latency' | 'ev
 }
 
 /** Keyed by session in the drawer, so a confirmation never outlives the call it names. */
-function AuditExport({ sessionId, onSimulateGlitch, canGlitch }: { sessionId: string; onSimulateGlitch?: () => Promise<boolean> | void; canGlitch: boolean }) {
+function AuditExport({ sessionId, onSimulateGlitch, onSimulateSilenceNudge, simulatorOpen }:
+  Pick<Props, 'sessionId' | 'onSimulateGlitch' | 'onSimulateSilenceNudge'> & { simulatorOpen: boolean }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<AuditExportResult | null>(null);
   const run = async () => {
@@ -81,10 +83,22 @@ function AuditExport({ sessionId, onSimulateGlitch, canGlitch }: { sessionId: st
             id="sim-line-glitch"
             className="dbtn"
             onClick={() => void onSimulateGlitch()}
-            disabled={!canGlitch}
+            disabled={!simulatorOpen}
             title="Send a ConversationRelay error frame to test graceful voice recovery"
           >
             Test Line Glitch
+          </button>
+        )}
+        {onSimulateSilenceNudge && (
+          <button
+            type="button"
+            id="sim-silence-nudge"
+            className="dbtn"
+            onClick={() => onSimulateSilenceNudge()}
+            disabled={!simulatorOpen}
+            title="Simulate a driver silence timeout on the current call"
+          >
+            Test Silence Nudge
           </button>
         )}
       </div>
@@ -212,7 +226,13 @@ export function ProtocolInspector(props: Props) {
 
         <Telemetry latency={latency} events={events} transcripts={props.transcripts} />
 
-        <AuditExport key={props.sessionId} sessionId={props.sessionId} onSimulateGlitch={props.onSimulateGlitch} canGlitch={props.relayStatus === 'open'} />
+        <AuditExport
+          key={props.sessionId}
+          sessionId={props.sessionId}
+          onSimulateGlitch={props.onSimulateGlitch}
+          onSimulateSilenceNudge={props.onSimulateSilenceNudge}
+          simulatorOpen={props.relayStatus === 'open'}
+        />
 
         <section className="drawer-section">
           <div className={`security${signed ? ' on' : ''}`}>

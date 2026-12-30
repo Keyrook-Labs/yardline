@@ -225,11 +225,19 @@ export interface VoiceTelemetry {
   revisionVoidRedispatchCount: number;
   errorRecoveryCount?: number;
   errorRecoveries?: { code: number | null; reason: string; recoveryMs: number }[];
+  silenceRepromptCount: number;
+  silenceReprompts: {
+    trigger: 'timer' | 'simulator';
+    context: 'unverified' | 'verified' | 'ticket';
+    language: LanguageCode;
+    consecutiveCount: number;
+  }[];
 }
 
 export interface StateSnapshot {
   sessionId: string;
   active: boolean;
+  partialPrompt: string | null;
   state: CallState;
   unit: FleetUnit | null;
   vendors: Vendor[];
@@ -289,7 +297,7 @@ export interface RelayPromptFrame {
   type: 'prompt';
   voicePrompt: string;
   lang: LanguageCode;
-  last: true;
+  last: boolean;
 }
 export interface RelayDtmfFrame {
   type: 'dtmf';
@@ -300,13 +308,17 @@ export interface RelayInterruptFrame {
   utteranceUntilInterrupt: string;
   durationUntilInterruptMs: number;
 }
-export type RelayOutboundFrame = RelaySetupFrame | RelayPromptFrame | RelayDtmfFrame | RelayInterruptFrame;
+export type RelayOutboundFrame = RelaySetupFrame | RelayPromptFrame | RelayDtmfFrame | RelayInterruptFrame
+  | { type: 'error'; description: string; code: number }
+  | { type: 'info'; event: 'silence_timeout' };
 
 // ConversationRelay frames sent by the app (app -> Twilio).
 export interface RelayTextFrame {
   type: 'text';
   token: string;
   last: boolean;
+  /** First token of a simulator check-in, which can follow an interrupted reply. */
+  idleReprompt?: true;
 }
 export interface RelayLanguageFrame {
   type: 'language';

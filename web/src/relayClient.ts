@@ -7,6 +7,7 @@ import type {
   RelayDtmfFrame,
   RelayInboundFrame,
   RelayInterruptFrame,
+  RelayOutboundFrame,
   RelayPromptFrame,
   RelaySetupFrame,
   ShiftInfo,
@@ -222,7 +223,10 @@ export function parseRelayFrame(raw: string): RelayInboundFrame | null {
   if (!isRecord(data)) return null;
   switch (data.type) {
     case 'text':
-      return { type: 'text', token: typeof data.token === 'string' ? data.token : '', last: data.last === true };
+      return {
+        type: 'text', token: typeof data.token === 'string' ? data.token : '', last: data.last === true,
+        ...(data.idleReprompt === true ? { idleReprompt: true } : {}),
+      };
     case 'language':
       return {
         type: 'language',
@@ -372,6 +376,15 @@ function normalizeVoiceTelemetry(raw: unknown): VoiceTelemetry | null {
     },
     revisionVoidRedispatchCount: num(raw.revisionVoidRedispatchCount) ?? 0,
     errorRecoveryCount: num(raw.errorRecoveryCount) ?? 0,
+    silenceRepromptCount: num(raw.silenceRepromptCount) ?? 0,
+    silenceReprompts: records(raw.silenceReprompts).flatMap((sample) => {
+      const trigger = oneOf(sample.trigger, ['timer', 'simulator']);
+      const context = oneOf(sample.context, ['unverified', 'verified', 'ticket']);
+      const language = oneOf(sample.language, ['en-US', 'es-US']);
+      const consecutiveCount = num(sample.consecutiveCount);
+      return trigger && context && language && consecutiveCount !== null
+        ? [{ trigger, context, language, consecutiveCount }] : [];
+    }),
   };
 }
 
@@ -433,6 +446,7 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
   return {
     sessionId: String(data.sessionId ?? ''),
     active: Boolean(data.active),
+    partialPrompt: str(data.partialPrompt),
     state: {
       verified: Boolean(rawState.verified),
       driverName: str(rawState.driverName),
@@ -618,10 +632,10 @@ export class RelayClient {
     ws.onerror = () => ws.close();
   }
 
-  private send(frame: RelaySetupFrame | RelayPromptFrame | RelayDtmfFrame | RelayInterruptFrame): boolean {
+  private send(frame: RelayOutboundFrame): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     this.ws.send(JSON.stringify(frame));
-    this.handlers.onSent?.(frame as unknown as Record<string, unknown>);
+    this.handlers.onSent?.({ ...frame });
     return true;
   }
 
@@ -638,7 +652,11 @@ export class RelayClient {
   }
 
   sendError(description = 'Simulated STT line dropout', code = 64101): boolean {
-    return this.send({ type: 'error', description, code } as unknown as Parameters<RelayClient['send']>[0]);
+    return this.send({ type: 'error', description, code });
+  }
+
+  simulateSilenceTimeout(): boolean {
+    return this.send({ type: 'info', event: 'silence_timeout' });
   }
 
   close(): void {

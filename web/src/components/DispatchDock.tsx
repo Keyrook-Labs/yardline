@@ -210,6 +210,7 @@ export function DispatchDock({ ctl }: { ctl: DispatchController }) {
               transcripts={turns}
               streaming={ctl.streaming}
               interruptions={countRollbacks(turns)}
+              partialPrompt={ctl.snapshot?.partialPrompt ?? null}
             />
           )}
           {tab === 'tools' && <ToolAudit calls={ctl.toolCalls} />}
