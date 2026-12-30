@@ -4,6 +4,7 @@ Redaction happens here, on the server. Wire frames are redacted as they are reco
 are never held in the recording, and the finished document is redacted again before it leaves.
 """
 
+import hashlib
 import json
 import math
 import re
@@ -247,13 +248,36 @@ def build_audit(session_id, call, logs, *, version, llm_provider, telemetry):
         } if packet else None,
     }
     # The header is fixed text; every recorded value is redacted on its way out.
-    return {
+    doc = {
         "schema": SCHEMA,
         "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "server": {"version": version, "llmProvider": llm_provider},
         "redaction": REDACTION_RULES,
         **redact_value(records),
     }
+    return seal_audit(doc)
+
+
+def _canonical_audit_bytes(document):
+    payload = {k: v for k, v in document.items() if k != "integrity"}
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def seal_audit(document):
+    """Attach a canonical SHA-256 tamper-evident integrity digest to a redacted audit export."""
+    digest = hashlib.sha256(_canonical_audit_bytes(document)).hexdigest()
+    return {**document, "integrity": {"algorithm": "SHA-256", "canonicalSha256": digest}}
+
+
+def verify_audit_integrity(document):
+    """Return True iff the audit document matches its canonical SHA-256 digest."""
+    integrity = document.get("integrity")
+    if not isinstance(integrity, dict) or integrity.get("algorithm") != "SHA-256":
+        return False
+    expected = integrity.get("canonicalSha256")
+    if not isinstance(expected, str) or len(expected) != 64:
+        return False
+    return hashlib.sha256(_canonical_audit_bytes(document)).hexdigest() == expected
 
 
 def audit_filename(document, session_id):
