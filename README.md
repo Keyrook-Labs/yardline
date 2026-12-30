@@ -12,6 +12,11 @@ A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a
 
 ![Yardline Twilio ConversationRelay and Two-Way SMS Dispatch Architecture](docs/architecture-diagram.png)
 
+## New in v2.11.0
+
+- **Multi-Provider LLM Parity (`anthropic`, `openai`, `gemini`, `LLM_PROVIDER=auto`).** Supports Anthropic, OpenAI, and **Google Gemini (`gemini-2.5-flash` via `GEMINI_API_KEY`)** with automatic key detection (`LLM_PROVIDER=auto`) and zero-key deterministic `mock` fallback, plus full `AIza...` / Bearer / Twilio SID redaction (including invisible-character resistance).
+- **Graphic-First Corridor Dispatch Board & `Hide tokens` Inspector Toggle.** Live I-80 vendor ETA vs SLA progress bar, cold-chain temperature badge, icon-led 4-step workflow bar, bespoke Architecture Diagram, and `Hide tokens` filter in Protocol Inspector.
+
 ## New in v2.10.0
 
 - **Live Twilio Preflight Card (`#preflight-card`) in Protocol Inspector.** Opening **Protocol** fetches `GET /api/preflight` directly with a 1-click **Re-check** control (`#preflight-refresh`), displaying `LIVE READY` / `DEMO MODE`, Twilio HMAC enforcement, `/ws/relay` WSS registration, SQLite WAL write check, LLM provider mode, Voice SDK browser token readiness, and inbound vendor `ACCEPT` SMS route status without exposing any secret.
