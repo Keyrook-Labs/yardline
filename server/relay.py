@@ -41,6 +41,12 @@ GREETINGS = {
     "en-US": "Yardline fleet dispatch. Say or enter your four-digit driver PIN, or tell me if this is an emergency.",
     "es-US": "Central de flota Yardline. Diga o marque su PIN de cuatro dígitos, o dígame si es una emergencia.",
 }
+ERROR_RECOVERIES = {
+    "en-US": "Dispatch here—you broke up on the highway. Say that again, or key your four-digit driver PIN on the keypad.",
+    "es-US": "Aquí la central—se cortó la señal en carretera. Repítame eso, o marque su PIN de cuatro dígitos en el teclado.",
+}
+ERROR_RECOVERY_COOLDOWN_S = 3.0
+MAX_CONSECUTIVE_ERROR_RECOVERIES = 3
 # How long after booking the driver's number may still be used to text a vendor's answer. Memory only.
 REPLY_NUMBER_TTL_SECONDS = 2 * 60 * 60
 # How a fault that needs a second unit is named aloud, in English and Spanish.
@@ -117,6 +123,8 @@ class Call:
     started: float = field(default_factory=time.monotonic, repr=False)
     frames: deque = field(default_factory=lambda: deque(maxlen=WIRE_LIMIT), repr=False)
     frame_count: int = 0
+    last_error_recovery_at: float = field(default=-1e9, repr=False)
+    consecutive_error_recoveries: int = field(default=0, repr=False)
 
 
 class LiveCallProtected(Exception):
@@ -406,6 +414,11 @@ class Relay:
         if call.state.language != "en-US":
             await self.send_language(call)
         await self.speak(call, GREETINGS[call.state.language], time.perf_counter(), deterministic=True)
+
+    async def recover_from_error(self, call, code, reason, started):
+        line = ERROR_RECOVERIES.get(call.state.language, ERROR_RECOVERIES["en-US"])
+        self.event(call, "error_recovery", code=code, reason=reason, recoveryMs=elapsed_ms(started))
+        await self.speak(call, line, started, deterministic=True)
 
     def append(self, call, role, text, latency=None):
         index = len(call.transcript)
@@ -1080,6 +1093,7 @@ class Relay:
                 if kind == "prompt" and frame.get("last", True) is True:
                     utterance = frame.get("voicePrompt")
                     if isinstance(utterance, str) and utterance.strip():
+                        call.consecutive_error_recoveries = 0
                         pending = self.transfer_pending(call)
                         if not pending:
                             await self.cancel(call)
@@ -1103,6 +1117,7 @@ class Relay:
                     elif isinstance(digit, str) and len(digit) == 1 and digit in "0123456789":
                         call.digits += digit
                     if len(call.digits) == 4 or (digit == "#" and call.digits):
+                        call.consecutive_error_recoveries = 0
                         pin, call.digits = call.digits, ""
                         if self.transfer_pending(call):
                             continue
@@ -1115,7 +1130,23 @@ class Relay:
                     await self.interrupt(call, frame, received_at=received_at)
                 elif kind == "error":
                     code = frame.get("code")
-                    self.event(call, "error", code=code if type(code) is int else None)
+                    safe_code = code if type(code) is int else None
+                    raw_desc = str(frame.get("description") or "line glitch")
+                    safe_desc = mask_credentials(redact_text(raw_desc))[:120]
+                    self.event(call, "error", code=safe_code, description=safe_desc)
+                    now_mono = time.monotonic()
+                    can_recover = (
+                        not call.handoff
+                        and not self.transfer_pending(call)
+                        and (now_mono - call.last_error_recovery_at) >= ERROR_RECOVERY_COOLDOWN_S
+                        and call.consecutive_error_recoveries < MAX_CONSECUTIVE_ERROR_RECOVERIES
+                    )
+                    if can_recover:
+                        call.last_error_recovery_at = now_mono
+                        call.consecutive_error_recoveries += 1
+                        await self.cancel(call)
+                        call.audio_until = 0
+                        self.start(call, self.recover_from_error, call, safe_code, safe_desc, received_at)
         except WebSocketDisconnect:
             pass
         finally:

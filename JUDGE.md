@@ -1,6 +1,6 @@
-# Yardline v2.7.0 · 30-second judge walkthrough
+# Yardline v2.8.0 · 30-second judge walkthrough
 
-**Twilio Voice AI Hackathon · Track 1 · Wave 12**
+**Twilio Voice AI Hackathon · Track 1 · Wave 13**
 
 Start Yardline with the [no-keys Quickstart](README.md#quickstart-no-keys), then open [the Unit 418 guided replay](http://localhost:8092/?demo=1). The four steps run automatically in the console, with the same relay turn handler used for phone calls.
 
@@ -10,6 +10,7 @@ Start Yardline with the [no-keys Quickstart](README.md#quickstart-no-keys), then
 | Bilingual barge-in | The driver cuts in and switches to Spanish. The **Transcript** keeps only the words already heard. The **Voice Latency & Barge-In Telemetry** strip records the cutover and shows TTFT, tool time and total turn time alongside p50/p95. This covers real-time speech, interruptions and latency (criterion 1) and clear turn-taking (criterion 2). |
 | Rev 2 re-dispatch | The correction moves the truck to MP 146 and adds a reefer fault. Miller’s Rev 1 acceptance is voided, Prairie Rapid accepts Rev 2, and **Void / re-dispatch** reaches `1`. |
 | Supervisor whisper | Compressor smoke triggers the warm handoff. Read the **Supervisor Whisper Brief** in the console. On a configured live transfer, the supervisor hears this briefing privately before the caller is bridged. |
+| Line glitch recovery | During a live simulated call, open **Protocol** and click **Test Line Glitch** to send an authentic ConversationRelay `error` frame (`64101`): Yardline cancels broken playback, speaks a natural bilingual EN/ES recovery prompt with keypad PIN fallback, throttles rapid error storms, and logs `errorRecoveryCount` in the telemetry strip and audit JSON. |
 
 **Open the evidence.** Click **Work order → Print work order**, then **Save as PDF** in the print dialog. The single A4 page includes revision history and the latency p50/p95 footer. Open **Protocol → Export Audit Log (.json)** for the per-turn timing, cutover samples and session summary under `voiceTelemetry`.
 

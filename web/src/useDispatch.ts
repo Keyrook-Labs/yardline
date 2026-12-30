@@ -612,6 +612,14 @@ export function useDispatch() {
     cut();
   }, [cut, engine, takeover]);
 
+  const simulateGlitch = useCallback(async () => {
+    takeover();
+    const line = await ensureLine();
+    if (!line) return false;
+    if (engine.isSpeaking) cut();
+    return line.sendError('Simulated STT line dropout', 64101);
+  }, [cut, engine, ensureLine, takeover]);
+
   const sendText = useCallback(
     async (text: string, lang?: LanguageCode) => {
       const body = text.trim();
@@ -965,6 +973,7 @@ export function useDispatch() {
       sendText,
       pressDigit,
       bargeIn,
+      simulateGlitch,
       pttStart,
       pttStop,
       runCue,

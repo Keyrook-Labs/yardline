@@ -223,6 +223,8 @@ export interface VoiceTelemetry {
   bargeIns: { turnIndex: number | null; bargeInCutoverMs: number }[];
   summary: Record<VoiceMetric, VoicePercentiles>;
   revisionVoidRedispatchCount: number;
+  errorRecoveryCount?: number;
+  errorRecoveries?: { code: number | null; reason: string; recoveryMs: number }[];
 }
 
 export interface StateSnapshot {

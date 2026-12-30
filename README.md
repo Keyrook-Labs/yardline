@@ -1,10 +1,12 @@
-# Yardline v2.7.0
+# Yardline v2.8.0
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16181c.svg)](LICENSE)
 
 Hands-free fleet and roadside dispatch over the phone, built on Twilio ConversationRelay.
 
 A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a roadside vendor, opens a ticket and texts a dispatch card. The job counts as confirmed only when that vendor texts `ACCEPT`. The driver can interrupt with a correction in English or Spanish, which voids the old acceptance and asks again. An emergency goes to a supervisor who hears a private briefing first.
+
+![Yardline Protocol Inspector after clicking Test Line Glitch: inbound ConversationRelay error frame 64101 redacted, bilingual EN/ES highway dispatch recovery with keypad PIN fallback spoken, and telemetry recovery counter updated](docs/screenshot-glitch-recovery.png)
 
 ![Watch Live Calls following a phone call: revision 2 awaits vendor acceptance, Miller's revision 1 is Superseded / Invalidated (Rev 2 Re-Dispatched), and the map strikes through Miller while Prairie Rapid is offered the job](docs/screenshot-live.png)
 
@@ -15,6 +17,12 @@ A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a
 ![Shift operations & ROI brief drawer: $308,000 cold-chain load value protected, 38 SLA minutes saved, 2 dispatches, 1 EN↔ES mid-call handoff, then Unit 418 and Unit 205 ledger rows with vendor acceptance and the Export Shift Brief (.md) button](docs/screenshot-shift-brief.png)
 
 ![Yardline Architecture](docs/architecture.svg)
+
+## New in v2.8.0
+
+Twilio Voice AI Hackathon Track 1, Wave 13. [Start with the 30-second judge walkthrough.](JUDGE.md)
+
+- **Graceful ConversationRelay Error-Frame Recovery & 1-Click Glitch Drill.** When Twilio ConversationRelay reports an inbound `{"type": "error"}` frame during a highway dispatch call, Yardline scrubs sensitive URLs/phones/SIDs before logging, immediately speaks an in-character bilingual recovery line (`en-US` or `es-US`) offering keypad unit-PIN fallback, guards against TTS storms with a 3-second cooldown (max 3 consecutive recoveries), logs `errorRecoveryCount` in `voiceTelemetry` and `yardline.audit/v1` exports, and adds a 1-click **Test Line Glitch** button (`#sim-line-glitch`) inside the Protocol Inspector.
 
 ## New in v2.7.0
 

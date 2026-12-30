@@ -130,7 +130,7 @@ def dispatch(ws, text="My tire blew out at milepost 142 eastbound"):
 def test_health_and_default_snapshot(client):
     assert client.get("/api/health").json() == {
         "status": "ok",
-        "version": "2.7.0",
+        "version": "2.8.0",
         "llmProvider": "mock",
         "twilioConfigured": False,
         "voiceSdkConfigured": False,
@@ -152,6 +152,7 @@ def test_health_and_default_snapshot(client):
     assert not snapshot["active"]
     assert snapshot["voiceTelemetry"] == {
         "source": None, "turns": [], "bargeIns": [], "revisionVoidRedispatchCount": 0,
+        "errorRecoveryCount": 0, "errorRecoveries": [],
         "summary": {metric: {"samples": 0, "p50Ms": None, "p95Ms": None} for metric in (
             "speechEndToFirstTokenMs", "toolExecMs", "totalTurnMs", "bargeInCutoverMs",
         )},
@@ -591,7 +592,7 @@ VOICE_SDK_ENV = {
 def test_preflight_defaults_and_probe_leaves_no_rows(client):
     response = client.get("/api/preflight")
     assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
-    assert response.json() == {"version": "2.7.0", "liveReady": False, "checks": {
+    assert response.json() == {"version": "2.8.0", "liveReady": False, "checks": {
         "twilioWebhookSignature": {"enforced": False, "ready": False},
         "conversationRelayWss": {"path": "/ws/relay", "registered": True, "voiceWebhookRegistered": True,
                                  "httpsConfigured": False, "ready": False},
@@ -1357,7 +1358,7 @@ def test_audit_export_of_the_unit_418_replay(client, monkeypatch):
     assert response.headers["Content-Type"] == "application/json"
     assert response.headers["Cache-Control"] == "no-store"
     doc = response.json()
-    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.7.0"
+    assert doc["schema"] == "yardline.audit/v1" and doc["server"]["version"] == "2.8.0"
     assert doc["session"]["pinMethod"] == "keypad" and doc["session"]["unitId"] == "UNIT-418"
 
     frames = doc["frames"]
@@ -1749,7 +1750,7 @@ def test_shift_summary_of_a_quiet_shift(client):
     response = client.get("/api/shift/summary")
     assert response.headers["Cache-Control"] == "no-store"
     summary = response.json()
-    assert summary["schema"] == "yardline.shift/v1" and summary["server"] == {"version": "2.7.0"}
+    assert summary["schema"] == "yardline.shift/v1" and summary["server"] == {"version": "2.8.0"}
     assert summary["window"] == {"hours": 12} and summary["assumptions"]
     assert set(summary["totals"].values()) == {0}
     assert [(i["unitId"], i["status"], i["dispatch"], i["loadValueUsd"]) for i in summary["incidents"]] == [

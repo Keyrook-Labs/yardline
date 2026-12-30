@@ -371,6 +371,7 @@ function normalizeVoiceTelemetry(raw: unknown): VoiceTelemetry | null {
       bargeInCutoverMs: percentiles(summary.bargeInCutoverMs),
     },
     revisionVoidRedispatchCount: num(raw.revisionVoidRedispatchCount) ?? 0,
+    errorRecoveryCount: num(raw.errorRecoveryCount) ?? 0,
   };
 }
 
@@ -409,7 +410,7 @@ export function normalizeSnapshot(raw: unknown): StateSnapshot {
     const inferredDir =
       ev.direction === 'inbound' || ev.direction === 'outbound'
         ? ev.direction
-        : ['prompt', 'dtmf', 'interrupt', 'rollback', 'setup'].includes(frameType)
+        : ['prompt', 'dtmf', 'interrupt', 'rollback', 'setup', 'error'].includes(frameType)
         ? 'inbound'
         : 'outbound';
     return {
@@ -634,6 +635,10 @@ export class RelayClient {
 
   interrupt(utterance: string, durationMs: number): boolean {
     return this.send(buildInterruptFrame(utterance, durationMs));
+  }
+
+  sendError(description = 'Simulated STT line dropout', code = 64101): boolean {
+    return this.send({ type: 'error', description, code } as unknown as Parameters<RelayClient['send']>[0]);
   }
 
   close(): void {

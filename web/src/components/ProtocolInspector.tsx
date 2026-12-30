@@ -23,6 +23,7 @@ interface Props {
   placeOutbound: (to: string, key?: string) => Promise<{ ok: boolean; message: string }>;
   consoleKey: string;
   setConsoleKey: (key: string) => void;
+  onSimulateGlitch?: () => Promise<boolean> | void;
 }
 
 /** Only claims verification for a call whose upgrade was actually checked. */
@@ -60,7 +61,7 @@ function Telemetry({ latency, events, transcripts }: Pick<Props, 'latency' | 'ev
 }
 
 /** Keyed by session in the drawer, so a confirmation never outlives the call it names. */
-function AuditExport({ sessionId }: { sessionId: string }) {
+function AuditExport({ sessionId, onSimulateGlitch, canGlitch }: { sessionId: string; onSimulateGlitch?: () => Promise<boolean> | void; canGlitch: boolean }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<AuditExportResult | null>(null);
   const run = async () => {
@@ -70,9 +71,23 @@ function AuditExport({ sessionId }: { sessionId: string }) {
   };
   return (
     <section className="drawer-section audit">
-      <button type="button" className="dbtn dbtn-ink audit-btn" onClick={() => void run()} disabled={busy || !sessionId}>
-        <Download size={14} /> Export Audit Log (.json)
-      </button>
+      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+        <button type="button" className="dbtn dbtn-ink audit-btn" onClick={() => void run()} disabled={busy || !sessionId}>
+          <Download size={14} /> Export Audit Log (.json)
+        </button>
+        {onSimulateGlitch && (
+          <button
+            type="button"
+            id="sim-line-glitch"
+            className="dbtn"
+            onClick={() => void onSimulateGlitch()}
+            disabled={!canGlitch}
+            title="Send a ConversationRelay error frame to test graceful voice recovery"
+          >
+            Test Line Glitch
+          </button>
+        )}
+      </div>
       <p className={`audit-note${result ? (result.ok ? ' ok' : ' failed') : ''}`} role="status">
         {result?.ok && <Check size={13} strokeWidth={2.6} />}
         {result ? result.message : 'Frames, tools, revisions, SMS and whisper brief, redacted on the server.'}
@@ -197,7 +212,7 @@ export function ProtocolInspector(props: Props) {
 
         <Telemetry latency={latency} events={events} transcripts={props.transcripts} />
 
-        <AuditExport key={props.sessionId} sessionId={props.sessionId} />
+        <AuditExport key={props.sessionId} sessionId={props.sessionId} onSimulateGlitch={props.onSimulateGlitch} canGlitch={props.relayStatus === 'open'} />
 
         <section className="drawer-section">
           <div className={`security${signed ? ' on' : ''}`}>

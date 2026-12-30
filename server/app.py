@@ -34,7 +34,7 @@ from .twilio_security import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "2.7.0"
+VERSION = "2.8.0"
 LOOPBACK_ORIGIN = r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?"
 
 

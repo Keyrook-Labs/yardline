@@ -46,7 +46,10 @@ export function VoiceTelemetryStrip({ telemetry }: { telemetry: VoiceTelemetry |
       </dl>
       <div className="voice-telemetry-foot">
         <span>p50 / p95 · ms</span>
-        <span>Void / re-dispatch {telemetry?.revisionVoidRedispatchCount ?? 0}</span>
+        <span>
+          Void / re-dispatch {telemetry?.revisionVoidRedispatchCount ?? 0}
+          {(telemetry?.errorRecoveryCount ?? 0) > 0 && ` · Error recoveries ${telemetry?.errorRecoveryCount}`}
+        </span>
       </div>
     </section>
   );

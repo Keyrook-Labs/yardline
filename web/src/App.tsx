@@ -274,6 +274,7 @@ export default function App() {
           placeOutbound={ctl.actions.placeOutbound}
           consoleKey={ctl.consoleKey}
           setConsoleKey={ctl.actions.setConsoleKey}
+          onSimulateGlitch={ctl.actions.simulateGlitch}
         />
 
         <ShiftBriefDrawer open={briefOpen} onClose={() => setBriefOpen(false)} />
