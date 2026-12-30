@@ -16,7 +16,7 @@ A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a
 
 ![Shift operations & ROI brief drawer: $308,000 cold-chain load value protected, 38 SLA minutes saved, 2 dispatches, 1 EN↔ES mid-call handoff, then Unit 418 and Unit 205 ledger rows with vendor acceptance and the Export Shift Brief (.md) button](docs/screenshot-shift-brief.png)
 
-![Yardline Architecture](docs/architecture.svg)
+![Yardline Twilio ConversationRelay and Two-Way SMS Dispatch Architecture](docs/architecture-diagram.png)
 
 ## New in v2.10.0
 

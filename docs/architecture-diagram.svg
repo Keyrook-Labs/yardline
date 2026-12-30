@@ -1,0 +1,196 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900">
+  <defs>
+    <style>
+      .bg { fill: #F4F5F1; }
+      .panel { fill: #FFFFFF; stroke: #D2D6CE; stroke-width: 1.8; }
+      .panel-dark { fill: #17212B; stroke: #0F1720; stroke-width: 1.8; }
+      .panel-soft { fill: #ECEEE8; stroke: #D2D6CE; stroke-width: 1.5; }
+      .panel-org { fill: #FFF5EE; stroke: #EA7A38; stroke-width: 1.8; }
+      .panel-ice { fill: #EEF7FC; stroke: #4BA3D6; stroke-width: 1.8; }
+      .panel-grn { fill: #EDF8F1; stroke: #43A369; stroke-width: 1.8; }
+      .title { font: 700 28px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #17212B; }
+      .sub { font: 500 15px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #4F5D6B; }
+      .sec { font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #C84B0E; letter-spacing: 1.1px; }
+      .h3 { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #17212B; }
+      .h3-w { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #F8FAFC; }
+      .body { font: 500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #3E4C59; }
+      .body-w { font: 500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #CBD5E1; }
+      .mono { font: 600 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #17212B; }
+      .mono-w { font: 600 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #FDBA74; }
+      .mono-mut { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748B; }
+      .badge-o { fill: #FFEDD5; stroke: #EA7A38; stroke-width: 1.2; }
+      .badge-b { fill: #E0F2FE; stroke: #3898D0; stroke-width: 1.2; }
+      .badge-g { fill: #DCFCE7; stroke: #3FA266; stroke-width: 1.2; }
+      .badge-d { fill: #253444; stroke: #47607A; stroke-width: 1.2; }
+      .arrow { fill: none; stroke: #EA580C; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+      .arrow-b { fill: none; stroke: #0284C7; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+      .arrow-g { fill: none; stroke: #15803D; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+      .arrow-lbl { font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #17212B; }
+    </style>
+    <marker id="m-org" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#EA580C" />
+    </marker>
+    <marker id="m-blu" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284C7" />
+    </marker>
+    <marker id="m-grn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#15803D" />
+    </marker>
+  </defs>
+
+  <rect width="1600" height="900" class="bg" />
+
+  <!-- Header -->
+  <rect x="44" y="34" width="44" height="44" rx="11" fill="#EA580C" />
+  <path d="M56 64 L66 46 L76 64 M60 58 H72" stroke="#FFFFFF" stroke-width="3.4" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="104" y="54" class="title">YARDLINE · Twilio ConversationRelay &amp; Two-Way SMS Dispatch Architecture</text>
+  <text x="104" y="76" class="sub">Hands-Free Commercial Fleet Voice Dispatcher · Track 1 · Cold-Chain 40°F Rule · Vendor ACCEPT Loop · Barge-In Rev 2 Auto-Void</text>
+
+  <rect x="1220" y="38" width="336" height="38" rx="10" class="badge-o" />
+  <text x="1388" y="62" text-anchor="middle" class="mono">467 TESTS · I-80 CORRIDOR · HMAC-SHA1</text>
+
+  <!-- Column 1: Driver & Twilio Edge -->
+  <rect x="44" y="106" width="320" height="670" rx="16" class="panel-soft" />
+  <text x="68" y="136" class="sec">1 · HIGHWAY CALLER &amp; TWILIO EDGE</text>
+
+  <rect x="64" y="156" width="280" height="122" rx="12" class="panel" />
+  <text x="82" y="184" class="h3">Stranded Driver (PSTN / SDK)</text>
+  <text x="82" y="206" class="body">• Calls hands-free from I-80 shoulder</text>
+  <text x="82" y="226" class="body">• Keys 4-digit unit PIN via DTMF</text>
+  <text x="82" y="246" class="body">• Reports milepost &amp; reefer temp (EN/ES)</text>
+  <text x="82" y="266" class="mono-mut" font-size="11">POST /twiml/voice · HMAC-SHA1</text>
+
+  <rect x="64" y="308" width="280" height="228" rx="12" class="panel-dark" />
+  <text x="82" y="336" class="h3-w">Twilio ConversationRelay</text>
+  <rect x="82" y="350" width="244" height="26" rx="6" class="badge-d" />
+  <text x="204" y="368" text-anchor="middle" class="mono-w">&lt;Connect action="/twiml/handoff"&gt;</text>
+  <text x="82" y="400" class="body-w">• Interruptible real-time voice stream</text>
+  <text x="82" y="420" class="body-w">• Google Neural2 (en-US &amp; es-US)</text>
+  <text x="82" y="440" class="body-w">• Interim partial captions (last: false)</text>
+  <text x="82" y="460" class="body-w">• Non-interruptible 911 hazard notice</text>
+  <text x="82" y="480" class="body-w">• Supervisor whisper handoff bridge</text>
+  <text x="82" y="514" class="mono-w" font-size="11">/twiml/handoff/briefing/{ref}</text>
+
+  <rect x="64" y="566" width="280" height="186" rx="12" class="panel-grn" />
+  <text x="82" y="594" class="h3">Roadside Vendor (2-Way SMS)</text>
+  <text x="82" y="616" class="body">• Receives async SMS dispatch ticket</text>
+  <text x="82" y="636" class="body">• Replies: ACCEPT &lt;code&gt; &lt;eta_min&gt;</text>
+  <text x="82" y="656" class="body">• Locks ETA vs 60-min SLA bar</text>
+  <text x="82" y="676" class="body">• Auto-voided if driver barges in with</text>
+  <text x="82" y="696" class="body">  new fault/milepost → Rev 2 re-dispatch</text>
+  <text x="82" y="728" class="mono" style="font-size:10.5px">POST /twilio/vendor-reply · /sms-status</text>
+
+  <!-- Column 2: FastAPI Dispatch Orchestrator -->
+  <rect x="424" y="106" width="670" height="670" rx="16" class="panel" />
+  <text x="448" y="136" class="sec">2 · FASTAPI VOICE DISPATCH ENGINE &amp; COLD-CHAIN RULES</text>
+
+  <rect x="448" y="156" width="622" height="108" rx="12" class="panel-org" />
+  <text x="468" y="184" class="h3">ConversationRelay Protocol Loop · WSS /ws/relay (Live) &amp; /ws/sim (Demo)</text>
+  <text x="468" y="206" class="mono">IN  ▼  setup · prompt (last:false|true) · interrupt · dtmf · error</text>
+  <text x="468" y="226" class="mono">OUT ▲  text (streamed tokens) · language (en-US/es-US) · end (handoff)</text>
+  <text x="468" y="248" class="body" font-size="12">Masks interim PINs/phones · 14s highway silence nudges · 3s glitch cooldown</text>
+
+  <rect x="448" y="286" width="196" height="226" rx="12" class="panel-ice" />
+  <text x="464" y="314" class="h3">Cold-Chain 40°F Rule</text>
+  <text x="464" y="336" class="body">• Deterministic vendor</text>
+  <text x="464" y="356" class="body">  ranker along I-80</text>
+  <text x="464" y="376" class="body">  (MP 120–170 corridor)</text>
+  <text x="464" y="396" class="body">• Cargo ≥ 40°F or alarm</text>
+  <text x="464" y="416" class="body">  forces certified</text>
+  <text x="464" y="436" class="body">  ThermoKing tech only</text>
+  <rect x="464" y="458" width="164" height="36" rx="8" class="badge-b" />
+  <text x="546" y="481" text-anchor="middle" class="mono">Reefer SLA Guard</text>
+
+  <rect x="661" y="286" width="196" height="226" rx="12" class="panel-soft" />
+  <text x="677" y="314" class="h3">Rev 1 → Rev 2 Engine</text>
+  <text x="677" y="336" class="body">• Mid-sentence barge-in</text>
+  <text x="677" y="356" class="body">  rolls back unheard TTS</text>
+  <text x="677" y="376" class="body">• Creates Rev 2 ticket</text>
+  <text x="677" y="396" class="body">• Auto-voids Rev 1</text>
+  <text x="677" y="416" class="body">  vendor acceptance</text>
+  <text x="677" y="436" class="body">• Re-dispatches closer</text>
+  <rect x="677" y="458" width="164" height="36" rx="8" class="badge-o" />
+  <text x="759" y="481" text-anchor="middle" class="mono">ETA 59 → 19 min</text>
+
+  <rect x="874" y="286" width="196" height="226" rx="12" class="panel-soft" />
+  <text x="890" y="314" class="h3">Audit &amp; Redaction</text>
+  <text x="890" y="336" class="body">• Invisible-Unicode</text>
+  <text x="890" y="356" class="body">  scrubbed logs/exports</text>
+  <text x="890" y="376" class="body">• Masks PINs, phones,</text>
+  <text x="890" y="396" class="body">  URLs &amp; CallSids</text>
+  <text x="890" y="416" class="body">• Tracks TTFT, Tool,</text>
+  <text x="890" y="436" class="body">  Turn &amp; Cutover p50/p95</text>
+  <rect x="890" y="458" width="164" height="36" rx="8" class="badge-g" />
+  <text x="972" y="481" text-anchor="middle" class="mono">yardline.audit/v1</text>
+
+  <rect x="448" y="536" width="302" height="216" rx="12" class="panel" />
+  <text x="468" y="564" class="h3">SQLite WAL Dispatch Store</text>
+  <text x="468" y="588" class="body">• Persists unit PIN auth, work orders,</text>
+  <text x="468" y="608" class="body">  voided Rev 1 acceptances, Rev 2 ETA</text>
+  <text x="468" y="628" class="body">  &amp; shift cargo-saved ROI calculations</text>
+  <text x="468" y="648" class="body">• Non-blocking async SMS queue keeps</text>
+  <text x="468" y="668" class="body">  voice TTFT crisp under network jitter</text>
+  <text x="468" y="704" class="mono">GET /api/state/{id} · /api/shifts</text>
+  <text x="468" y="726" class="mono-mut">GET /api/session/{id}/audit</text>
+
+  <rect x="770" y="536" width="300" height="216" rx="12" class="panel-soft" />
+  <text x="790" y="564" class="h3">Twilio Preflight &amp; Shift ROI</text>
+  <text x="790" y="588" class="body">• GET /api/preflight verifies HMAC, WSS,</text>
+  <text x="790" y="608" class="body">  SQLite WAL, LLM, Voice SDK &amp; vendor SMS</text>
+  <text x="790" y="628" class="body">• Shift summary aggregates protected</text>
+  <text x="790" y="648" class="body">  cold-chain load value ($308,000 brief)</text>
+  <text x="790" y="668" class="body">• Secret-free diagnostics JSON</text>
+  <text x="790" y="704" class="mono" style="font-size:10.5px">GET /api/preflight · /api/shift/summary</text>
+  <text x="790" y="726" class="mono-mut">POST /api/session/{id}/vendor-reply</text>
+
+  <!-- Column 3: Live Corridor Console -->
+  <rect x="1156" y="106" width="400" height="670" rx="16" class="panel-soft" />
+  <text x="1180" y="136" class="sec">3 · I-80 DISPATCH BOARD &amp; DELIVERABLES</text>
+
+  <rect x="1176" y="156" width="360" height="202" rx="12" class="panel" />
+  <text x="1194" y="184" class="h3">Live I-80 Corridor Map Console</text>
+  <text x="1194" y="206" class="mono-mut">WSS /ws/console/{id} · WSS /ws/live</text>
+  <text x="1194" y="232" class="body">• Milepost 120–170 vector corridor map</text>
+  <text x="1194" y="252" class="body">• Live Vendor ETA vs 60-Min SLA Bar</text>
+  <text x="1194" y="272" class="body">• Cold-Chain -4°F / +42°F Reefer Badges</text>
+  <text x="1194" y="292" class="body">• Collapsible Driver SMS &amp; Protocol Drawer</text>
+  <text x="1194" y="312" class="body">• 1-Click Drills: Glitch · Silence · Caption</text>
+  <text x="1194" y="334" class="body">• Read-only Watch Live Calls PSTN feed</text>
+
+  <rect x="1176" y="382" width="360" height="164" rx="12" class="panel-org" />
+  <text x="1194" y="410" class="h3">Printable Bilingual A4 Work Order</text>
+  <text x="1194" y="432" class="body">• Unit, milepost, fault, cold-chain temp</text>
+  <text x="1194" y="452" class="body">• Rev 1 Void → Rev 2 Confirmed ETA trail</text>
+  <text x="1194" y="472" class="body">• Live Voice Latency p50/p95 footer</text>
+  <text x="1194" y="514" class="mono">EN / ES Work Order · Print / PDF</text>
+
+  <rect x="1176" y="570" width="360" height="182" rx="12" class="panel" />
+  <text x="1194" y="598" class="h3">Shift Ops Brief &amp; Redacted Audit</text>
+  <text x="1194" y="620" class="body">• Executive Shift Operations &amp; ROI Brief</text>
+  <text x="1194" y="640" class="body">  quantifying protected reefer cargo value</text>
+  <text x="1194" y="660" class="body">• Supervisor whisper screening summary</text>
+  <text x="1194" y="680" class="body">• Exportable yardline.audit/v1 JSON with</text>
+  <text x="1194" y="700" class="body">  verified zero driver phone/PIN leakage</text>
+  <text x="1194" y="730" class="mono">Shift Brief (.md) · Audit Log (.json)</text>
+
+  <!-- Arrows -->
+  <path d="M204 278 V306" class="arrow" marker-end="url(#m-org)" />
+  <path d="M344 396 H414 V210 H446" class="arrow" marker-start="url(#m-org)" marker-end="url(#m-org)" />
+  <text x="350" y="384" class="arrow-lbl">WSS</text>
+  <path d="M344 654 H414 V604 H446" class="arrow-g" marker-start="url(#m-grn)" marker-end="url(#m-grn)" />
+  <text x="348" y="642" class="arrow-lbl">SMS Loop</text>
+  <path d="M1094 246 H1174" class="arrow-b" marker-end="url(#m-blu)" />
+  <text x="1102" y="234" class="arrow-lbl">WS Push</text>
+  <path d="M1070 644 H1174" class="arrow" marker-end="url(#m-org)" />
+  <text x="1098" y="632" class="arrow-lbl">Brief/PDF</text>
+
+  <!-- Footer -->
+  <rect x="44" y="804" width="1512" height="62" rx="12" class="panel" />
+  <circle cx="76" cy="835" r="6" fill="#EA580C" />
+  <text x="92" y="840" class="mono">Twilio ConversationRelay + Supervisor Whisper</text>
+  <circle cx="484" cy="835" r="6" fill="#15803D" />
+  <text x="500" y="840" class="mono">Two-Way Vendor SMS ACCEPT &amp; Rev 2 Auto-Void</text>
+  <circle cx="912" cy="835" r="6" fill="#0284C7" />
+  <text x="928" y="840" class="mono">Live I-80 Console + Cold-Chain Rules</text>
+  <text x="1532" y="840" text-anchor="end" class="mono-mut">github.com/Keyrook-Labs/yardline</text>
+</svg>
