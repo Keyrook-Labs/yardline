@@ -276,6 +276,7 @@ export default function App() {
           setConsoleKey={ctl.actions.setConsoleKey}
           onSimulateGlitch={ctl.actions.simulateGlitch}
           onSimulateSilenceNudge={ctl.actions.simulateSilenceNudge}
+          onSimulatePartialCaption={ctl.actions.simulatePartialCaption}
         />
 
         <ShiftBriefDrawer open={briefOpen} onClose={() => setBriefOpen(false)} />

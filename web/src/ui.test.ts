@@ -66,7 +66,7 @@ describe('relay telemetry', () => {
     expect(commitKeys(normalizeSnapshot({ sessionId: 'x', state: {} }))).toEqual([]);
   });
 
-  const inspector = (hmacVerified: boolean, signatureEnforced: boolean) =>
+  const inspector = (hmacVerified: boolean, signatureEnforced: boolean, liveReady?: boolean) =>
     renderToStaticMarkup(
       createElement(ProtocolInspector, {
         open: true,
@@ -74,7 +74,7 @@ describe('relay telemetry', () => {
         sessionId: final.sessionId,
         health: {
           status: 'ok', twilioConfigured: false, voiceSdkConfigured: false, outboundEnabled: false, smsEnabled: false,
-          phoneNumber: null, llmProvider: 'mock', activeCalls: 1, version: '1.1.0', signatureEnforced,
+          phoneNumber: null, llmProvider: 'mock', activeCalls: 1, version: '2.10.0', signatureEnforced,
         },
         latency: final.latency,
         events: final.protocolEvents,
@@ -87,14 +87,34 @@ describe('relay telemetry', () => {
         setConsoleKey: () => undefined,
         onSimulateGlitch: () => undefined,
         onSimulateSilenceNudge: () => true,
+        onSimulatePartialCaption: () => true,
+        initialPreflight: liveReady === undefined ? null : {
+          version: '2.10.0',
+          liveReady,
+          checks: {
+            twilioWebhookSignature: { enforced: liveReady, ready: liveReady },
+            conversationRelayWss: { path: '/ws/relay', registered: true, httpsConfigured: liveReady, ready: liveReady },
+            voiceSdkBrowserToken: { path: '/api/twilio/token', configured: liveReady, ready: liveReady },
+            smsVendorAcceptWebhook: { path: '/twilio/vendor-reply', registered: true, ready: true },
+            llmProvider: { provider: liveReady ? 'openai' : 'mock', mode: liveReady ? 'live' : 'mock', ready: liveReady },
+            sqliteWrite: { ready: true },
+          },
+        },
       }),
     );
 
   it('shows the live counters in the Protocol Inspector header', () => {
-    const html = inspector(false, false);
+    const html = inspector(false, false, false);
     expect(html).toContain('Protocol Inspector');
     for (const text of ['TTFT', '18 ms', 'Barge-in Rollbacks', 'Language Switches', 'en-US → es-US']) expect(html).toContain(text);
     expect(html).toMatch(/id="sim-line-glitch"[^>]*>Test Line Glitch<\/button><button[^>]*id="sim-silence-nudge"[^>]*>Test Silence Nudge/);
+    expect(html).toContain('id="sim-partial-caption"');
+    expect(html).toContain('Test Live Caption');
+    expect(html).toContain('id="preflight-card"');
+    expect(html).toContain('id="preflight-refresh"');
+    expect(html).toContain('DEMO MODE');
+    expect(html).toContain('SQLite WAL · ok');
+    expect(inspector(true, true, true)).toContain('LIVE READY');
   });
 
   it('claims HMAC Verified only for a verified call', () => {

@@ -173,12 +173,12 @@ def build_shift_summary(records, calls, *, version, now):
         "supervisorEscalations": sum(bool(incident["escalation"]) for incident in incidents) + unverified,
         "unverifiedEscalations": unverified,
     }
-    return _redact({
+    return {
         "schema": SCHEMA,
         "generatedAt": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "server": {"version": version},
         "window": {"hours": SHIFT_HOURS},
         "assumptions": list(ASSUMPTIONS),
         "totals": totals,
-        "incidents": incidents,
-    })
+        "incidents": _redact(incidents),
+    }

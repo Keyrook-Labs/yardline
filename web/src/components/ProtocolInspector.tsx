@@ -1,10 +1,23 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowDownLeft, ArrowUpRight, Check, Download, KeyRound, Lock, PhoneOutgoing, ShieldCheck, Unlock, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { ArrowDownLeft, ArrowUpRight, Check, Download, KeyRound, Lock, PhoneOutgoing, RefreshCw, ShieldCheck, Unlock, X } from 'lucide-react';
 import type { HealthResponse, LatencyStats, LinkStatus, ProtocolEvent, TranscriptEntry } from '../types';
 import { E164_PATTERN, isValidConsoleKey } from '../relayClient';
 import { fmtClock, fmtMs, prettyJson } from '../format';
 import { countRollbacks, languageSwitches } from '../lib/telemetry';
 import { exportAuditLog, type AuditExportResult } from '../lib/auditExport';
+
+export interface YardlinePreflight {
+  version: string;
+  liveReady: boolean;
+  checks: {
+    twilioWebhookSignature: { enforced: boolean; ready: boolean };
+    conversationRelayWss: { path: string; registered: boolean; httpsConfigured: boolean; ready: boolean };
+    voiceSdkBrowserToken: { path: string; configured: boolean; ready: boolean };
+    smsVendorAcceptWebhook: { path: string; registered: boolean; ready: boolean };
+    llmProvider: { provider: string; mode: string; ready: boolean };
+    sqliteWrite: { ready: boolean };
+  };
+}
 
 type Filter = 'all' | 'inbound' | 'outbound';
 
@@ -25,6 +38,8 @@ interface Props {
   setConsoleKey: (key: string) => void;
   onSimulateGlitch?: () => Promise<boolean> | void;
   onSimulateSilenceNudge?: () => boolean;
+  onSimulatePartialCaption?: () => boolean;
+  initialPreflight?: YardlinePreflight | null;
 }
 
 /** Only claims verification for a call whose upgrade was actually checked. */
@@ -62,8 +77,8 @@ function Telemetry({ latency, events, transcripts }: Pick<Props, 'latency' | 'ev
 }
 
 /** Keyed by session in the drawer, so a confirmation never outlives the call it names. */
-function AuditExport({ sessionId, onSimulateGlitch, onSimulateSilenceNudge, simulatorOpen }:
-  Pick<Props, 'sessionId' | 'onSimulateGlitch' | 'onSimulateSilenceNudge'> & { simulatorOpen: boolean }) {
+function AuditExport({ sessionId, onSimulateGlitch, onSimulateSilenceNudge, onSimulatePartialCaption, simulatorOpen }:
+  Pick<Props, 'sessionId' | 'onSimulateGlitch' | 'onSimulateSilenceNudge' | 'onSimulatePartialCaption'> & { simulatorOpen: boolean }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<AuditExportResult | null>(null);
   const run = async () => {
@@ -99,6 +114,18 @@ function AuditExport({ sessionId, onSimulateGlitch, onSimulateSilenceNudge, simu
             title="Simulate a driver silence timeout on the current call"
           >
             Test Silence Nudge
+          </button>
+        )}
+        {onSimulatePartialCaption && (
+          <button
+            type="button"
+            id="sim-partial-caption"
+            className="dbtn"
+            onClick={() => onSimulatePartialCaption()}
+            disabled={!simulatorOpen}
+            title="Send a ConversationRelay interim speech frame (last: false) with synthetic PIN & phone digits to verify redaction"
+          >
+            Test Live Caption
           </button>
         )}
       </div>
@@ -177,11 +204,28 @@ export function ProtocolInspector(props: Props) {
   const [key, setKey] = useState('');
   const [dialResult, setDialResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [dialing, setDialing] = useState(false);
+  const [preflight, setPreflight] = useState<YardlinePreflight | null>(props.initialPreflight ?? null);
+  const [preflightBusy, setPreflightBusy] = useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
 
+  const loadPreflight = useCallback(async () => {
+    setPreflightBusy(true);
+    try {
+      const r = await fetch('/api/preflight', { cache: 'no-store' });
+      if (r.ok) setPreflight((await r.json()) as YardlinePreflight);
+    } catch {
+      /* offline or unit-test render */
+    } finally {
+      setPreflightBusy(false);
+    }
+  }, []);
+
   useEffect(() => {
-    if (open) closeRef.current?.focus();
-  }, [open]);
+    if (open) {
+      closeRef.current?.focus();
+      if (!props.initialPreflight) void loadPreflight();
+    }
+  }, [open, props.initialPreflight, loadPreflight]);
 
   const shown = useMemo(() => {
     const list = filter === 'all' ? events : events.filter((e) => e.direction === filter);
@@ -231,8 +275,47 @@ export function ProtocolInspector(props: Props) {
           sessionId={props.sessionId}
           onSimulateGlitch={props.onSimulateGlitch}
           onSimulateSilenceNudge={props.onSimulateSilenceNudge}
+          onSimulatePartialCaption={props.onSimulatePartialCaption}
           simulatorOpen={props.relayStatus === 'open'}
         />
+
+        <section className="drawer-section" id="preflight-card" aria-label="Twilio live preflight readiness">
+          <div className="preflight-head">
+            <h3 className="drawer-h" style={{ margin: 0 }}>Twilio Preflight (/api/preflight)</h3>
+            <div className="preflight-head-right">
+              {preflight && (
+                <span className={`preflight-pill${preflight.liveReady ? ' is-ready' : ' is-demo'}`}>
+                  {preflight.liveReady ? 'LIVE READY' : 'DEMO MODE'}
+                </span>
+              )}
+              <button type="button" id="preflight-refresh" className="dbtn" onClick={() => void loadPreflight()} disabled={preflightBusy}>
+                <RefreshCw size={12} /> {preflightBusy ? 'Checking…' : 'Re-check'}
+              </button>
+            </div>
+          </div>
+          {preflight && (
+            <ul className="preflight-grid mono">
+              <li className={preflight.checks.twilioWebhookSignature.ready ? 'is-ok' : 'is-warn'}>
+                HMAC · {preflight.checks.twilioWebhookSignature.enforced ? 'enforced' : 'off (sim)'}
+              </li>
+              <li className={preflight.checks.conversationRelayWss.registered ? 'is-ok' : 'is-bad'}>
+                WSS · {preflight.checks.conversationRelayWss.path} {preflight.checks.conversationRelayWss.httpsConfigured ? 'HTTPS' : 'local'}
+              </li>
+              <li className={preflight.checks.sqliteWrite.ready ? 'is-ok' : 'is-bad'}>
+                SQLite WAL · {preflight.checks.sqliteWrite.ready ? 'ok' : 'failed'}
+              </li>
+              <li className={preflight.checks.llmProvider.ready ? 'is-ok' : 'is-warn'}>
+                LLM · {preflight.checks.llmProvider.provider} ({preflight.checks.llmProvider.mode})
+              </li>
+              <li className={preflight.checks.voiceSdkBrowserToken.ready ? 'is-ok' : 'is-warn'}>
+                Voice SDK · {preflight.checks.voiceSdkBrowserToken.configured ? 'ready' : 'off'}
+              </li>
+              <li className={preflight.checks.smsVendorAcceptWebhook.registered ? 'is-ok' : 'is-warn'}>
+                Vendor SMS · {preflight.checks.smsVendorAcceptWebhook.registered ? 'route ok' : 'missing'}
+              </li>
+            </ul>
+          )}
+        </section>
 
         <section className="drawer-section">
           <div className={`security${signed ? ' on' : ''}`}>

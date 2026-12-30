@@ -659,6 +659,10 @@ export class RelayClient {
     return this.send({ type: 'info', event: 'silence_timeout' });
   }
 
+  sendPartialPrompt(voicePrompt: string, lang: LanguageCode = 'en-US'): boolean {
+    return this.send({ type: 'prompt', voicePrompt, lang, last: false });
+  }
+
   close(): void {
     const ws = this.ws;
     this.ws = null;

@@ -1,4 +1,4 @@
-# Yardline v2.9.0 · 30-second judge walkthrough
+# Yardline v2.10.0 · 30-second judge walkthrough
 
 **Twilio Voice AI Hackathon · Track 1 · The Voice AI Agent**
 
@@ -12,7 +12,7 @@ Start Yardline with the [no-keys Quickstart](README.md#quickstart-no-keys), then
 | Supervisor whisper | Compressor smoke triggers the warm handoff. Read the **Supervisor Whisper Brief** in the console. On a configured live transfer, the supervisor hears this briefing privately before the caller is bridged. |
 | Line glitch recovery | During a live simulated call, open **Protocol** and click **Test Line Glitch** to send an authentic ConversationRelay `error` frame (`64101`): Yardline cancels broken playback, speaks a natural bilingual EN/ES recovery prompt with keypad PIN fallback, throttles rapid error storms, and logs `errorRecoveryCount` in the telemetry strip and audit JSON. |
 
-**Check turn-taking.** On a live Twilio call, open **Transcript** to see the redacted “Driver speaking…” preview while the caller talks. On an open simulator call, click **Protocol → Test Silence Nudge** before entering a PIN or after booking a ticket to hear the check-in for that stage. The telemetry strip shows the check-in count.
+**Check turn-taking & live preflight.** On a live Twilio call, open **Transcript** to see the redacted “Driver speaking…” preview while the caller talks. On an open simulator call, open **Protocol** to inspect the live **Twilio Preflight (`/api/preflight`)** card (`DEMO MODE` / `LIVE READY`, HMAC, `/ws/relay`, SQLite WAL, Voice SDK, Vendor SMS) with **Re-check**, click **Test Live Caption** (`#sim-partial-caption`) to verify redacted `Driver speaking…` interim captions without a microphone, or click **Test Silence Nudge** before entering a PIN or after booking a ticket to hear the stage-aware check-in and watch the telemetry strip count increment.
 
 **Open the evidence.** Click **Work order → Print work order**, then **Save as PDF** in the print dialog. The single A4 page includes revision history and the latency p50/p95 footer. Open **Protocol → Export Audit Log (.json)** for the per-turn timing, cutover samples and session summary under `voiceTelemetry`.
 

@@ -626,6 +626,15 @@ export function useDispatch() {
     return relayRef.current?.simulateSilenceTimeout() ?? false;
   }, [takeover]);
 
+  const simulatePartialCaption = useCallback(() => {
+    takeover();
+    const lang: LanguageCode = snapshot?.state.language === 'es-US' ? 'es-US' : 'en-US';
+    const sample = lang === 'es-US'
+      ? 'Mi PIN es 4812 y teléfono 402-555-0199 — alarma del reefer en la milla 146'
+      : 'Driver PIN 4812 callback 402-555-0199 — reefer alarm at milepost 146';
+    return relayRef.current?.sendPartialPrompt(sample, lang) ?? false;
+  }, [snapshot?.state.language, takeover]);
+
   const sendText = useCallback(
     async (text: string, lang?: LanguageCode) => {
       const body = text.trim();
@@ -981,6 +990,7 @@ export function useDispatch() {
       bargeIn,
       simulateGlitch,
       simulateSilenceNudge,
+      simulatePartialCaption,
       pttStart,
       pttStop,
       runCue,

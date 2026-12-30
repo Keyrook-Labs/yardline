@@ -1,4 +1,4 @@
-# Yardline v2.9.0
+# Yardline v2.10.0
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16181c.svg)](LICENSE)
 
@@ -17,6 +17,13 @@ A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a
 ![Shift operations & ROI brief drawer: $308,000 cold-chain load value protected, 38 SLA minutes saved, 2 dispatches, 1 EN↔ES mid-call handoff, then Unit 418 and Unit 205 ledger rows with vendor acceptance and the Export Shift Brief (.md) button](docs/screenshot-shift-brief.png)
 
 ![Yardline Architecture](docs/architecture.svg)
+
+## New in v2.10.0
+
+- **Live Twilio Preflight Card (`#preflight-card`) in Protocol Inspector.** Opening **Protocol** fetches `GET /api/preflight` directly with a 1-click **Re-check** control (`#preflight-refresh`), displaying `LIVE READY` / `DEMO MODE`, Twilio HMAC enforcement, `/ws/relay` WSS registration, SQLite WAL write check, LLM provider mode, Voice SDK browser token readiness, and inbound vendor `ACCEPT` SMS route status without exposing any secret.
+- **1-Click `Test Live Caption` Redaction Drill (`#sim-partial-caption`).** Inside **Protocol**, fire a real ConversationRelay interim speech frame (`{"type":"prompt","last":false}`) containing synthetic driver PIN and callback phone digits without a microphone: the **Transcript** immediately displays the `Driver speaking…` live caption with all sensitive digits scrubbed server-side before broadcast.
+
+![Yardline v2.10.0 Protocol Inspector with live Twilio Preflight readiness card and 1-click Test Live Caption redaction drill in Transcript](docs/screenshot-preflight-caption-v210.png)
 
 ## New in v2.9.0
 
