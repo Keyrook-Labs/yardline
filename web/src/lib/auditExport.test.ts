@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProtocolInspector } from '../components/ProtocolInspector';
 import { auditFilename, exportAuditLog, saveBlob } from './auditExport';
-import { canonicalAuditJson, sha256Hex } from './auditSeal';
+import { canonicalAuditJson, formatSealCheckMessage, sha256Hex, verifyAuditSeal } from './auditSeal';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -75,6 +75,14 @@ describe('audit export', () => {
       ok: true,
       message: `Saved ${NAME} · PINs redacted · SHA-256 ${sha.slice(0, 8)}… SEAL MISMATCH`,
     });
+
+    const okSeal = await verifyAuditSeal(sealed);
+    expect(okSeal.status).toBe('verified');
+    expect(formatSealCheckMessage(NAME, okSeal)).toContain('✓ (0 bytes tampered)');
+    const badSeal = await verifyAuditSeal(tampered);
+    expect(badSeal.status).toBe('mismatch');
+    expect(badSeal.actual).toMatch(/^[0-9a-f]{64}$/);
+    expect(formatSealCheckMessage(NAME, badSeal)).toContain('TAMPER DETECTED');
   });
 
   it('saves nothing and says why on a refusal, a server error or a dead network', async () => {

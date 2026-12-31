@@ -6,6 +6,7 @@
 export interface SealVerification {
   status: 'verified' | 'mismatch' | 'unsealed';
   sha256?: string;
+  actual?: string;
 }
 
 export function canonicalAuditJson(rawJson: string): string {
@@ -114,11 +115,22 @@ export async function verifyAuditSeal(rawJson: string): Promise<SealVerification
     return { status: 'verified', sha256: expected };
   }
   const actual = await sha256Hex(canonicalAuditJson(rawJson));
-  return { status: actual.toLowerCase() === expected.toLowerCase() ? 'verified' : 'mismatch', sha256: expected };
+  return { status: actual.toLowerCase() === expected.toLowerCase() ? 'verified' : 'mismatch', sha256: expected, actual };
 }
 
 export function formatSealSuffix(seal: SealVerification): string {
   if (seal.status === 'unsealed' || !seal.sha256) return '';
   const short = seal.sha256.slice(0, 8);
   return seal.status === 'verified' ? ` · SHA-256 ${short}… ✓` : ` · SHA-256 ${short}… SEAL MISMATCH`;
+}
+
+export function formatSealCheckMessage(filename: string, seal: SealVerification): string {
+  if (seal.status === 'verified' && seal.sha256) {
+    return `Verified ${filename} · SHA-256 ${seal.sha256.slice(0, 8)}… ✓ (0 bytes tampered)`;
+  }
+  if (seal.status === 'mismatch' && seal.sha256) {
+    const got = seal.actual ? `, got ${seal.actual.slice(0, 8)}…` : '';
+    return `TAMPER DETECTED in ${filename} · expected ${seal.sha256.slice(0, 8)}…${got}`;
+  }
+  return `No valid SHA-256 audit seal found in ${filename}`;
 }

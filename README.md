@@ -1,4 +1,4 @@
-# Yardline v2.12.2
+# Yardline v2.13.0
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16181c.svg)](LICENSE)
 [![Tests](https://img.shields.io/badge/Tests-471%20Passing-15803d.svg)](#verification)
@@ -7,17 +7,18 @@ Hands-free fleet and roadside dispatch over the phone, built on Twilio Conversat
 
 A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a roadside vendor, opens a ticket and texts a dispatch card. The job counts as confirmed only when that vendor texts `ACCEPT`. The driver can interrupt with a correction in English or Spanish, which voids the old acceptance and asks again. An emergency goes to a supervisor who hears a private briefing first.
 
-![Yardline v2.11 graphic-first I-80 Nebraska corridor dispatch board: live vendor ETA vs 60-min SLA bar, cold-chain -4°F badge, and icon-led workflow steps](docs/screenshot-graphic-dispatch-v211.png)
+## Visual Showcase
 
-![Yardline v2.11 Protocol Inspector: live Twilio Preflight readiness card, Voice Latency waterfall, Hide tokens toggle, and 1-click Glitch / Silence / Live Caption drills](docs/screenshot-inspector-clean-v211.png)
+| Full-Bleed I-80 Corridor Dispatch Board | Protocol Inspector · Preflight & Offline `Verify Seal` |
+| :---: | :---: |
+| ![Yardline v2.11 graphic-first I-80 Nebraska corridor dispatch board](docs/screenshot-graphic-dispatch-v211.png) | ![Yardline Protocol Inspector with live Twilio Preflight, WebCrypto SHA-256 export and offline Verify Seal](docs/screenshot-audit-seal-v212.png) |
+| Live vendor ETA vs 60-min SLA bar, cold-chain `-4°F` badge, bilingual EN/ES barge-in rollback, and two-way SMS `ACCEPT` state machine. | Live `/api/preflight` checks, Glitch/Silence/Caption drills, redacted `yardline.audit/v1` export, and **offline WebCrypto `Verify Seal`** tamper detector. |
 
 ![Yardline Twilio ConversationRelay and Two-Way SMS Dispatch Architecture](docs/architecture-diagram.png)
 
-## New in v2.12.2
+## New in v2.12.2–v2.13.0
 
-- **Client-Side WebCrypto `SHA-256` Self-Verifying Audit Seal & Voice Prompt-Injection Resistance.** Every `yardline.audit/v1` export is sealed server-side with a canonical SHA-256 digest (`integrity.canonicalSha256`) and independently verified in the browser via `crypto.subtle.digest("SHA-256")` (`auditSeal.ts`), rendering `SHA-256 <8hex>… ✓` (or `SEAL MISMATCH` on 1-byte tampering). Deterministic cold-chain (`≥40°F`) and PIN/CDL redaction guards are regression-tested against adversarial voice prompt injections (`tests/test_audit_integrity.py`, `471/471` tests PASS).
-
-![Yardline v2.12.2 Protocol Inspector showing live Twilio Preflight and client-side WebCrypto SHA-256 verified audit export (SHA-256 … ✓) at 1280×800](docs/screenshot-audit-seal-v212.png)
+- **Client-Side WebCrypto `SHA-256` Self-Verifying Audit Seal, Offline `Verify Seal` Button & Voice Prompt-Injection Resistance.** Every `yardline.audit/v1` export is sealed server-side (`integrity.canonicalSha256`) and independently verified in-browser via `crypto.subtle.digest("SHA-256")` (`auditSeal.ts`), rendering `SHA-256 <8hex>… ✓` (or `SEAL MISMATCH` on 1-byte tampering). Judges can also click **`Verify Seal`** in the Protocol Inspector to check any downloaded or edited `.json` file offline. Deterministic cold-chain (`≥40°F`) and PIN/CDL redaction guards are regression-tested against adversarial voice prompt injections (`tests/test_audit_integrity.py`, `471/471` tests PASS).
 
 ## New in v2.11.0
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
 import {
   ArrowDownLeft, ArrowUpRight, AudioLines, Check, ChevronDown, CircleAlert, CircleCheck,
   CircleX, Download, KeyRound, Languages, Lock, PhoneOutgoing, RefreshCw, Scissors,
@@ -9,6 +9,7 @@ import { E164_PATTERN, isValidConsoleKey } from '../relayClient';
 import { fmtClock, fmtMs, prettyJson } from '../format';
 import { countRollbacks, languageSwitches } from '../lib/telemetry';
 import { exportAuditLog, type AuditExportResult } from '../lib/auditExport';
+import { formatSealCheckMessage, verifyAuditSeal } from '../lib/auditSeal';
 
 export interface YardlinePreflight {
   version: string;
@@ -88,17 +89,41 @@ function AuditExport({ sessionId, onSimulateGlitch, onSimulateSilenceNudge, onSi
   Pick<Props, 'sessionId' | 'onSimulateGlitch' | 'onSimulateSilenceNudge' | 'onSimulatePartialCaption'> & { simulatorOpen: boolean }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<AuditExportResult | null>(null);
+  const verifyRef = useRef<HTMLInputElement | null>(null);
   const run = async () => {
     setBusy(true);
     setResult(await exportAuditLog(sessionId));
     setBusy(false);
   };
+  const onVerifyFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const seal = await verifyAuditSeal(await file.text());
+      setResult({ ok: seal.status === 'verified', message: formatSealCheckMessage(file.name, seal) });
+    } catch (err) {
+      setResult({ ok: false, message: `Verification failed: ${String(err)}` });
+    }
+  };
   return (
     <section className="drawer-section audit">
       <div className="audit-actions">
-        <button type="button" className="dbtn dbtn-ink audit-btn" onClick={() => void run()} disabled={busy || !sessionId}>
-          <Download size={14} /> Export Audit Log (.json)
-        </button>
+        <div className="audit-btn-row">
+          <button type="button" className="dbtn dbtn-ink" onClick={() => void run()} disabled={busy || !sessionId}>
+            <Download size={14} /> Export Audit Log (.json)
+          </button>
+          <button
+            type="button"
+            id="verify-audit-seal"
+            className="dbtn"
+            onClick={() => verifyRef.current?.click()}
+            title="Verify any exported Yardline audit JSON offline with WebCrypto SHA-256"
+          >
+            <ShieldCheck size={14} /> Verify Seal
+          </button>
+          <input ref={verifyRef} type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={(e) => void onVerifyFile(e)} />
+        </div>
         {onSimulateGlitch && (
           <button
             type="button"

@@ -2695,6 +2695,18 @@ details[open] > summary > .detail-chevron,
   font-size: 11.5px;
 }
 
+.audit .audit-btn-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1.45fr 1fr;
+  gap: 5px;
+}
+
+.audit .audit-btn-row .dbtn {
+  font-size: 12px;
+  padding: 0 8px;
+}
+
 .audit .audit-btn {
   grid-column: 1 / -1;
   font-size: 12px;
