@@ -41,6 +41,12 @@ GREETINGS = {
     "en-US": "Yardline fleet dispatch. Say or enter your four-digit driver PIN, or tell me if this is an emergency.",
     "es-US": "Central de flota Yardline. Diga o marque su PIN de cuatro dígitos, o dígame si es una emergencia.",
 }
+# Twilio callbacks can be retried or overtake the send of the end frame.
+TRANSFER_TRANSITIONS = {
+    "announcing": {"bridging", "no_number", "answered", "completed", "unavailable"},
+    "bridging": {"answered", "completed", "unavailable"},
+    "answered": {"completed", "unavailable"},
+}
 ERROR_RECOVERIES = {
     "en-US": "Dispatch here—you broke up on the highway. Say that again, or key your four-digit driver PIN on the keypad.",
     "es-US": "Aquí la central—se cortó la señal en carretera. Repítame eso, o marque su PIN de cuatro dígitos en el teclado.",
@@ -382,7 +388,7 @@ class Relay:
 
     def set_handoff_status(self, call_sid, status):
         call = self.find_call(call_sid)
-        if call and call.handoff:
+        if call and call.handoff and status in TRANSFER_TRANSITIONS.get(call.handoff_status, ()):
             call.handoff_status = status
             self.event(call, "transfer", status=status)
         return call
@@ -599,7 +605,8 @@ class Relay:
         call.active = False
         # Twilio dials the supervisor from here. The simulator has no phone leg to dial.
         dials = valid_e164(os.getenv("SUPERVISOR_TRANSFER_NUMBER"))
-        call.handoff_status = "simulated" if call.simulated else "bridging" if dials else "no_number"
+        if call.handoff_status == "announcing":
+            call.handoff_status = "simulated" if call.simulated else "bridging" if dials else "no_number"
         self.event(call, "end", severity=packet["severity"], ticketId=packet["ticketId"])
 
     async def hand_off(self, call, ticket, reason, severity, spoken, started):
@@ -767,8 +774,8 @@ class Relay:
         result = escalate_warm_handoff(ticket, state, reason, "URGENT")
         self.record_tool(caller_hash, call_sid, "escalate_warm_handoff",
                          {"reason": reason, "severity": "URGENT"}, result)
-        # A packet on a live call means "transferring", so only an ended call is marked for follow-up.
-        if call and not call.active:
+        # Keep the packet Twilio received: Dial fallback still needs its original severity after end.
+        if call and not call.active and call.handoff is None:
             call.handoff, call.handoff_status = result["handoffPacket"], "follow_up"
 
     def finish_turn(self, call, outcome, total_ms):

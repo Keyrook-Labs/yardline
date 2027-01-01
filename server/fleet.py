@@ -149,7 +149,7 @@ SPOKEN_DIGITS = (
 DIGITS = {word: str(digit) for digit, names in enumerate(SPOKEN_DIGITS) for word in names.split()}
 DIGIT_PHRASE = re.compile(r"\b(" + "|".join(DIGITS) + r")\b")
 
-LICENSE_FIELD = re.compile(r"\b(?:CDL|licen[cs]e|licencia|permiso de conducir)\b", re.I)
+LICENSE_FIELD = re.compile(r"\b(?:CDL|licen[cs]e|licencia|permiso de conducir|plates?|placas?|matr[ií]cula)\b", re.I)
 LICENSE_TAIL = re.compile(f"(?:{LICENSE_FIELD.pattern}).*", re.I | re.S)
 # Numbers are bounded by digits only, so a word welded onto one cannot excuse it.
 NUMBER_RULES = (
@@ -193,7 +193,13 @@ def whisper_briefing(summary):
 
 def protect_transcript(text):
     """A separate store policy keeps recognized spoken PIN phrases out of logs."""
-    return _scrub(text, NUMBER_RULES + SPEECH_RULES)
+    cleaned = _scrub(text, NUMBER_RULES + SPEECH_RULES)
+    # The recognizer also accepts grouped and mixed speech ("48 one two"). Check what
+    # survived masking, exempting dispatch references unless they contain a fleet PIN.
+    speech = re.sub(r"\bDSP-(\d{4})\b", lambda m: m[1] if m[1] in PINS.values() else " ", cleaned)
+    if extract_pin(TEMPERATURE.sub(" ", normalize(speech)), None):
+        return "[redacted]"
+    return cleaned
 
 
 def verify_driver(pin, unit_hint=None):
@@ -493,8 +499,8 @@ REEFER_TECH = r"\b(thermo[ -]?king|termo[ -]?king|reefer tech(?:nician)?|tecnico
 def extract_pin(text, dtmf):
     if dtmf is not None:
         return dtmf
-    # A number inside a license disclosure must not become an authentication attempt.
-    text = normalize(LICENSE_FIELD.split(text, maxsplit=1)[0])
+    # Apply the same disclosure boundary as the transcript, including invisible separators.
+    text = mask(LICENSE_TAIL, "", normalize(text))
     words = "|".join(DIGITS)
     spoken = re.search(rf"\b(?:(?:{words})[ ,.-]+){{3}}(?:{words})\b", text)
     if spoken:

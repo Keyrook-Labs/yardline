@@ -8,7 +8,7 @@ import type { HealthResponse, LatencyStats, LinkStatus, ProtocolEvent, Transcrip
 import { E164_PATTERN, isValidConsoleKey } from '../relayClient';
 import { fmtClock, fmtMs, prettyJson } from '../format';
 import { countRollbacks, languageSwitches } from '../lib/telemetry';
-import { exportAuditLog, type AuditExportResult } from '../lib/auditExport';
+import { exportAuditLog } from '../lib/auditExport';
 import { formatSealCheckMessage, verifyAuditSeal } from '../lib/auditSeal';
 
 export interface YardlinePreflight {
@@ -88,22 +88,28 @@ function Telemetry({ latency, events, transcripts }: Pick<Props, 'latency' | 'ev
 function AuditExport({ sessionId, onSimulateGlitch, onSimulateSilenceNudge, onSimulatePartialCaption, simulatorOpen }:
   Pick<Props, 'sessionId' | 'onSimulateGlitch' | 'onSimulateSilenceNudge' | 'onSimulatePartialCaption'> & { simulatorOpen: boolean }) {
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<AuditExportResult | null>(null);
+  const [result, setResult] = useState<{ verified: boolean; message: string } | null>(null);
   const verifyRef = useRef<HTMLInputElement | null>(null);
   const run = async () => {
     setBusy(true);
-    setResult(await exportAuditLog(sessionId));
+    setResult(null);
+    const { sealStatus, message } = await exportAuditLog(sessionId);
+    setResult({ verified: sealStatus === 'verified', message });
     setBusy(false);
   };
   const onVerifyFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    setBusy(true);
+    setResult(null);
     try {
       const seal = await verifyAuditSeal(await file.text());
-      setResult({ ok: seal.status === 'verified', message: formatSealCheckMessage(file.name, seal) });
+      setResult({ verified: seal.status === 'verified', message: formatSealCheckMessage(file.name, seal) });
     } catch (err) {
-      setResult({ ok: false, message: `Verification failed: ${String(err)}` });
+      setResult({ verified: false, message: `Verification failed: ${String(err)}` });
+    } finally {
+      setBusy(false);
     }
   };
   return (
@@ -116,6 +122,7 @@ function AuditExport({ sessionId, onSimulateGlitch, onSimulateSilenceNudge, onSi
           <button
             type="button"
             id="verify-audit-seal"
+            disabled={busy}
             className="dbtn"
             onClick={() => verifyRef.current?.click()}
             title="Verify any exported Yardline audit JSON offline with WebCrypto SHA-256"
@@ -161,9 +168,9 @@ function AuditExport({ sessionId, onSimulateGlitch, onSimulateSilenceNudge, onSi
           </button>
         )}
       </div>
-      <p className={`audit-note${result ? (result.ok ? ' ok' : ' failed') : ''}`} role="status">
-        {result?.ok && <Check size={13} strokeWidth={2.6} />}
-        {result ? result.message : 'Call data redacted on the server'}
+      <p className={`audit-note${result ? (result.verified ? ' ok' : ' failed') : ''}`} role="status">
+        {result?.verified && <Check size={13} strokeWidth={2.6} />}
+        {busy ? 'Checking audit seal…' : result?.message ?? 'Call data redacted on the server'}
       </p>
     </section>
   );

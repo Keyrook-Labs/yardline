@@ -318,6 +318,33 @@ def test_license_disclosure_does_not_verify_or_persist(client):
         assert "TX84A" not in json.dumps(snap)
 
 
+@pytest.mark.parametrize("spoken", ["4 eight 1 two", "48 12", "48 one two"])
+def test_recognized_pin_stays_out_of_live_and_persisted_speech(client, spoken):
+    with call(client) as ws:
+        assert "418" in verify(ws, spoken)
+        snap = state(client)
+        assert snap["state"]["verified"]
+        assert spoken not in json.dumps(snap)
+        assert spoken not in json.dumps(audit(client))
+        logs = client.app.state.relay.db
+        stored = logs.dashboard(logs.caller_hash(PHONE), "CA-test")
+        assert spoken not in json.dumps(stored)
+
+
+@pytest.mark.parametrize("label", ["plate", "pl\u200bate", "placa", "matrícula"])
+def test_plate_disclosure_is_neither_a_pin_nor_public_speech(client, label):
+    with call(client) as ws:
+        text = f"My {label} is 4812 ZTR-123"
+        ws.send_json({"type": "prompt", "voicePrompt": text, "last": False})
+        preview = until(lambda: state(client)["partialPrompt"])
+        prompt(ws, text)
+        speech(ws)
+        snap = state(client)
+        assert not snap["state"]["verified"] and not snap["toolCalls"]
+        assert "ZTR" not in preview
+        assert "ZTR" not in json.dumps([snap, audit(client)])
+
+
 def test_nearest_vendor_prefers_full_capability_then_eta():
     vendors = find_nearest_vendors(146, "reefer_and_tire")["vendors"]
     assert vendors[0]["vendorId"] == "VND-PRAIRIE"
@@ -2171,6 +2198,49 @@ def test_unanswered_transfer_fallback_speaks_the_call_language(client, monkeypat
     transfer(client, monkeypatch, language="es-US")
     say = dialed(client, "no-answer").find("Say")
     assert say.get("language") == "es-US" and "llame al 911" in say.text
+
+
+def test_last_vendor_decline_after_end_preserves_emergency_on_dial_timeout(client, monkeypatch):
+    monkeypatch.setenv("SUPERVISOR_TRANSFER_NUMBER", OTHER)
+    monkeypatch.setenv("VENDOR_SMS_NUMBER", VENDOR)
+    with call(client, sid="CA-transfer") as ws:
+        verify(ws)
+        dispatch(ws, "I need a tow at milepost 142")
+        packet = handoff_packet(ws, "The truck is on fire")
+    assert packet["severity"] == "EMERGENCY"
+    assert "declined" in texted(client, "DECLINE")
+    assert state(client)["activeTicket"]["vendorStatus"] == "declined"
+    assert state(client)["handoffStatus"] == "bridging"
+    assert "hang up and call 911 now" in dialed(client, "no-answer").findtext("Say")
+    brief = audit(client)["supervisorBriefing"]
+    assert brief["severity"] == "EMERGENCY" and brief["transferStatus"] == "unavailable"
+    assert state(client)["handoffPacket"] == packet
+    assert incident(shift(client), "UNIT-418")["escalation"]["severity"] == "EMERGENCY"
+
+
+def test_emergency_priority_does_not_cross_ticket_revisions(client, monkeypatch):
+    monkeypatch.setenv("VENDOR_SMS_NUMBER", VENDOR)
+    with call(client, sid="CA-first") as ws:
+        verify(ws)
+        dispatch(ws, "I need a tow at milepost 142")
+        handoff_packet(ws, "There is smoke")
+    with call(client, sid="CA-next") as ws:
+        verify(ws)
+        dispatch(ws, "Correction, tow at milepost 147")
+    assert "declined" in texted(client, "DECLINE")
+    assert state(client)["handoffStatus"] == "follow_up"
+    latest = incident(shift(client), "UNIT-418")
+    assert latest["dispatch"]["rev"] == 2
+    assert latest["escalation"]["severity"] == "URGENT"
+
+
+@pytest.mark.parametrize(("outcome", "expected"), [("no-answer", "unavailable"), ("completed", "completed")])
+def test_late_briefing_cannot_reopen_a_finished_transfer(client, monkeypatch, outcome, expected):
+    dial = transfer(client, monkeypatch)
+    dialed(client, outcome)
+    client.post(dial.find("Number").get("url"), data={"ParentCallSid": "CA-transfer"})
+    assert state(client, "transfer")["handoffStatus"] == expected
+    assert audit(client, "transfer")["supervisorBriefing"]["transferStatus"] == expected
 
 
 def test_urgent_fallback_keeps_911_for_an_emergency_only(client, monkeypatch):

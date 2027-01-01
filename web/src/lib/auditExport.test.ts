@@ -13,6 +13,12 @@ afterEach(() => {
 });
 
 const NAME = 'yardline-audit-DSP-8421.json';
+// Produced by server.audit.seal_audit. The raw 0.0 must survive canonicalization.
+const PYTHON_SEAL = `{
+  "schema": "yardline.audit/v1",
+  "ticket": {"label": "Milla •", "etaMin": 0.0},
+  "integrity": {"algorithm": "SHA-256", "canonicalSha256": "ffde08baebc4758bd59b6ffb883cd26e6cee6f218071644b0a6d17f2a955bf31"}
+}`;
 
 function server(status: number, headers: Record<string, string> = {}) {
   const fetch = vi.fn(async (_url: string, _init?: RequestInit) => new Response('{"schema":"yardline.audit/v1"}', { status, headers }));
@@ -30,12 +36,39 @@ describe('audit filename', () => {
 });
 
 describe('audit export', () => {
+  it('checks a Python seal offline with Unicode and a floating-point token', async () => {
+    expect((await verifyAuditSeal(PYTHON_SEAL)).status).toBe('verified');
+    expect((await verifyAuditSeal(PYTHON_SEAL.replace('0.0', '1.0'))).status).toBe('mismatch');
+  });
+
+  it.each([
+    ['missing crypto', undefined],
+    ['missing subtle', {}],
+    ['missing digest', { subtle: {} }],
+    ['rejected digest', { subtle: { digest: async () => { throw new Error('unavailable'); } } }],
+  ])('never certifies a file with %s, and still saves the original export', async (_, crypto) => {
+    vi.stubGlobal('crypto', crypto);
+    const raw = PYTHON_SEAL.replace('0.0', '1.0');
+    const seal = await verifyAuditSeal(raw);
+    expect(seal.status).toBe('unavailable');
+    expect(formatSealCheckMessage(NAME, seal)).toContain('WebCrypto');
+    expect(formatSealCheckMessage(NAME, seal)).not.toMatch(/Verified|✓/);
+    vi.stubGlobal('fetch', async () => new Response(raw));
+    const save = vi.fn();
+    const result = await exportAuditLog('demo', { key: '', save });
+    expect(result).toMatchObject({ ok: true, sealStatus: 'unavailable' });
+    expect(result.message).toContain('WebCrypto');
+    expect(result.message).not.toMatch(/✓|MISMATCH/);
+    expect(await save.mock.calls[0][0].text()).toBe(raw);
+  });
+
   it('downloads the server document unchanged and confirms inline', async () => {
     const fetch = server(200, { 'Content-Disposition': `attachment; filename="${NAME}"` });
     const save = vi.fn();
     await expect(exportAuditLog('YL-DEMO-AAAAAAAA', { key: '', save })).resolves.toEqual({
       ok: true,
-      message: `Saved ${NAME} · PINs redacted`,
+      sealStatus: 'unsealed',
+      message: `Saved ${NAME} · PINs redacted · No valid SHA-256 seal`,
     });
     expect(fetch).toHaveBeenCalledWith('/api/session/YL-DEMO-AAAAAAAA/audit', { headers: { Accept: 'application/json' } });
     const [blob, filename] = save.mock.calls[0];
@@ -49,7 +82,7 @@ describe('audit export', () => {
     const result = await exportAuditLog('YL-ABCDEFGH', { key: 'operator-key', save });
     expect(fetch.mock.calls[0][1]?.headers).toMatchObject({ 'X-Console-Api-Key': 'operator-key' });
     // Without an attachment header the name falls back to the session.
-    expect(result.message).toBe('Saved yardline-audit-YL-ABCDEFGH.json · PINs redacted');
+    expect(result.message).toBe('Saved yardline-audit-YL-ABCDEFGH.json · PINs redacted · No valid SHA-256 seal');
   });
 
   it('independently verifies a genuine SHA-256 seal with WebCrypto and catches 1-byte tampering', async () => {
@@ -63,6 +96,7 @@ describe('audit export', () => {
     const save = vi.fn();
     await expect(exportAuditLog('YL-SEAL-1', { key: '', save })).resolves.toEqual({
       ok: true,
+      sealStatus: 'verified',
       message: `Saved ${NAME} · PINs redacted · SHA-256 ${sha.slice(0, 8)}… ✓`,
     });
 
@@ -73,6 +107,7 @@ describe('audit export', () => {
     );
     await expect(exportAuditLog('YL-SEAL-2', { key: '', save })).resolves.toEqual({
       ok: true,
+      sealStatus: 'mismatch',
       message: `Saved ${NAME} · PINs redacted · SHA-256 ${sha.slice(0, 8)}… SEAL MISMATCH`,
     });
 

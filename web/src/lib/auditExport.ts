@@ -1,9 +1,11 @@
 /** Downloads the audit log. The server builds and redacts it; nothing is rewritten here. */
 import { consoleHeaders, getConsoleKey } from '../relayClient';
-import { formatSealSuffix, verifyAuditSeal } from './auditSeal';
+import { formatSealSuffix, type SealVerification, verifyAuditSeal } from './auditSeal';
 
 export interface AuditExportResult {
+  /** The download can succeed even when verification fails. */
   ok: boolean;
+  sealStatus?: SealVerification['status'];
   message: string;
 }
 
@@ -39,9 +41,9 @@ export async function exportAuditLog(
     if (!res.ok) return { ok: false, message: `Export failed with status ${res.status}.` };
     const filename = auditFilename(res.headers.get('Content-Disposition'), `yardline-audit-${sessionId}.json`);
     const raw = await res.text();
-    const seal = formatSealSuffix(await verifyAuditSeal(raw));
+    const seal = await verifyAuditSeal(raw);
     save(new Blob([raw], { type: 'application/json' }), filename);
-    return { ok: true, message: `Saved ${filename} · PINs redacted${seal}` };
+    return { ok: true, sealStatus: seal.status, message: `Saved ${filename} · PINs redacted${formatSealSuffix(seal)}` };
   } catch {
     return { ok: false, message: 'Export failed. The dispatch server is unreachable.' };
   }

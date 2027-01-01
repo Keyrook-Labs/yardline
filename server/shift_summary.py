@@ -157,6 +157,14 @@ def build_shift_summary(records, calls, *, version, now):
         ]
         claimed.update(matches)
         packet = escalations[matches[-1]]["packet"] if matches else None
+        # A vendor follow-up cannot downgrade an emergency on the same dispatch revision.
+        if packet and packet.get("ticketId") and packet["severity"] != "EMERGENCY":
+            for index in reversed(matches[:-1]):
+                earlier = escalations[index]["packet"]
+                if (earlier["severity"] == "EMERGENCY" and earlier.get("ticketId") == packet["ticketId"]
+                        and earlier.get("rev") == packet.get("rev")):
+                    packet = earlier
+                    break
         incidents.append(_incident(unit_id, latest, calls, packet, max(0, len(rows) - 1)))
 
     unverified = sum(1 for index, item in enumerate(escalations)

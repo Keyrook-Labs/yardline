@@ -30,7 +30,7 @@ REDACTION_RULES = [
     "Partial speech masks numeric digits, spoken digits and URLs",
     "Phone numbers keep their last four digits only",
     "Twilio SIDs (including call SIDs), API keys, access tokens and configured secrets are masked",
-    "Text after a license or CDL mention is dropped",
+    "Text after a license, CDL or plate mention is dropped",
 ]
 
 # Values under these keys are PIN material whatever their type.
