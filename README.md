@@ -1,7 +1,7 @@
 # Yardline v2.13.0
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16181c.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-471%20Passing-15803d.svg)](#verification)
+[![Tests](https://img.shields.io/badge/Tests-487%20Passing-15803d.svg)](#verification)
 
 Hands-free fleet and roadside dispatch over the phone, built on Twilio ConversationRelay.
 
@@ -18,7 +18,7 @@ A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a
 
 ## New in v2.12.2–v2.13.0
 
-- **Client-Side WebCrypto `SHA-256` Self-Verifying Audit Seal, Offline `Verify Seal` Button & Voice Prompt-Injection Resistance.** Every `yardline.audit/v1` export is sealed server-side (`integrity.canonicalSha256`) and independently verified in-browser via `crypto.subtle.digest("SHA-256")` (`auditSeal.ts`), rendering `SHA-256 <8hex>… ✓` (or `SEAL MISMATCH` on 1-byte tampering). Judges can also click **`Verify Seal`** in the Protocol Inspector to check any downloaded or edited `.json` file offline. Deterministic cold-chain (`≥40°F`) and PIN/CDL redaction guards are regression-tested against adversarial voice prompt injections (`tests/test_audit_integrity.py`, `471/471` tests PASS).
+- **Client-Side WebCrypto `SHA-256` Self-Verifying Audit Seal, Offline `Verify Seal` Button & Voice Prompt-Injection Resistance.** Every `yardline.audit/v1` export is sealed server-side (`integrity.canonicalSha256`) and independently verified in-browser via `crypto.subtle.digest("SHA-256")` (`auditSeal.ts`), rendering `SHA-256 <8hex>… ✓` (or `SEAL MISMATCH` on 1-byte tampering). Judges can also click **`Verify Seal`** in the Protocol Inspector to check any downloaded or edited `.json` file offline. Deterministic cold-chain (`≥40°F`) and PIN/CDL redaction guards are regression-tested against adversarial voice prompt injections (`tests/test_audit_integrity.py`, `487/487` tests PASS: `281` pytest + `206` Vitest).
 
 ## New in v2.11.0
 
@@ -134,7 +134,7 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 
 ## Tests
 
-453 tests across pytest and Vitest.
+487 tests across pytest (281) and Vitest (206).
 
 ```sh
 .venv/bin/pytest -q
