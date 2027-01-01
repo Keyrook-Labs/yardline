@@ -625,11 +625,11 @@ describe('source hygiene', () => {
     expect(css).not.toMatch(/text-shadow|filter:\s*drop-shadow/);
   });
 
-  it('uses real layered shadows on the dock, floating controls and map markers', () => {
+  it('keeps the drawer and marker shadows, and crisp chassis geometry on the dock', () => {
     expect(css).toContain('--shadow-dock: 0 12px 36px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);');
     expect(css).toContain('--shadow-marker: 0 6px 20px rgba(15, 23, 42, 0.16);');
     expect(css).toMatch(/\.topbar\s*{[^}]*backdrop-filter:\s*blur\(12px\)/);
-    expect(css).toMatch(/\.dock\s*{[^}]*width:\s*390px[^}]*border-radius:\s*18px/);
+    expect(css).toMatch(/\.dock\s*{[^}]*width:\s*390px[^}]*border-radius:\s*6px/);
   });
 
   it('uses sentence case: no uppercase transforms and no shouted labels in markup', () => {
