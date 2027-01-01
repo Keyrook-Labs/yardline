@@ -429,6 +429,11 @@ function DispatchStandby({ title, number }: { title: string; number: string | nu
       </div>
       <span className="empty-title">{title}</span>
       {number && <span className="mono empty-number">{number}</span>}
+      <dl className="standby-brief" aria-label="Monitored corridor readiness">
+        <div><dt>Corridor</dt><dd>I-80 MP 120–170 · Reefer −18 °C</dd></div>
+        <div><dt>Vendors</dt><dd>Miller Wrecker · Prairie Rapid · Apex</dd></div>
+        <div><dt>Voice relay</dt><dd>EN / ES barge-in · DTMF PIN 4812</dd></div>
+      </dl>
     </section>
   );
 }
