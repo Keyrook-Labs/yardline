@@ -1,7 +1,7 @@
 # Yardline v2.14.0
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16181c.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-489%20Passing-15803d.svg)](#tests)
+[![Tests](https://img.shields.io/badge/Tests-496%20Passing-15803d.svg)](#tests)
 
 Hands-free fleet and roadside dispatch over the phone, built on Twilio ConversationRelay.
 
@@ -18,7 +18,7 @@ A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a
 
 ## New in v2.14.0
 
-- **Twilio ConversationRelay `events="speaker-events"` + `partialPromptOnHangup="false"` & Live Playback Synchronization.** `/twiml/voice` now subscribes to real Twilio `agentSpeaking` and `clientSpeaking` events and disables trailing partial captions on hangup. On live Twilio calls, silence check-ins defer while either speaker is active and resume cleanly once both finish; non-interruptible 911/supervisor emergency handoffs wait for live `agentSpeaking="off"` (with a bounded safety ceiling fallback if an event drops) instead of relying solely on character-rate estimates (`489/489` tests PASS: `283` pytest + `206` Vitest).
+- **Twilio ConversationRelay `events="speaker-events"` + `partialPromptOnHangup="false"` & Live Playback Synchronization.** `/twiml/voice` now subscribes to real Twilio `agentSpeaking` and `clientSpeaking` events and disables trailing partial captions on hangup. On live Twilio calls, silence check-ins defer while either speaker is active and resume cleanly once both finish; non-interruptible 911/supervisor emergency handoffs wait for live `agentSpeaking="off"` (with a bounded safety ceiling fallback if an event drops) instead of relying solely on character-rate estimates (`496/496` tests PASS: `290` pytest + `206` Vitest).
 
 ## New in v2.12.2–v2.13.0
 
@@ -138,7 +138,7 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 
 ## Tests
 
-489 tests across pytest (283) and Vitest (206).
+496 tests across pytest (290) and Vitest (206).
 
 ```sh
 .venv/bin/pytest -q

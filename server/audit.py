@@ -159,9 +159,27 @@ def redact_partial_prompt(text):
     return PARTIAL_DIGIT.sub("•", mask_credentials(redact_text(text)))
 
 
+def speaker_event(frame):
+    """Only the two subscribed speaker flags have meaning on the relay."""
+    name, value = frame.get("name"), frame.get("value")
+    if name in ("agentSpeaking", "clientSpeaking") and value in ("on", "off"):
+        return name, value
+    return None
+
+
 def wire_record(seq, elapsed_seconds, direction, frame):
     """One ConversationRelay frame as it crossed the socket, redacted."""
-    data = {key: value for key, value in frame.items() if key != "type"}
+    if frame.get("type") == "info":
+        # Unknown info payloads can carry arbitrary metadata, including nested speech or credentials.
+        event = speaker_event(frame)
+        if event:
+            data = {"name": event[0], "value": event[1]}
+        elif frame.get("event") == "silence_timeout":
+            data = {"event": "silence_timeout"}
+        else:
+            data = {"ignored": True}
+    else:
+        data = {key: value for key, value in frame.items() if key != "type"}
     try:
         oversized = len(json.dumps(data, ensure_ascii=False)) > MAX_FRAME
     except (ValueError, RecursionError):

@@ -255,3 +255,88 @@ def test_live_speaker_events_gate_silence_and_handoff_end(client_for, monkeypatc
             assert doc["server"]["version"] == "2.14.0"
             assert any(f["type"] == "info" and f["data"].get("name") == "agentSpeaking" for f in doc["frames"])
 
+
+def test_late_agent_on_extends_playback_and_late_input_cannot_rewrite_end(client_for, monkeypatch):
+    with client_for() as client, client.websocket_connect("/ws/relay") as ws:
+        setup(ws)
+        spoken(ws)
+        monkeypatch.setattr("server.relay.playback_seconds", lambda _: 0.18)
+        prompt(ws, "Smoke in the cab")
+        assert "911" in spoken(ws)
+        call = client.app.state.relay.hub.sessions[SESSION]
+        # First speaker event of the entire call, after all text was sent.
+        ws.send_json({"type": "info", "name": "agentSpeaking", "value": "on"})
+        prompt(ws, "still speaking", last=False)
+        ws.send_json({"type": "dtmf", "digit": "7"})
+        ws.send_json({"type": "info", "name": "clientSpeaking", "value": "off"})
+        time.sleep(0.23)
+        pending = snapshot(client)
+        assert pending["handoffStatus"] == "announcing" and pending["partialPrompt"] is None
+        assert not call.digits
+        ws.send_json({"type": "info", "name": "agentSpeaking", "value": "off"})
+        end = ws.receive_json()
+        assert end["type"] == "end"
+        prompt(ws, "supervisor")
+        ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": "If"})
+    doc = audit(client)
+    assert doc["frames"][-1]["type"] == "end"
+    assert doc["supervisorBriefing"]["handoffPacket"] == json.loads(end["handoffData"])
+    assert doc["supervisorBriefing"]["severity"] == "EMERGENCY"
+
+
+@pytest.mark.parametrize("drop_off", [False, True])
+def test_late_agent_start_shortens_estimate_or_times_out(client_for, monkeypatch, drop_off):
+    with client_for() as client, client.websocket_connect("/ws/relay") as ws:
+        setup(ws)
+        spoken(ws)
+        relay = client.app.state.relay
+        relay.handoff_speaker_grace_ceiling_sec = 0.25 if drop_off else 2
+        monkeypatch.setattr("server.relay.playback_seconds", lambda _: 1.5)
+        prompt(ws, "Fire")
+        spoken(ws)
+        started = time.monotonic()
+        ws.send_json({"type": "info", "name": "agentSpeaking", "value": "on"})
+        if not drop_off:
+            ws.send_json({"type": "info", "name": "agentSpeaking", "value": "off"})
+        assert ws.receive_json()["type"] == "end"
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+        if drop_off:
+            assert elapsed >= 0.15
+
+
+@pytest.mark.parametrize("stop", ["disconnect", "cancel", "reset"])
+def test_aborted_announcement_never_reports_a_transfer(client_for, monkeypatch, stop):
+    with client_for() as client:
+        relay = client.app.state.relay
+        with client.websocket_connect("/ws/relay") as ws:
+            setup(ws)
+            spoken(ws)
+            monkeypatch.setattr("server.relay.playback_seconds", lambda _: 5)
+            prompt(ws, "Fire")
+            assert "911" in spoken(ws)
+            call = relay.hub.sessions[SESSION]
+            if stop == "reset":
+                client.portal.call(lambda: relay.reset(SESSION, operator=True))
+            elif stop == "cancel":
+                client.portal.call(relay.cancel, call)
+        assert not call.active and call.task is None and call.silence_timer is None
+        assert call.handoff_status == "follow_up" and call.handoff["severity"] == "EMERGENCY"
+        assert not any(frame["type"] == "end" for frame in call.frames)
+        assert (snapshot(client)["handoffPacket"] is None) == (stop == "reset")
+
+
+def test_info_is_allowlisted_for_live_state_and_audit(client_for):
+    with client_for() as client, client.websocket_connect("/ws/relay") as ws:
+        setup(ws)
+        spoken(ws)
+        for name, value in [([], "on"), ("agentSpeaking", {"metadata": "private"}),
+                            ("clientSpeaking", True), ("unknown", "private"), (None, None)]:
+            ws.send_json({"type": "info", "name": name, "value": value})
+        ws.send_json({"type": "info", "name": "agentSpeaking", "value": "off", "other": "private"})
+        prompt(ws, "Hello")
+        spoken(ws)
+        call = client.app.state.relay.hub.sessions[SESSION]
+        assert not call.active_speakers and not call.agent_speaking_events
+        info = [f["data"] for f in audit(client)["frames"] if f["type"] == "info"]
+        assert info == [{"ignored": True}] * 5 + [{"name": "agentSpeaking", "value": "off"}]

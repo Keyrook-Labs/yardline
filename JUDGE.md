@@ -1,6 +1,6 @@
 # Yardline v2.14.0 · 30-second judge walkthrough
 
-**Twilio Voice AI Hackathon · Track 1 · The Voice AI Agent** · `489/489` automated tests PASS (`283` pytest + `206` Vitest)
+**Twilio Voice AI Hackathon · Track 1 · The Voice AI Agent** · `496/496` automated tests PASS (`290` pytest + `206` Vitest)
 
 Start Yardline with the [no-keys Quickstart](README.md#quickstart-no-keys), then open [the Unit 418 guided replay](http://localhost:8092/?demo=1). All four stages run automatically in the Industrial I-80 Dispatch Console over the same ConversationRelay turn handler used on live phone calls.
 

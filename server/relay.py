@@ -17,7 +17,7 @@ from anyio import CancelScope
 from fastapi import WebSocket, WebSocketDisconnect
 
 from .acceptance import answer_offer, cancel_text, offer_text, open_offer, vendor_number
-from .audit import MAX_FRAME, WIRE_LIMIT, build_audit, redact_partial_prompt, redact_text, wire_record
+from .audit import MAX_FRAME, WIRE_LIMIT, build_audit, redact_partial_prompt, redact_text, speaker_event, wire_record
 from .db import elapsed_ms, encode
 from .fleet import (
     COVERAGE, PIN_LOCKOUT_SECONDS, PIN_MAX_ATTEMPTS, REEFER_LIMIT_F, REEFER_SPECIALIST, UNITS, VENDOR_LABELS,
@@ -151,12 +151,8 @@ class Call:
     consecutive_silence_reprompts: int = field(default=0, repr=False)
     silence_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
     active_speakers: set[str] = field(default_factory=set, repr=False)
-    speaker_events_seen: bool = field(default=False, repr=False)
     agent_speaking_events: int = field(default=0, repr=False)
-    agent_speaking_idle: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
-
-    def __post_init__(self):
-        self.agent_speaking_idle.set()
+    agent_speaking_changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
 
 class LiveCallProtected(Exception):
@@ -604,12 +600,14 @@ class Relay:
         if rolled_back:
             self.event(call, "barge_in_timing", turnIndex=entry.get("input_turn_index"),
                        bargeInCutoverMs=elapsed_ms(received_at))
-        if call.handoff and call.active:
-            await self.end_handoff(call)
 
     async def end_handoff(self, call):
+        if not call.active:
+            return
         packet = call.handoff
-        await self.send(call, {"type": "end", "handoffData": encode(packet)})
+        frame = {"type": "end", "handoffData": encode(packet)}
+        await call.ws.send_json(frame)
+        self.record(call, "out", frame)
         call.active = False
         # Twilio dials the supervisor from here. The simulator has no phone leg to dial.
         dials = valid_e164(os.getenv("SUPERVISOR_TRANSFER_NUMBER"))
@@ -620,31 +618,53 @@ class Relay:
     handoff_speaker_grace_ceiling_sec = 12.0
 
     async def wait_for_handoff_playback(self, call, events_before):
-        estimated = max(0.0, call.audio_until - time.monotonic())
-        if not call.simulated and (call.speaker_events_seen or "agentSpeaking" in call.active_speakers):
-            if "agentSpeaking" in call.active_speakers:
-                ceiling = max(0.05, float(self.handoff_speaker_grace_ceiling_sec))
-                timeout = min(ceiling, max(estimated + 3.0, estimated))
-                try:
-                    await asyncio.wait_for(call.agent_speaking_idle.wait(), timeout)
-                except TimeoutError:
-                    pass
+        now = time.monotonic()
+        estimated = max(0.0, call.audio_until - now)
+        if call.simulated:
+            await asyncio.sleep(estimated)
+            return
+
+        # Twilio may start playback *after* the last token. Recheck both edges
+        # against fixed deadlines so duplicate events cannot prolong the call.
+        fallback = now + estimated
+        ceiling = now + min(max(0.05, self.handoff_speaker_grace_ceiling_sec), estimated + 3.0)
+        while call.active:
+            speaking = "agentSpeaking" in call.active_speakers
+            if not speaking and call.agent_speaking_events > events_before:
                 return
-            if call.agent_speaking_events > events_before:
+            remaining = (ceiling if speaking else min(fallback, ceiling)) - time.monotonic()
+            if remaining <= 0:
                 return
-        await asyncio.sleep(estimated)
+            call.agent_speaking_changed.clear()
+            try:
+                async with asyncio.timeout(remaining):
+                    await call.agent_speaking_changed.wait()
+            except TimeoutError:
+                # An "on" may have arrived in the same loop tick as the estimate.
+                continue
 
     async def hand_off(self, call, ticket, reason, severity, spoken, started):
         """Escalates, speaks the whole notice, then returns the call to Twilio for the supervisor."""
+        if not call.active or call.handoff is not None:
+            return
         packet = self.tool(call, "escalate_warm_handoff", {
             "reason": reason, "severity": severity,
         }, lambda: escalate_warm_handoff(ticket, call.state, reason, severity))["handoffPacket"]
         call.handoff, call.handoff_status = packet, "announcing"
         events_before = call.agent_speaking_events
-        await self.speak(call, spoken, started, deterministic=True, interruptible=False)
-        # `end` stops playback, so wait for Twilio agentSpeaking="off" when available (else estimated length).
-        await self.wait_for_handoff_playback(call, events_before)
-        await self.end_handoff(call)
+        call.partial_prompt = None
+        call.digits = ""
+        try:
+            await self.speak(call, spoken, started, deterministic=True, interruptible=False)
+            await self.wait_for_handoff_playback(call, events_before)
+            await self.end_handoff(call)
+        finally:
+            # A cancelled announcement or failed send never reached the dial step.
+            # Preserve a real callback if it overtook completion of the send.
+            if call.handoff_status == "announcing":
+                call.active = False
+                call.handoff_status = "follow_up"
+                self.hub.publish_call(call)
 
     # Texts and vendor offers. Nothing here makes a caller wait on Twilio.
 
@@ -1130,6 +1150,8 @@ class Relay:
             holders = [self.hub.sessions.get(alias) for alias in aliases] + [self.connections.get(call_sid)]
             if any(holder and not holder.simulated for holder in holders):
                 return None
+        if call_sid in self.connections:
+            return None
         previous = self.hub.sessions.get(call_sid)
         if previous and previous.caller_hash == caller_hash:
             if previous.active or previous.handoff:
@@ -1208,6 +1230,13 @@ class Relay:
                         await ws.close(code=1008)
                         return
                     continue
+                if not call.active:
+                    continue
+                self.record(call, "in", frame)
+                if call.handoff and kind in ("prompt", "dtmf", "interrupt"):
+                    if kind == "interrupt":
+                        self.event(call, "interrupt_ignored")
+                    continue
                 driver_input = kind in ("dtmf", "interrupt") or (kind == "prompt" and frame.get("last", True) is True)
                 if driver_input:
                     self.stop_silence_timer(call)
@@ -1215,9 +1244,6 @@ class Relay:
                     if call.partial_prompt is not None:
                         call.partial_prompt = None
                         self.hub.publish_call(call)
-                self.record(call, "in", frame)
-                if not call.active:
-                    continue
                 if kind == "prompt" and frame.get("last") is False:
                     utterance = frame.get("voicePrompt")
                     if isinstance(utterance, str) and utterance.strip():
@@ -1229,20 +1255,13 @@ class Relay:
                     utterance = frame.get("voicePrompt")
                     if isinstance(utterance, str) and utterance.strip():
                         call.consecutive_error_recoveries = 0
-                        pending = self.transfer_pending(call)
-                        if not pending:
-                            await self.cancel(call)
-                            # The caller talking over a reply stops its playback.
-                            call.audio_until = 0
+                        await self.cancel(call)
+                        # The caller talking over a reply stops its playback.
+                        call.audio_until = 0
                         lang = frame.get("lang")
                         self.event(call, "prompt", voicePrompt=protect_transcript(utterance[:8192]),
                                    lang=lang if isinstance(lang, str) and lang in GREETINGS else None, last=True)
-                        if call.handoff:
-                            # The notice finishes first; the pending transfer ends the session itself.
-                            if not pending:
-                                await self.end_handoff(call)
-                        else:
-                            self.start(call, self.turn, call, utterance[:8192], received_at=received_at)
+                        self.start(call, self.turn, call, utterance[:8192], received_at=received_at)
                 elif kind == "dtmf":
                     digit = frame.get("digit")
                     # Keys are PIN digits, so the record keeps only the fact of a press.
@@ -1254,29 +1273,23 @@ class Relay:
                     if len(call.digits) == 4 or (digit == "#" and call.digits):
                         call.consecutive_error_recoveries = 0
                         pin, call.digits = call.digits, ""
-                        if self.transfer_pending(call):
-                            continue
                         await self.cancel(call)
-                        if call.handoff:
-                            await self.end_handoff(call)
-                        else:
-                            self.start(call, self.turn, call, "", received_at=received_at, dtmf=pin)
+                        self.start(call, self.turn, call, "", received_at=received_at, dtmf=pin)
                 elif kind == "interrupt":
                     await self.interrupt(call, frame, received_at=received_at)
-                elif not call.simulated and kind == "info" and frame.get("name") in ("agentSpeaking", "clientSpeaking"):
-                    speaker, value = frame["name"], frame.get("value")
-                    call.speaker_events_seen = True
+                elif not call.simulated and kind == "info" and (event := speaker_event(frame)):
+                    speaker, value = event
                     if value == "on":
                         call.active_speakers.add(speaker)
-                        if speaker == "agentSpeaking":
-                            call.agent_speaking_events += 1
-                            call.agent_speaking_idle.clear()
                         self.stop_silence_timer(call)
-                    elif value == "off":
+                    else:
                         call.active_speakers.discard(speaker)
-                        if speaker == "agentSpeaking":
+                    if speaker == "agentSpeaking":
+                        if value == "on":
+                            call.agent_speaking_events += 1
+                        elif not call.handoff:
                             call.audio_until = 0.0
-                            call.agent_speaking_idle.set()
+                        call.agent_speaking_changed.set()
                 elif call.simulated and kind == "info" and frame.get("event") == "silence_timeout":
                     self.check_in(call, "simulator")
                 elif kind == "error":
@@ -1303,12 +1316,14 @@ class Relay:
             pass
         finally:
             if call:
+                call.active = False
                 call.partial_prompt = None
+                call.active_speakers.clear()
+                call.audio_until = 0.0
                 with CancelScope(shield=True):
                     await self.cancel(call)
                 call.number = None
                 call.digits = ""
-                call.active = False
                 self.connections.pop(call.call_sid, None)
                 if any(value is call for value in self.hub.sessions.values()):
                     self.event(call, "disconnect")
