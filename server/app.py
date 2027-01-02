@@ -235,9 +235,14 @@ def create_app(db_path=None):
             "reportInputDuringAgentSpeech": "any", "welcomeGreeting": "",
             "language": language, "ttsLanguage": language, "transcriptionLanguage": language,
         })
-        for code, voice_id in (("en-US", "en-US-Neural2-F"), ("es-US", "es-US-Neural2-A")):
-            SubElement(relay, "Language", code=code, ttsProvider="Google", voice=voice_id,
-                       transcriptionProvider="Google", speechModel="telephony")
+        tts_provider = os.getenv("TTS_PROVIDER", "").strip() or "Google"
+        stt_provider = os.getenv("TRANSCRIPTION_PROVIDER", "").strip() or "Google"
+        speech_model = os.getenv("SPEECH_MODEL", "").strip() or "telephony"
+        voice_en = os.getenv("TTS_VOICE_EN", "").strip() or "en-US-Neural2-F"
+        voice_es = os.getenv("TTS_VOICE_ES", "").strip() or "es-US-Neural2-A"
+        for code, voice_id in (("en-US", voice_en), ("es-US", voice_es)):
+            SubElement(relay, "Language", code=code, ttsProvider=tts_provider, voice=voice_id,
+                       transcriptionProvider=stt_provider, speechModel=speech_model)
         session_id = request.query_params.get("sessionId") or form.get("sessionId") or form.get("SessionId")
         if valid_session_id(session_id):
             SubElement(relay, "Parameter", name="sessionId", value=session_id)

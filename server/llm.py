@@ -15,6 +15,25 @@ PROVIDERS = {
 }
 
 
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:https?://|mailto:)[^)]+\)")
+_MD_HEADING_RE = re.compile(r"(?:^|\n)\s*#{2,6}\s+|\r?\n\s*#\s+|^\s*#\s+(?=[A-ZÀ-Ý])")
+_MD_BULLET_RE = re.compile(r"\r?\n\s*(?:[-*+•]\s+)?")
+_MD_FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*")
+
+
+def clean_spoken_chunk(token: str) -> str:
+    """Strip markdown tokens from streaming LLM chunks while preserving inter-token spaces and digits."""
+    if not token:
+        return ""
+    cleaned = _MD_LINK_RE.sub(r"\1", token)
+    cleaned = _MD_FENCE_RE.sub("", cleaned)
+    cleaned = _MD_HEADING_RE.sub(lambda m: " " if "\n" in m.group(0) else "", cleaned)
+    cleaned = _MD_BULLET_RE.sub(" ", cleaned)
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("~~", "").replace("`", "")
+    cleaned = re.sub(r"(?<!\d)\*|\*(?!\d)", "", cleaned)
+    return re.sub(r" {2,}", " ", cleaned)
+
+
 def select_provider():
     requested = os.getenv("LLM_PROVIDER", "auto").strip().lower()
     if requested == "auto":
@@ -38,8 +57,11 @@ class StreamingLLM:
             try:
                 async with asyncio.timeout(8):
                     async for token in self._remote(response, language):
+                        cleaned = clean_spoken_chunk(token)
+                        if not cleaned or (not emitted and not cleaned.strip()):
+                            continue
                         emitted = True
-                        yield token
+                        yield cleaned
                 if emitted:
                     return
             except (httpx.HTTPError, ValueError, TimeoutError):

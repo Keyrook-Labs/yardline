@@ -38,4 +38,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.getenv('PORT', '8080') + '/api/health', timeout=4)"]
 
 # One worker: live call state is held in process memory.
-CMD ["/bin/sh", "-c", "exec uvicorn server.app:app --host 0.0.0.0 --port \"${PORT:-8080}\" --workers 1"]
+CMD ["/bin/sh", "-c", "exec uvicorn server.app:app --host 0.0.0.0 --port \"${PORT:-8080}\" --workers 1 --proxy-headers --forwarded-allow-ips='*'"]
