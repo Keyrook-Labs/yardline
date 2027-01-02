@@ -150,6 +150,13 @@ class Call:
     consecutive_error_recoveries: int = field(default=0, repr=False)
     consecutive_silence_reprompts: int = field(default=0, repr=False)
     silence_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
+    active_speakers: set[str] = field(default_factory=set, repr=False)
+    speaker_events_seen: bool = field(default=False, repr=False)
+    agent_speaking_events: int = field(default=0, repr=False)
+    agent_speaking_idle: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+
+    def __post_init__(self):
+        self.agent_speaking_idle.set()
 
 
 class LiveCallProtected(Exception):
@@ -463,6 +470,7 @@ class Relay:
     def can_reprompt(self, call):
         return (
             call.active and call.handoff is None and not self.transfer_pending(call)
+            and not call.active_speakers
             and call.partial_prompt is None and (call.task is None or call.task.done())
             and call.consecutive_silence_reprompts < MAX_CONSECUTIVE_SILENCE_REPROMPTS
         )
@@ -609,15 +617,33 @@ class Relay:
             call.handoff_status = "simulated" if call.simulated else "bridging" if dials else "no_number"
         self.event(call, "end", severity=packet["severity"], ticketId=packet["ticketId"])
 
+    handoff_speaker_grace_ceiling_sec = 12.0
+
+    async def wait_for_handoff_playback(self, call, events_before):
+        estimated = max(0.0, call.audio_until - time.monotonic())
+        if not call.simulated and (call.speaker_events_seen or "agentSpeaking" in call.active_speakers):
+            if "agentSpeaking" in call.active_speakers:
+                ceiling = max(0.05, float(self.handoff_speaker_grace_ceiling_sec))
+                timeout = min(ceiling, max(estimated + 3.0, estimated))
+                try:
+                    await asyncio.wait_for(call.agent_speaking_idle.wait(), timeout)
+                except TimeoutError:
+                    pass
+                return
+            if call.agent_speaking_events > events_before:
+                return
+        await asyncio.sleep(estimated)
+
     async def hand_off(self, call, ticket, reason, severity, spoken, started):
         """Escalates, speaks the whole notice, then returns the call to Twilio for the supervisor."""
         packet = self.tool(call, "escalate_warm_handoff", {
             "reason": reason, "severity": severity,
         }, lambda: escalate_warm_handoff(ticket, call.state, reason, severity))["handoffPacket"]
         call.handoff, call.handoff_status = packet, "announcing"
+        events_before = call.agent_speaking_events
         await self.speak(call, spoken, started, deterministic=True, interruptible=False)
-        # `end` stops playback, so it waits until the caller has had time to hear everything queued.
-        await asyncio.sleep(max(0.0, call.audio_until - time.monotonic()))
+        # `end` stops playback, so wait for Twilio agentSpeaking="off" when available (else estimated length).
+        await self.wait_for_handoff_playback(call, events_before)
         await self.end_handoff(call)
 
     # Texts and vendor offers. Nothing here makes a caller wait on Twilio.
@@ -1237,6 +1263,20 @@ class Relay:
                             self.start(call, self.turn, call, "", received_at=received_at, dtmf=pin)
                 elif kind == "interrupt":
                     await self.interrupt(call, frame, received_at=received_at)
+                elif not call.simulated and kind == "info" and frame.get("name") in ("agentSpeaking", "clientSpeaking"):
+                    speaker, value = frame["name"], frame.get("value")
+                    call.speaker_events_seen = True
+                    if value == "on":
+                        call.active_speakers.add(speaker)
+                        if speaker == "agentSpeaking":
+                            call.agent_speaking_events += 1
+                            call.agent_speaking_idle.clear()
+                        self.stop_silence_timer(call)
+                    elif value == "off":
+                        call.active_speakers.discard(speaker)
+                        if speaker == "agentSpeaking":
+                            call.audio_until = 0.0
+                            call.agent_speaking_idle.set()
                 elif call.simulated and kind == "info" and frame.get("event") == "silence_timeout":
                     self.check_in(call, "simulator")
                 elif kind == "error":

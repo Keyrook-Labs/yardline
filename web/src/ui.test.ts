@@ -74,7 +74,7 @@ describe('relay telemetry', () => {
         sessionId: final.sessionId,
         health: {
           status: 'ok', twilioConfigured: false, voiceSdkConfigured: false, outboundEnabled: false, smsEnabled: false,
-          phoneNumber: null, llmProvider: 'mock', activeCalls: 1, version: '2.10.0', signatureEnforced,
+          phoneNumber: null, llmProvider: 'mock', activeCalls: 1, version: '2.14.0', signatureEnforced,
         },
         latency: final.latency,
         events: final.protocolEvents,
@@ -89,7 +89,7 @@ describe('relay telemetry', () => {
         onSimulateSilenceNudge: () => true,
         onSimulatePartialCaption: () => true,
         initialPreflight: liveReady === undefined ? null : {
-          version: '2.10.0',
+          version: '2.14.0',
           liveReady,
           checks: {
             twilioWebhookSignature: { enforced: liveReady, ready: liveReady },

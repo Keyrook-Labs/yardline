@@ -214,3 +214,44 @@ def test_call_end_cleans_up_silence_and_partial_state(client_for, end):
         assert done["partialPrompt"] is None
         assert not nudge_count(done)
         assert call.silence_timer is None and call.task is None
+
+
+def test_voice_twiml_emits_speaker_events_and_no_partial_on_hangup(client_for):
+    with client_for() as client:
+        xml = client.post("/twiml/voice").text
+        assert 'events="speaker-events"' in xml
+        assert 'partialPromptOnHangup="false"' in xml
+        assert 'partialPrompts="true"' in xml
+
+
+def test_live_speaker_events_gate_silence_and_handoff_end(client_for, monkeypatch):
+    with client_for(0.15) as client:
+        client.app.state.relay.handoff_speaker_grace_ceiling_sec = 0.25
+        with client.websocket_connect("/ws/relay") as ws:
+            setup(ws)
+            spoken(ws)
+            # Active speaker events suppress silence check-ins until both turn off.
+            ws.send_json({"type": "info", "name": "agentSpeaking", "value": "on"})
+            ws.send_json({"type": "info", "name": "clientSpeaking", "value": "on"})
+            time.sleep(0.22)
+            assert nudge_count(snapshot(client)) == 0
+            ws.send_json({"type": "info", "name": "agentSpeaking", "value": "off"})
+            time.sleep(0.22)
+            assert nudge_count(snapshot(client)) == 0
+            ws.send_json({"type": "info", "name": "clientSpeaking", "value": "off"})
+            wait_state(client, lambda state: nudge_count(state) == 1)
+            spoken(ws)
+
+            # Emergency handoff waits for live agentSpeaking="off" instead of cutting short.
+            ws.send_json({"type": "info", "name": "agentSpeaking", "value": "on"})
+            prompt(ws, "There is smoke coming off my trailer")
+            assert "911" in spoken(ws)
+            time.sleep(0.08)
+            assert snapshot(client)["handoffStatus"] == "announcing"
+            ws.send_json({"type": "info", "name": "agentSpeaking", "value": "off"})
+            end = ws.receive_json()
+            assert end["type"] == "end"
+            doc = audit(client)
+            assert doc["server"]["version"] == "2.14.0"
+            assert any(f["type"] == "info" and f["data"].get("name") == "agentSpeaking" for f in doc["frames"])
+

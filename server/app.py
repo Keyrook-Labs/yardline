@@ -34,7 +34,7 @@ from .twilio_security import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "2.10.0"
+VERSION = "2.14.0"
 LOOPBACK_ORIGIN = r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?"
 
 
@@ -231,6 +231,7 @@ def create_app(db_path=None):
         relay = SubElement(connect, "ConversationRelay", {
             "url": urlunsplit(ws_url._replace(scheme="wss")),
             "dtmfDetection": "true", "interruptible": "true", "partialPrompts": "true",
+            "partialPromptOnHangup": "false", "events": "speaker-events",
             "reportInputDuringAgentSpeech": "any", "welcomeGreeting": "",
             "language": language, "ttsLanguage": language, "transcriptionLanguage": language,
         })

@@ -1,7 +1,7 @@
-# Yardline v2.13.0
+# Yardline v2.14.0
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16181c.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-487%20Passing-15803d.svg)](#verification)
+[![Tests](https://img.shields.io/badge/Tests-489%20Passing-15803d.svg)](#tests)
 
 Hands-free fleet and roadside dispatch over the phone, built on Twilio ConversationRelay.
 
@@ -15,6 +15,10 @@ A stranded driver calls, enters a PIN, and reports the problem. Yardline picks a
 | Live vendor ETA vs 60-min SLA bar, cold-chain `-4°F` badge, bilingual EN/ES barge-in rollback, and two-way SMS `ACCEPT` state machine. | Live `/api/preflight` checks, Glitch/Silence/Caption drills, redacted `yardline.audit/v1` export, and **offline WebCrypto `Verify Seal`** tamper detector. |
 
 ![Yardline Twilio ConversationRelay and Two-Way SMS Dispatch Architecture](docs/architecture-diagram.png)
+
+## New in v2.14.0
+
+- **Twilio ConversationRelay `events="speaker-events"` + `partialPromptOnHangup="false"` & Live Playback Synchronization.** `/twiml/voice` now subscribes to real Twilio `agentSpeaking` and `clientSpeaking` events and disables trailing partial captions on hangup. On live Twilio calls, silence check-ins defer while either speaker is active and resume cleanly once both finish; non-interruptible 911/supervisor emergency handoffs wait for live `agentSpeaking="off"` (with a bounded safety ceiling fallback if an event drops) instead of relying solely on character-rate estimates (`489/489` tests PASS: `283` pytest + `206` Vitest).
 
 ## New in v2.12.2–v2.13.0
 
@@ -134,7 +138,7 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 
 ## Tests
 
-487 tests across pytest (281) and Vitest (206).
+489 tests across pytest (283) and Vitest (206).
 
 ```sh
 .venv/bin/pytest -q
@@ -148,7 +152,7 @@ Once `TWILIO_AUTH_TOKEN` is set, signature checks are on and the browser simulat
 - With `CONSOLE_API_KEY` unset, session state and the audit log are readable by anyone who knows the session ID. The shift brief and Watch Live Calls (both redacted) are open to anyone who can reach the server. Without a registered vendor phone, anyone who sees an offer code can answer it. For anything real, set the key (enter it under **Protocol → Operator console key**) and `VENDOR_SMS_NUMBER`.
 - An acceptance can't be withdrawn by text. A second unit is flagged for the other fault, not booked.
 - `SMS Delivered` needs `PUBLIC_BASE_URL`, so Twilio can report delivery. Without it a text stays at `SMS Sent`.
-- The wait before the transfer is estimated from the notice's length. ConversationRelay playback events aren't used.
+- On live Twilio calls, emergency handoff completion tracks ConversationRelay `events="speaker-events"` (`agentSpeaking="off"`) with a bounded timer fallback if an event is missed; browser simulator sessions (`/ws/sim`) use the notice's estimated length.
 - A vendor's answer is texted to the driver from a number held in memory for up to 2 hours. After a restart that text is skipped.
 - With signature checks off, `/ws/relay` still accepts any client. Keep them on for anything public.
 - The audit log covers the session's latest call, plus that caller's ticket revisions and SMS cards. Wire frames are held in memory (up to 5,000 per call), so a restart clears them.
